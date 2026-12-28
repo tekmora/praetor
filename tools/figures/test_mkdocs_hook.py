@@ -35,12 +35,67 @@ EXCLUDE = json.loads((FIGURES / "exclude-fixtures.json").read_text(encoding="utf
 META = dict(MARKUP["meta"], html=MARKUP["html"])
 
 
+MAX_POSITIONAL_ARGS = 5
+
+
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
+def hook_lint_violations(source: str) -> list[str]:
+    """Report global statements (PLW0603) and >5 positional parameters (PLR0917)."""
+    tree = ast.parse(source)
+    methods = {
+        item
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        for item in node.body
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            violations.append(f"global {','.join(node.names)}@{node.lineno}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            decorators = {ast.unparse(dec) for dec in node.decorator_list}
+            is_method = node in methods and "staticmethod" not in decorators
+            positional = (
+                len(node.args.posonlyargs) + len(node.args.args) - int(is_method)
+            )
+            if positional > MAX_POSITIONAL_ARGS:
+                violations.append(f"{node.name}:{positional}@{node.lineno}")
+    return sorted(violations)
+
+
 class SelfContained(unittest.TestCase):
+    def test_the_hook_avoids_global_state_and_excess_positional_arguments(self):
+        """Adopter Ruff gates select PLW0603 and PLR0917 over tracked Python assets."""
+        self.assertEqual(
+            hook_lint_violations(
+                (FIGURES / "mkdocs_hook.py").read_text(encoding="utf-8")
+            ),
+            [],
+        )
+        self.assertEqual(
+            hook_lint_violations("_x = 0\ndef f():\n    global _x\n    _x = 1\n"),
+            ["global _x@3"],
+        )
+        self.assertEqual(
+            hook_lint_violations(
+                "class H:\n    def redirect_request(self, a, b, c, d, e, f):\n        return a\n"
+            ),
+            ["redirect_request:6@2"],
+        )
+        self.assertEqual(
+            hook_lint_violations(
+                "class H:\n"
+                "    def ok(self, a, b, c, d, e):\n        return a\n"
+                "    def var(self, *args, **kwargs):\n        return args, kwargs\n"
+            ),
+            [],
+        )
+
     def test_the_hook_imports_only_the_standard_library_and_mkdocs(self):
         """ADR-0016, section 6: the hook imports no checker, so a site build needs Python and MkDocs only."""
         tree = ast.parse((FIGURES / "mkdocs_hook.py").read_text(encoding="utf-8"))
@@ -353,11 +408,9 @@ class Hook(unittest.TestCase):
                 )
                 self.assertEqual(download.call_count, int(bool(release)))
 
-    def test_available_archive_links_loader_and_downloads_once_per_build(self):
-        try:
-            import mkdocs  # noqa: F401 - on_config builds MkDocs' own script value
-        except ImportError:
-            self.skipTest("mkdocs is not installed; the hook runs only inside MkDocs")
+    @contextlib.contextmanager
+    def _player_download(self):
+        """Yield a fresh player lock and a mock download of its matching archive."""
         raw, digest = self.make_player_archive()
         with tempfile.TemporaryDirectory() as directory:
             lock = self.use_absent_local_player(Path(directory))
@@ -367,29 +420,83 @@ class Hook(unittest.TestCase):
                 "urlopen",
                 side_effect=lambda *args, **kwargs: self.fake_response(raw),
             ) as download:
-                for build in range(2):
-                    config = mkdocs_hook.on_config(
-                        {"extra_css": [], "extra_javascript": []}
-                    )
-                    self.assertEqual(download.call_count, build + 1)
-                    self.assertEqual(
-                        [str(script) for script in config["extra_javascript"]],
-                        [mkdocs_hook.LOADER_URI],
-                    )
-                    files = _Files(
-                        [
-                            mkdocs_hook.CSS_URI,
-                            *[
-                                f"{mkdocs_hook.PLAYER_URI}/{name}"
-                                for name in mkdocs_hook.EXPECTED_PLAYER_FILES
-                            ],
-                        ]
-                    )
-                    with self.assertLogs(
-                        "mkdocs.plugins.praetor_figures", level="WARNING"
-                    ):
-                        mkdocs_hook.on_files(files, config)
-                    self.assertEqual(download.call_count, build + 1)
+                yield lock, download
+
+    def test_available_archive_links_loader_and_downloads_once_per_build(self):
+        """Each build links the loader and fetches the player only once."""
+        try:
+            import mkdocs  # noqa: F401 - on_config builds MkDocs' own script value
+        except ImportError:
+            self.skipTest("mkdocs is not installed; the hook runs only inside MkDocs")
+        with self._player_download() as (_, download):
+            for build in range(2):
+                config = mkdocs_hook.on_config(
+                    {"extra_css": [], "extra_javascript": []}
+                )
+                self.assertEqual(download.call_count, build + 1)
+                self.assertEqual(
+                    [str(script) for script in config["extra_javascript"]],
+                    [mkdocs_hook.LOADER_URI],
+                )
+                files = _Files(
+                    [
+                        mkdocs_hook.CSS_URI,
+                        *[
+                            f"{mkdocs_hook.PLAYER_URI}/{name}"
+                            for name in mkdocs_hook.EXPECTED_PLAYER_FILES
+                        ],
+                    ]
+                )
+                with self.assertLogs(
+                    "mkdocs.plugins.praetor_figures", level="WARNING"
+                ):
+                    mkdocs_hook.on_files(files, config)
+                self.assertEqual(download.call_count, build + 1)
+
+    def test_build_asset_cache_stays_isolated_across_builds(self):
+        """Cached assets apply only to the config on_config resolved them for."""
+        all_uris = [
+            mkdocs_hook.CSS_URI,
+            *(
+                f"{mkdocs_hook.PLAYER_URI}/{name}"
+                for name in mkdocs_hook.EXPECTED_PLAYER_FILES
+            ),
+        ]
+        with self._player_download() as (lock, download):
+            config_a = mkdocs_hook.on_config(
+                {"extra_css": [], "extra_javascript": [mkdocs_hook.LOADER_URI]}
+            )
+            self.assertEqual(download.call_count, 1)
+            self.assertEqual(config_a["extra_javascript"], [mkdocs_hook.LOADER_URI])
+
+            write(lock, json.dumps({"release": ""}))
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as unconfigured_logs:
+                mkdocs_hook.on_files(_Files(all_uris), {})
+            self.assertEqual(len(unconfigured_logs.output), 1)
+
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as config_a_logs:
+                mkdocs_hook.on_files(_Files(all_uris), config_a)
+            self.assertEqual(len(config_a_logs.output), len(all_uris))
+            self.assertEqual(download.call_count, 1)
+
+            config_b = mkdocs_hook.on_config(
+                {"extra_css": [], "extra_javascript": [mkdocs_hook.LOADER_URI]}
+            )
+            self.assertEqual(config_b["extra_javascript"], [])
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as config_b_logs:
+                mkdocs_hook.on_files(_Files(all_uris), config_b)
+            self.assertEqual(len(config_b_logs.output), 1)
+            with self.assertLogs(
+                "mkdocs.plugins.praetor_figures", level="WARNING"
+            ) as stale_a_logs:
+                mkdocs_hook.on_files(_Files(all_uris), config_a)
+            self.assertEqual(len(stale_a_logs.output), 1)
 
     def test_a_site_build_renders_figures_and_publishes_the_stylesheet_and_the_player(
         self,
@@ -561,16 +668,20 @@ class Hook(unittest.TestCase):
                 logs.output[0],
             )
 
+    def _assert_css_only_with_warning(self) -> str:
+        """Check that only CSS ships and return the single warning for inspection."""
+        with self.assertLogs("mkdocs.plugins.praetor_figures", level="WARNING") as logs:
+            published = mkdocs_hook.published_files()
+        self.assertEqual(published, [(mkdocs_hook.CSS_URI, mkdocs_hook.CSS_FILE)])
+        self.assertEqual(len(logs.output), 1)
+        return logs.output[0]
+
     def test_missing_lock_warns_and_publishes_no_player(self):
+        """A missing lock keeps static figures available and warns the author."""
         with tempfile.TemporaryDirectory() as directory:
             self.use_absent_local_player(Path(directory))
-            with self.assertLogs(
-                "mkdocs.plugins.praetor_figures", level="WARNING"
-            ) as logs:
-                published = mkdocs_hook.published_files()
-            self.assertEqual(published, [(mkdocs_hook.CSS_URI, mkdocs_hook.CSS_FILE)])
-            self.assertEqual(len(logs.output), 1)
-            self.assertIn("player.lock.json is missing", logs.output[0])
+            warning = self._assert_css_only_with_warning()
+            self.assertIn("player.lock.json is missing", warning)
 
     def test_lock_repository_over_plain_http_is_refused(self):
         with self.assertRaises(mkdocs_hook.CheckError):
@@ -730,6 +841,88 @@ class Hook(unittest.TestCase):
             ):
                 mkdocs_hook.download_player_archive(valid_url)
 
+    def test_redirect_request_preserves_positional_and_keyword_semantics(self):
+        """Verify redirect_request supports urllib positional, mixed, and keyword calls."""
+        valid_url = "https://github.com/cordanaLLM/praetor/releases/download/v1.4.0/figures-player.tar.gz"
+        relative_target = (
+            "/cordanaLLM/praetor/releases/download/v1.4.0/figures-player.tar.gz"
+        )
+        cdn_target = "https://objects.githubusercontent.com/github-production-release-asset/123?sig=1"
+        disallowed_target = "https://evil.example/figures-player.tar.gz"
+        handler = mkdocs_hook._TrustedRedirectHandler()
+
+        kw_redirected = handler.redirect_request(
+            newurl=relative_target,
+            headers={},
+            msg="Found",
+            code=302,
+            fp=None,
+            req=Request(valid_url),
+        )
+        self.assertEqual(kw_redirected.full_url, valid_url)
+        mixed_redirected = handler.redirect_request(
+            Request(valid_url), None, 302, msg="Found", headers={}, newurl=cdn_target
+        )
+        self.assertEqual(mixed_redirected.full_url, cdn_target)
+
+        with self.assertRaises(mkdocs_hook.CheckError):
+            handler.redirect_request(
+                req=Request(valid_url),
+                fp=None,
+                code=302,
+                msg="Found",
+                headers={},
+                newurl=disallowed_target,
+            )
+        for bad_call in (
+            lambda: handler.redirect_request(
+                Request(valid_url), None, 302, "Found", {}
+            ),
+            lambda: handler.redirect_request(
+                Request(valid_url), None, 302, "Found", {}, cdn_target, extra=1
+            ),
+            lambda: handler.redirect_request(
+                Request(valid_url),
+                None,
+                302,
+                "Found",
+                {},
+                cdn_target,
+                req=Request(valid_url),
+            ),
+        ):
+            with self.assertRaises(TypeError):
+                bad_call()
+
+    def test_redirect_handler_http_error_302_validates_targets(self):
+        """Verify urllib http_error_302 delegation validates allowed and disallowed hosts."""
+        valid_url = "https://github.com/cordanaLLM/praetor/releases/download/v1.4.0/figures-player.tar.gz"
+        cdn_target = "https://objects.githubusercontent.com/github-production-release-asset/123?sig=1"
+        handler = mkdocs_hook._TrustedRedirectHandler()
+        opener = mock.MagicMock()
+        handler.add_parent(opener)
+
+        allowed_req = Request(valid_url)
+        allowed_req.timeout = mkdocs_hook.DOWNLOAD_TIMEOUT_SECONDS
+        handler.http_error_302(
+            allowed_req, io.BytesIO(), 302, "Found", {"location": cdn_target}
+        )
+        self.assertEqual(opener.open.call_count, 1)
+        self.assertEqual(opener.open.call_args.args[0].full_url, cdn_target)
+
+        opener.open.reset_mock()
+        blocked_req = Request(valid_url)
+        blocked_req.timeout = mkdocs_hook.DOWNLOAD_TIMEOUT_SECONDS
+        with self.assertRaises(mkdocs_hook.CheckError):
+            handler.http_error_302(
+                blocked_req,
+                io.BytesIO(),
+                302,
+                "Found",
+                {"location": "https://evil.example/figures-player.tar.gz"},
+            )
+        opener.open.assert_not_called()
+
     @staticmethod
     def fake_response(payload: bytes, url: str = ""):
         """Return a context-managed mock HTTP response wrapping bytes payload."""
@@ -868,6 +1061,7 @@ class Hook(unittest.TestCase):
                     mkdocs_hook.published_files()
 
     def test_lock_404_download_error_warns_and_publishes_no_player(self):
+        """A missing release names the version and HTTP status in the warning."""
         def raise_404(url, timeout=0):
             raise HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
 
@@ -886,17 +1080,12 @@ class Hook(unittest.TestCase):
                     }
                 ),
             )
-            with self.assertLogs(
-                "mkdocs.plugins.praetor_figures", level="WARNING"
-            ) as logs:
-                published = mkdocs_hook.published_files()
-            self.assertEqual(published, [(mkdocs_hook.CSS_URI, mkdocs_hook.CSS_FILE)])
-            self.assertEqual(len(logs.output), 1)
-            self.assertIn("v1.4.0", logs.output[0])
-            self.assertIn("404", logs.output[0])
+            warning = self._assert_css_only_with_warning()
+            self.assertIn("v1.4.0", warning)
+            self.assertIn("404", warning)
             self.assertIn(
                 "has no release; figures render as SVG (no interactive player)",
-                logs.output[0],
+                warning,
             )
 
 
