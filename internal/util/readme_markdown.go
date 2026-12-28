@@ -230,9 +230,7 @@ func (d *readmeSource) markBlock(block ast.Node, id int) {
 	}
 	lines := block.Lines()
 	for i := 0; i < lines.Len(); i++ {
-		line := &d.lines[d.lineAt(lines.At(i).Start)]
-		line.Paragraph = id
-		line.layout = readmeLayout(block)
+		d.lines[d.lineAt(lines.At(i).Start)].Paragraph = id
 	}
 }
 
@@ -278,6 +276,10 @@ func (b readmeHTMLBlock) Close(node ast.Node, r text.Reader, pc parser.Context) 
 			end = block.ClosureLine.Stop
 		}
 		first := lines.At(0)
+		// Nested HTML is raw too, even where markBlock skips the container.
+		for i, last := b.doc.lineAt(first.Start), b.doc.lineAt(end-1); i <= last; i++ {
+			b.doc.lines[i].layout = true
+		}
 		b.doc.html = append(b.doc.html, first.WithStop(end))
 	}
 }

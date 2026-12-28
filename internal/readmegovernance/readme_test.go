@@ -680,6 +680,8 @@ func TestReconcileMixedPre(t *testing.T) {
 		{"Literal \\<!-- delimiter.\n\n" + multiline, false},
 		{"Literal \\\\<!-- delimiter.\n\n" + multiline + "\n-->", true},
 		{"<div>\\<!-- " + multiline + " --></div>", true},
+		{"> <div>\\<!-- " + custom + " --></div>", true},
+		{"- <div>\\<!-- " + custom + " --></div>", true},
 		{"<div><pre>" + multiline + "</pre></div>", true},
 		{"<div><pre>\n\n" + legacyHISS16Badge + "\n</pre>" + custom + "</div>", false},
 		{"<pre>demo</pre>" + legacyHISS16Badge, false},
