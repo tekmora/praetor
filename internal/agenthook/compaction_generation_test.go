@@ -209,3 +209,26 @@ func TestGeminiRecoveryFinishedDuringRead(t *testing.T) {
 		t.Fatalf("lost restore after publication: %v", err)
 	}
 }
+
+// TestLinkedRestoreLongMainLedger keeps both pointers usable from a separate checkout.
+func TestLinkedRestoreLongMainLedger(t *testing.T) {
+	root := compactionRepository(t, plantedTask)
+	parent := filepath.Dir(root)
+	mainPath := filepath.Join(parent, strings.Repeat("r", max(8, maxRestoreRow-len([]rune(parent)))))
+	if err := os.Rename(root, mainPath); err != nil {
+		t.Fatal(err)
+	}
+	gitCompaction(t, mainPath, "add", ".gitignore", ".standards.yaml")
+	gitCompaction(t, mainPath, "commit", "-qm", "init")
+	linked := filepath.Join(parent, "linked")
+	gitCompaction(t, mainPath, "worktree", "add", "-q", "-b", "side", linked)
+	restore := func() string {
+		_, text := delivered(t, compact(t, "claude", "compact-restore", linked, config.CompactionSettings{}, restoreFields))
+		return text
+	}
+	compact(t, "claude", "pre-compact", linked, config.CompactionSettings{}, map[string]any{"trigger": "manual"})
+	requireText(t, "shared ledger", restore(),
+		[]string{plantedTask, "main worktree: .workingdir/OPEN.md", "main worktree: .workingdir/checkpoints/"}, nil)
+	writeFile(t, filepath.Join(linked, ".workingdir", "OPEN.md"), "# Open\n\n- [ ] LOCAL-TASK\n")
+	requireText(t, "own ledger", restore(), []string{"LOCAL-TASK"}, []string{"main worktree:", plantedTask})
+}

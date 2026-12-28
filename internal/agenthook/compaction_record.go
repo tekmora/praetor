@@ -101,6 +101,7 @@ type pendingLine struct {
 // compactionStore locates one session's record.
 type compactionStore struct {
 	repo, ledger, dir, path string
+	shared                  bool // this linked checkout reads the main worktree state
 	// say states what a write replaced; nil where a row states nothing.
 	say        func(string)
 	keepDamage bool // an automatic check cannot consume a pending restore
@@ -123,7 +124,7 @@ func openCompactionStore(ctx context.Context, root, session string, create bool)
 		return compactionStore{}, err
 	}
 	dir := filepath.Join(location.WorkingDir, checkpointDirName)
-	store := compactionStore{repo: location.RepoDir, ledger: filepath.Join(location.WorkingDir, "OPEN.md"),
+	store := compactionStore{repo: location.RepoDir, shared: location.IsLinked, ledger: filepath.Join(location.WorkingDir, "OPEN.md"),
 		dir: dir, path: filepath.Join(dir, sessionHash(session)+".json")}
 	if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
 		return compactionStore{}, errors.New("the checkpoints entry is not a folder")

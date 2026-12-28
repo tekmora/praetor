@@ -38,9 +38,10 @@ const (
 // restoreView is what one restore returns: the state read now, the saved checkpoint as an
 // extra, and what still waits to be said.
 type restoreView struct {
-	path  string
-	live  compactionCheckpoint
-	saved *compactionCheckpoint
+	shared bool
+	path   string
+	live   compactionCheckpoint
+	saved  *compactionCheckpoint
 	// current: the latest unused snapshot is recent enough to offer as a fallback.
 	// Only the OpenCode plugin can pair events with a shared generation.
 	current bool
@@ -202,12 +203,21 @@ func restoreHead(view restoreView) string {
 	return text
 }
 
+// statePath names the owning worktree when a deep path needs shortening.
+func (v restoreView) statePath(path, short string) string {
+	if full := oneLine(path); utf8.RuneCountInString(full) <= maxRestoreRow {
+		return full
+	}
+	if v.shared {
+		return "main worktree: " + short
+	}
+	return short
+}
+
 // checkpointLine names a session snapshot without attributing it to a specific compaction.
 func checkpointLine(view restoreView) string {
-	path := oneLine(view.path)
-	if utf8.RuneCountInString(path) > maxRestoreRow {
-		path = filepath.ToSlash(filepath.Join(".workingdir", "checkpoints", filepath.Base(view.path)))
-	}
+	short := filepath.ToSlash(filepath.Join(".workingdir", "checkpoints", filepath.Base(view.path)))
+	path := view.statePath(view.path, short)
 	switch {
 	case view.saved == nil:
 		return "No checkpoint was saved before this compaction.\n"
@@ -242,10 +252,7 @@ func restoreFoot(point compactionCheckpoint, view restoreView) string {
 	if point.TasksRead {
 		text += fmt.Sprintf(" (%d open)", point.OpenTasks)
 	}
-	ledger := oneLine(point.Ledger)
-	if utf8.RuneCountInString(ledger) > maxRestoreRow {
-		ledger = ".workingdir/OPEN.md"
-	}
+	ledger := view.statePath(point.Ledger, ".workingdir/OPEN.md")
 	text += ": " + ledger + "\n"
 	notes := append(slices.Clone(view.notices), point.Notes...)
 	for _, note := range notes[:min(len(notes), maxRestoreNotes)] {

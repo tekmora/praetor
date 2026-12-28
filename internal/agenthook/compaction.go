@@ -495,7 +495,7 @@ func (c compactionCall) restore(ctx context.Context, result *compactionResult) {
 // lines of this event go into it, so it stays inside its bound.
 func (c compactionCall) returnState(ctx context.Context, live compactionCheckpoint, result *compactionResult) {
 	traits := compactionClients[c.client]
-	view := restoreView{path: c.store.path, live: live, carried: result.lines}
+	view := restoreView{path: c.store.path, shared: c.store.shared, live: live, carried: result.lines}
 	var generation restoreEpoch
 	deferDelivery := traits.restorePerTurn || c.client == "opencode"
 	var marked bool
