@@ -102,15 +102,35 @@ func TestReviewDispatchHeadRace(t *testing.T) {
 // TestReviewDispatchAmbiguousRun rejects runs that the selected head shares with a different pull request.
 func TestReviewDispatchAmbiguousRun(t *testing.T) {
 	sha := strings.Repeat("a", 40)
-	for _, refs := range []string{"[]", `[{"number":2}]`, `[{"number":1},{"number":2}]`} {
-		t.Run(refs, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, refs, newer string
+	}{
+		{"unlinked", "[]", ""},
+		{"unrelated", `[{"number":2}]`, ""},
+		{"shared", `[{"number":1},{"number":2}]`, ""},
+		{"newer unlinked success", "[]", "success"},
+		{"newer shared running", `[{"number":1},{"number":2}]`, "in_progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := reviewFixtures(t)
 			prepareTargetedReview(t, dir, sha)
 			writeReviewFixture(t, dir, "current-pr.json", fmt.Sprintf(
 				`{"number":1,"state":"open","draft":false,"head":{"sha":%q,"repo":{"full_name":"fixture/fork"}}}`, sha))
 			writeReviewFixture(t, dir, "event.json", fmt.Sprintf(
 				`{"inputs":{"pull_request_number":"1","expected_head_sha":%q}}`, sha))
-			runs := strings.Replace(reviewForkRun("fixture/fork", sha), `"pull_requests":[]`, `"pull_requests":`+refs, 1)
+			runs := strings.Replace(reviewForkRun("fixture/fork", sha), `"pull_requests":[]`, `"pull_requests":`+tc.refs, 1)
+			if tc.newer != "" {
+				// The older held run is uniquely linked. Selecting it would
+				// supersede a later run that cannot authorize a targeted retry.
+				older := strings.Replace(reviewForkRun("fixture/fork", sha), `"pull_requests":[]`, `"pull_requests":[{"number":1}]`, 1)
+				runs = strings.NewReplacer(`"id":42`, `"id":43`, `"run_number":8`, `"run_number":9`).Replace(runs)
+				if tc.newer == "success" {
+					runs = strings.Replace(runs, `"failure"`, `"success"`, 1)
+				} else {
+					runs = strings.Replace(runs, `"status":"completed","conclusion":"failure"`, `"status":"in_progress","conclusion":null`, 1)
+				}
+				runs = strings.TrimSuffix(older, "]}") + "," + strings.TrimPrefix(runs, `{"workflow_runs":[`)
+			}
 			writeReviewFixture(t, dir, "runs.json", runs)
 			out, err := runReviewScript(t, dir, "GITHUB_EVENT_NAME=workflow_dispatch\n"+reviewHoldReleaseScript)
 			if err != nil {
