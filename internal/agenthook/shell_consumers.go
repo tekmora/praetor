@@ -118,8 +118,8 @@ const (
 
 // shellScanned is told of each counted step of the reader and its size. The size is one for a word asked whether it stands in front
 // of a command name ("front") and for a frame that closes ("close"). It is the bytes of the opening sign for a group or substitution
-// in the command list ("list"), and the bytes of the text for the other steps. It does nothing: only the tests of the reader's work
-// replace it.
+// in the command list ("list"), and the bytes of the text for the other steps: "commit" is the text of a command searched for a git
+// call, "program" a word read for the name of its program. It does nothing: only the tests of the reader's work replace it.
 var shellScanned = func(string, int) {}
 
 // shellPrefixWord tells whether word stands in front of a command name: an assignment or a reserved word.
@@ -142,6 +142,7 @@ func shellCommandWord(words []string) (string, int) {
 // shellProgramName is the base name of the program, empty for a name that a substitution builds.
 func shellProgramName(words []string) string {
 	word, _ := shellCommandWord(words)
+	shellScanned("program", len(word))
 	if strings.Contains(word, "$(") || strings.Contains(word, "`") {
 		return ""
 	}
