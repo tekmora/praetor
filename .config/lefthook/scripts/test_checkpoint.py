@@ -983,8 +983,7 @@ class CheckpointTests(unittest.TestCase):
 
         with (
             patched("common", "_is_worktree_touched", side_effect=match_and_replace),
-            patched("common", "_mark_worktrees", side_effect=OSError),
-            self.assertRaises(OSError),
+            self.assertRaisesRegex(OSError, "worktree identity changed while matching paths"),
         ):
             self.record_tool("matching", tree)
         self.record_tool("matching", tree)
@@ -1006,8 +1005,7 @@ class CheckpointTests(unittest.TestCase):
 
         with (
             patched("common", "_touched_paths", side_effect=discover_and_replace),
-            patched("common", "_mark_worktrees", side_effect=OSError),
-            self.assertRaises(OSError),
+            self.assertRaisesRegex(OSError, "worktree identity changed while recording markers"),
         ):
             self.record_tool("after", tree)
         self.record_tool("after", tree)

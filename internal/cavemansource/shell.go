@@ -3,6 +3,7 @@ package cavemansource
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -403,27 +404,17 @@ func finishQuotedShellWord(value string, end int, decoded string) (shellWord, in
 	return shellWord{value: decoded, quoted: true}, end + 1, nil
 }
 
-// plainHereDoc accepts a single cat command with an optional stderr redirect.
-// A pipeline or another command on this line could change or add output.
-func plainHereDoc(before, after string) bool {
-	args, cat := strings.CutPrefix(before, "cat")
-	if !cat || strings.HasPrefix(args, "1") {
-		return false
-	}
-	suffix, _, comment := strings.Cut(after, "#")
-	if comment && !strings.HasSuffix(suffix, " ") && !strings.HasSuffix(suffix, "\t") {
-		return false
-	}
-	return onlyStderrRedirect(args) && onlyStderrRedirect(suffix)
-}
+// Match only a literal cat reading standard input. A descriptor must start
+// a word and touch its redirect operator: "cat 0 <<" also reads a file named 0.
+// An output redirect may appear on either side of the here-document.
+var (
+	catInput  = regexp.MustCompile(`^cat(?:[ \t]+--)?(?:[ \t]+-)?(?:(?:[ \t]+0*1|[ \t]*)>&[ \t]*2)?(?:[ \t]+0+|[ \t]*)$`)
+	catSuffix = regexp.MustCompile(`^(?:[ \t]*(?:0*1)?>&[ \t]*2)?(?:[ \t]+#.*|[ \t]*)$`)
+)
 
-// onlyStderrRedirect accepts no operands beyond a literal stdout-to-stderr redirect.
-func onlyStderrRedirect(text string) bool {
-	switch strings.Trim(text, " \t") {
-	case "", ">&2", "1>&2":
-		return true
-	}
-	return false
+// plainHereDoc rejects additional inputs, pipelines and compound declarations.
+func plainHereDoc(before, after string) bool {
+	return catInput.MatchString(before) && catSuffix.MatchString(after)
 }
 
 // extractHereDoc reads one supported declaration through its physical closing line.
