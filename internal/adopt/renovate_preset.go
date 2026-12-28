@@ -291,7 +291,7 @@ func (p sharedPreset) entries(data []byte, paths []string, branch string) ([3]ow
 		files, err = renderRenovateRule(declared)
 	}
 	engine, engineErr := renderRenovateEngineRule()
-	formerEngine, formerEngineErr := formerEngineRule()
+	formerEngine, formerEngineErr := formerEngineRules()
 	pin, pinErr := renderRenovatePinManager(branch)
 	formerPins, formerPinsErr := formerEnginePins(branch, forge.FallbackDefaultBranch)
 	out, foreign := ruledOut(rules)
@@ -299,7 +299,7 @@ func (p sharedPreset) entries(data []byte, paths []string, branch string) ([3]ow
 		{member: "packageRules", name: filesEntryName, description: renovateRuleDescription, want: files,
 			earlier: isWrittenFilesRule, has: p.has(declared, "matchFileNames"), foreign: foreign, out: out},
 		{member: "packageRules", name: engineEntryName, description: renovateEngineDescription, want: engine,
-			earlier: sameAsOneOf(formerEngine), has: p.has(renovateEngineNames(), "matchPackageNames"), foreign: foreign, out: out},
+			earlier: sameAsOneOf(formerEngine...), has: p.has(renovateEngineNames(), "matchPackageNames"), foreign: foreign, out: out},
 		{member: "customManagers", name: pinEntryName, description: renovatePinDescription, want: pin,
 			earlier: sameAsOneOf(formerPins...),
 			has:     branch == forge.FallbackDefaultBranch && slices.ContainsFunc(p.managers, sameAsOneOf(pin))},

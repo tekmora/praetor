@@ -101,6 +101,7 @@ const (
         "tekmora/praetor",
         "tekmora/praetor/**"
       ],
+      "minimumReleaseAge": "7 days",
       "enabled": false
     }`
 	writtenPinEntry = `    {

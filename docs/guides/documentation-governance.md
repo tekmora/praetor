@@ -1218,13 +1218,17 @@ host symlink support.
 The `renovate-engine-bumps` audit gate requires an existing Renovate configuration to disable
 engine package updates. Adoption adds an owned `packageRules` entry with
 `matchPackageNames`, `enabled: false` and a description identifying coordinated adoption.
+The rule also sets `minimumReleaseAge` to `7 days` because Semgrep checks the age even on
+disabled package selectors. This value applies only to the engine entry. It does not delay
+updates to other packages. Adoption upgrades an unmodified previous engine entry in place.
+
 The names derive from the engine module and tool constants: they cover Go module and tool
 pins, GitHub Action references and reusable workflow references. Engine changes therefore
 arrive together with refreshed configuration in one adoption pull request.
 
 The managed-file rule remains separate. An equivalent adopter rule counts only when its
-members are `description`, `matchPackageNames` and `enabled: false`; extra matchers cannot
-prove engine suppression. A later rule that may re-enable updates invalidates an earlier
+members are `description`, `matchPackageNames`, `enabled: false` and optionally the same
+seven-day age. Extra matchers cannot prove engine suppression. A later rule that may re-enable updates invalidates an earlier
 engine rule. Adoption reports an unsafe configuration and leaves its bytes intact instead
 of reordering adopter rules. The engine repository itself is exempt by its Go module
 identity, and audit prints `[SKIP]`. A repository without Renovate configuration prints a

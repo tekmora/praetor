@@ -202,3 +202,47 @@ func TestRenovateEngineEquivalentRulesTogether(t *testing.T) {
 	line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 	checkRepositoryVerdict(t, line, err, false, "renovate-engine-bumps")
 }
+
+func TestRenovateEngineReleaseAge(t *testing.T) {
+	const age = `"minimumReleaseAge": "7 days"`
+	previous := strings.Replace(writtenEngineEntry, age+",\n      ", "", 1)
+	for _, tc := range []struct{ name, input string }{
+		{"new", "{}"},
+		{"previous", `{"packageRules":[` + previous + `]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed, err := mergeRenovateEngineRule(t.Context(), []byte(tc.input))
+			if err != nil || !changed || !strings.Contains(string(got), age) {
+				t.Fatalf("age missing or unchanged: %s (%v)", got, err)
+			}
+			assertRenovateEnginePins(t, string(got))
+			if _, again, err := mergeRenovateEngineRule(t.Context(), got); again || err != nil {
+				t.Fatalf("second adoption changed the rule: %t (%v)", again, err)
+			}
+		})
+	}
+}
+
+func TestRenovateEngineAgeCannotReplaceDisable(t *testing.T) {
+	const header = `{"packageRules":[{"matchPackageNames":["**"],`
+	for _, suffix := range []string{
+		`"minimumReleaseAge":"7 days"`,
+		`"minimumReleaseAge":"7 days","enabled":true`,
+		`"minimumReleaseAge":"7 days","matchManagers":["gomod"],"enabled":false`,
+		`"minimumReleaseAge":false,"enabled":false`,
+	} {
+		missing, err := renovateEngineUncovered(t.Context(), []byte(header+suffix+`}]}`))
+		if err != nil || len(missing) != len(renovateEngineNames()) {
+			t.Errorf("unexpected engine exclusion from %s: %v, %v", suffix, missing, err)
+		}
+	}
+}
+
+func TestRenovateEnginePreviousAgeAudit(t *testing.T) {
+	root := t.TempDir()
+	previous := edited(t, writtenEngineEntry, `"minimumReleaseAge": "7 days",
+      `, "")
+	mustWrite(t, filepath.Join(root, "renovate.json"), `{"packageRules":[`+previous+`]}`)
+	line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
+	checkRepositoryVerdict(t, line, err, false, "renovate-engine-bumps")
+}

@@ -45,7 +45,9 @@ func earlierEntries(t *testing.T) []earlierEntry {
 	t.Helper()
 	former := edited(t, writtenPinEntry, currentPinAddress, formerPinAddress)
 	head := edited(t, former, `"currentValueTemplate": "main"`, `"currentValueTemplate": "HEAD"`)
-	engine := edited(t, writtenEngineEntry, `"cordanaLLM/praetor/**",
+	previous := edited(t, writtenEngineEntry, `"minimumReleaseAge": "7 days",
+      `, "")
+	engine := edited(t, previous, `"cordanaLLM/praetor/**",
         "tekmora/praetor",
         "tekmora/praetor/**"`, `"cordanaLLM/praetor/**"`)
 	fewer := edited(t, writtenFilesEntry, `".devcontainer/devcontainer.json",
@@ -55,6 +57,8 @@ func earlierEntries(t *testing.T) []earlierEntry {
 	return []earlierEntry{
 		{"pin following HEAD at the former address", pinEntryName, head, edited(t, head, `ya?ml$/"`, `ya?ml$/", "/^x$/"`)},
 		{"pin at the former address", pinEntryName, former, edited(t, former, `"git-refs"`, `"github-tags"`)},
+		{"engine entry before the age guard", engineEntryName, previous,
+			edited(t, previous, `"tekmora/praetor/**"`, `"tekmora/praetor/**", "acme/own-tool"`)},
 		{"engine entry with the former names alone", engineEntryName, engine,
 			edited(t, engine, `"cordanaLLM/praetor/**"`, `"cordanaLLM/praetor/**", "acme/own-tool"`)},
 		{"files entry with fewer paths", filesEntryName, fewer, edited(t, fewer, ".devcontainer/Dockerfile.praetor", "tools/own/package.json")},

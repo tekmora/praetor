@@ -337,7 +337,7 @@ func (c renovateCase) judgeEngine(ctx context.Context, text judged) (findings []
 	if c.engine || text.unreadable == nil && text.owned[1].covered() {
 		return nil, c.rel + " leaves the engine to " + renovateSharedPreset + ".", false
 	}
-	_, changed, err := mergeRenovateEngineRule(ctx, text.data)
+	_, changed, err := planRenovateEngineRule(ctx, text.data, false)
 	switch {
 	case err != nil:
 		_, readError := renovateEntries(text.data, "packageRules")

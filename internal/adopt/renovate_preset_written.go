@@ -5,8 +5,6 @@ package adopt
 
 import (
 	"encoding/json/jsontext"
-	"encoding/json/v2"
-	"fmt"
 	"maps"
 	"slices"
 
@@ -43,14 +41,17 @@ func formerEnginePins(branch, fallback string) ([]jsontext.Value, error) {
 	return managers, nil
 }
 
-// formerEngineRule is the engine entry as releases wrote it before the engine moved.
-func formerEngineRule() (jsontext.Value, error) {
-	raw, err := json.Marshal(renovateRule{Description: renovateEngineDescription, MatchPackageNames: formerEngineNames()},
-		json.Deterministic(true))
+// Earlier releases wrote both the former and current names without an age.
+func formerEngineRules() ([]jsontext.Value, error) {
+	former, err := engineRuleWithAge(formerEngineNames(), "")
 	if err != nil {
-		return nil, fmt.Errorf("render the former engine Renovate rule: %w", err)
+		return nil, err
 	}
-	return raw, nil
+	previous, err := engineRuleWithAge(renovateEngineNames(), "")
+	if err != nil {
+		return nil, err
+	}
+	return []jsontext.Value{former, previous}, nil
 }
 
 // sameAsOneOf returns a predicate for the entries equal to one of texts as JSON values.
