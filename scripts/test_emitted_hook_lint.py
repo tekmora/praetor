@@ -37,6 +37,7 @@ The policy is the one such a repository gets without configuring anything, per l
   formatting policy (black's default width) is checked by both tools; flake8 and E501 are
   limits, not formats. The hook sources are formatted by black alone, checked by flake8,
   and held to ruff's PLR rules (adopter ignore of PLR0913 and PLR2004 applied). The
+  interceptor and publication module also pass B905 and PLC0415. The
   checkpoint scripts adoption copies are held to ruff S603 and S607 with no per-file ignore,
   as an adopter's S rules read them: their one process start carries the dated waiver the
   engine's exceptions list records (with RUF100 so an adopter selecting RUF100 without S
@@ -99,7 +100,8 @@ GO_PINNED_TOOLS = ("gofumpt", "shfmt")
 SYSTEM_TOOLS = ("go", "gofmt", "shellcheck")
 # Lint names whose executable is not their own name.
 EXECUTABLE = {"ruff-check": "ruff", "ruff-format": "ruff", "ruff-plr": "ruff",
-              "ruff-process": "ruff", "ruff-ruf100": "ruff", "go-vet": "go"}
+              "ruff-pairs-imports": "ruff", "ruff-process": "ruff", "ruff-ruf100": "ruff",
+              "go-vet": "go"}
 # One lint run over a handful of small files; a hung tool must fail, not hang the gate.
 LINT_TIMEOUT_SECONDS = 120
 # Building and running the export compiles the registry's packages once.
@@ -487,6 +489,8 @@ class LintCase(unittest.TestCase):
                              "--line-length", str(width), *paths]],
             "ruff-plr": [[executable, "check", *ruff[1:], "--select", "PLR",
                           "--ignore", ",".join(RUFF_HOOK_PLR_IGNORE), *paths]],
+            "ruff-pairs-imports": [[executable, "check", *ruff[1:], "--target-version",
+                                    RUFF_TARGET, "--select", "B905,PLC0415", *paths]],
             "ruff-process": [[executable, "check", *ruff[1:], "--select",
                               ",".join(RUFF_PROCESS_RULES), *paths]],
             "ruff-ruf100": [[executable, "check", *ruff[1:], "--select", "RUF100", *paths]],
@@ -611,6 +615,11 @@ class EmittedSourcesTest(LintCase):
 
     def test_ruff_plr_accepts_hook_python(self):
         self.assertLintPasses("ruff-plr", self.hooks((".py",)))
+
+    def test_ruff_accepts_hook_pairs_and_imports(self):
+        files = self.hooks(("block_evasion.py", "checkpoint_publication.py"))
+        self.assertEqual(len(files), 2)
+        self.assertLintPasses("ruff-pairs-imports", files)
 
     def checkpoint_scripts(self):
         return {path: text for path, text in self.hooks((".py",)).items()
@@ -746,6 +755,16 @@ class PolicyFixtureTest(LintCase):
                   "".join(f"    if x == {i}: return {i}\n" for i in range(7)) +
                   "    return -1\n")
         self.assertLintFails("ruff-plr", {"returns.py": source}, "PLR0911")
+
+    def test_ruff_rejects_previous_hook_pairs_and_local_import(self):
+        fixtures = ROOT / "internal/adopt/testdata"
+        publication = fixtures / "checkpoint/checkpoint_publication"
+        for rule, path in (
+            ("B905", fixtures / "evasion/before-adjacent-pairs.block_evasion.py.txt"),
+            ("PLC0415", publication / "split-modules.checkpoint_publication.py.txt"),
+        ):
+            with self.subTest(rule=rule):
+                self.assertLintFails("ruff-pairs-imports", {"hook.py": script_text(path)}, rule)
 
     def test_ruff_process_rules_reject_a_second_process_start(self):
         source = ("import subprocess\n\n\ndef start(args):\n"
@@ -1074,7 +1093,8 @@ class ResolutionTest(unittest.TestCase):
         self.assertTrue(required)
 
     def test_lint_names_map_to_their_executables(self):
-        for name in ("ruff-check", "ruff-format", "ruff-plr", "ruff-process", "ruff-ruf100"):
+        for name in ("ruff-check", "ruff-format", "ruff-plr", "ruff-pairs-imports",
+                     "ruff-process", "ruff-ruf100"):
             self.assertEqual(EXECUTABLE[name], "ruff")
         self.assertEqual(EXECUTABLE["go-vet"], "go")
 

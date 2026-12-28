@@ -29,6 +29,12 @@ from checkpoint_base import (
     _run,
 )
 
+try:
+    import shlex
+except ModuleNotFoundError:
+    # Minimal Python lacks shlex. Keep the refusal without a repair command.
+    shlex = None
+
 
 def _ssh_transport_disabled(url):
     """Recognize an explicitly disabled SSH transport."""
@@ -114,10 +120,7 @@ def _validate_remote(url, repository, remote="origin"):
 
 def _remote_repair(remote, repository):
     """Offer the repair only where Python can quote both shell arguments."""
-    try:
-        import shlex
-    except ModuleNotFoundError:
-        # Minimal Python lacks shlex. Keep the refusal without a command.
+    if shlex is None:
         return ""
     target = shlex.quote(f"git@github.com:{repository}.git")
     name = shlex.quote(remote)

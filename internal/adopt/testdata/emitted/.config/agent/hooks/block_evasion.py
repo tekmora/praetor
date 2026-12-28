@@ -773,9 +773,14 @@ def unwrapped(words):
     return words
 
 
+def adjacent(words):
+    """Pair each word after the first with its predecessor."""
+    return ((words[i - 1], words[i]) for i in range(1, len(words)))
+
+
 def subcommand(args):
     """The first word of git or gh that is no option and no value of a global option."""
-    for before, arg in zip([""] + args, args):
+    for before, arg in adjacent(["", *args]):
         if not arg.startswith("-") and before not in GLOBAL_VALUE_OPTIONS:
             return arg
     return ""
@@ -800,13 +805,10 @@ def reads_data(words):
 
 def ends_options(words):
     """Tell whether -- ends the options of git: behind a word that takes no value."""
-    for before, word in zip(words, words[1:]):
+    for before, word in adjacent(words):
         if word == "--":
-            value = before.startswith("-") and not any(
-                sign in before for sign in "=\"'"
-            )
-            value = value and not NO_VALUE.fullmatch(before)
-            if not value:
+            value = before.startswith("-") and not any(c in before for c in "=\"'")
+            if not value or NO_VALUE.fullmatch(before):
                 return True
     return False
 
@@ -814,7 +816,7 @@ def ends_options(words):
 def replace_mark(options):
     """With xargs -I the input only replaces a mark; nothing when the input is appended."""
     mark = ""
-    for word, following in zip(options, options[1:] + [""]):
+    for word, following in adjacent([*options, ""]):
         found = XARGS_REPLACE.match(word)
         if found:
             mark = found[1] or (following if word.endswith("I") else "{}")
@@ -826,7 +828,7 @@ def replace_mark(options):
 
 def replaced_in_data(mark, operands):
     """Tell whether mark stands in message and file operands alone, up to the end of options."""
-    for before, word in zip(operands, operands[1:]):
+    for before, word in adjacent(operands):
         if word == "--" and ends_options([before, word]):
             break
         data = word.startswith(("-m", "-F", "--message=", "--file="))

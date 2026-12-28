@@ -3667,7 +3667,7 @@ class MinimalPythonBundle(unittest.TestCase):
         # refusal below, and still reject any unconditional import of shlex.
         optional = {
             node.body[0]
-            for node in ast.walk(tree)
+            for node in tree.body
             if isinstance(node, ast.Try)
             and len(node.body) == 1
             and isinstance(node.body[0], ast.Import)
@@ -3694,16 +3694,18 @@ class MinimalPythonBundle(unittest.TestCase):
 
     def test_minimal_python_refuses_mismatch_without_unsafe_advice(self):
         """Without shlex the refusal carries no repair command."""
-        with (
-            mock.patch.dict(sys.modules, {"shlex": None}),
-            self.assertRaises(checkpoint.CheckpointError) as failure,
-        ):
-            checkpoint._validate_remote(
-                "git@github.com:old/demo.git", "new/demo", "team$HOME"
-            )
-        self.assertEqual(
-            str(failure.exception), "configured remote does not match repository"
-        )
+        path = Path(__file__).with_name("checkpoint_publication.py")
+        spec = importlib.util.spec_from_file_location("minimal_publication", path)
+        publication = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"shlex": None}):
+            spec.loader.exec_module(publication)
+        for remote in ("origin", "team$HOME"):
+            with self.subTest(remote=remote):
+                with self.assertRaises(checkpoint.CheckpointError) as failure:
+                    publication._validate_remote("git@github.com:old/demo.git", "new/demo", remote)
+                self.assertEqual(
+                    str(failure.exception), "configured remote does not match repository"
+                )
 
     def test_ordered_map_keeps_order_and_bounds_threads(self):
         seen = []
