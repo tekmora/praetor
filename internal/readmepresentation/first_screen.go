@@ -22,7 +22,7 @@ func checkFirstScreenLayout(lines []string, relPath string, findings *[]Finding)
 	view := presentationLines(lines)
 	first, limit := -1, len(view)
 	for i, line := range view {
-		if line.heading != "" {
+		if line.isH2 {
 			limit = i
 			break
 		}
@@ -188,7 +188,7 @@ func checkLowerBadges(lines []presentationLine, from int, relPath string, findin
 	nearEnd := true
 	roadmap := matchHeadingKeywordClass("roadmap")
 	for i := len(lines) - 1; i >= from; i-- {
-		if lines[i].heading == "" {
+		if !lines[i].isH2 {
 			continue
 		}
 		lower := strings.ToLower(lines[i].heading)

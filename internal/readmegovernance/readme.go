@@ -44,7 +44,7 @@ var (
 	// ErrInvalidState is returned for an impossible renderer input.
 	ErrInvalidState = errors.New("README governance state is invalid")
 
-	legacyBadge = regexp.MustCompile(`(?mi)^\[!\[HISS(?:-16)?[ \t]+(?:Compliant|Adopted)\]\(https://img\.shields\.io/badge/Standards-HISS(?:--16)?%20(?:Compliant|Adopted)(?:%20\([0-9]+%20baselined\))?-(?:brightgreen|yellow)\)\]\([^\r\n]+\)[ \t]*(?:\r?\n|$)`)
+	legacyBadge = regexp.MustCompile(`(?i)^\[!\[HISS(?:-16)?[ \t]+(?:Compliant|Adopted)\]\(https://img\.shields\.io/badge/Standards-HISS(?:--16)?%20(?:Compliant|Adopted)(?:%20\([0-9]+%20baselined\))?-(?:brightgreen|yellow)\)\]\([^()\s]+\)[ \t]*$`)
 	customBadge = regexp.MustCompile(`(?mi)^.*\[!\[[^\]]*HISS[^\]]*\]\(https://img\.shields\.io/badge/[^\r\n]*HISS[^\r\n]*\).*$`)
 )
 
@@ -120,11 +120,8 @@ func Reconcile(content string, state State) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("README governance markers: %w", err)
 	}
-	if first >= 0 {
-		content = withoutManagedBlock(content, first, last)
-	}
-	cleaned := stripLegacyGenerated(content)
-	out := insertManagedBlock(cleaned, renderBlock(state, customBadge.MatchString(cleaned)))
+	cleaned, custom := withoutGenerated(content, first, last, true)
+	out := insertManagedBlock(cleaned, renderBlock(state, custom))
 	// The footer must still be discoverable within the scan budget and outside code fences.
 	start, _, err := util.FindMarkedBlock(out, Start, End)
 	if err != nil {
@@ -160,23 +157,74 @@ func Verify(content string, state State) error {
 	return nil
 }
 
-// withoutManagedBlock removes a validated span from LF text. Drop one following blank
-// separator at the top or between two separators, preserving all other lines verbatim.
-func withoutManagedBlock(content string, first, last int) string {
+// withoutGenerated removes the validated marker span and, during adoption, the old
+// generated lines. Only blank lines touching a removal or the new footer are replaced.
+func withoutGenerated(content string, first, last int, migrate bool) (string, bool) {
 	lines := strings.Split(content, "\n")
-	tail := lines[last+1:]
-	if len(tail) > 1 && tail[0] == "" && (first == 0 || lines[first-1] == "") {
-		tail = tail[1:]
+	kept := lines[:0]
+	var fence util.MarkdownFence
+	var custom bool
+	for i := 0; i < len(lines); {
+		count := 0
+		switch {
+		case i == first:
+			count = last - first + 1
+		case migrate && !fence.Inside(strings.TrimSpace(lines[i])):
+			count = legacySpan(lines[i:])
+			if count == 0 && customBadge.MatchString(lines[i]) {
+				custom = true
+			}
+		}
+		if count == 0 {
+			kept = append(kept, lines[i])
+			i++
+			continue
+		}
+		kept, i = joinAcrossRemoval(kept, lines, i+count)
 	}
-	return strings.Join(append(lines[:first], tail...), "\n")
+	if migrate {
+		kept = trimSeparator(kept)
+	}
+	return strings.Join(kept, "\n"), custom
 }
 
-func stripLegacyGenerated(content string) string {
-	content = legacyBadge.ReplaceAllString(content, "")
-	for _, legacy := range []string{legacyGovernanceCurrent, legacyGovernanceHISS16} {
-		content = strings.ReplaceAll(content, strings.Trim(legacy, "\n"), "")
+// joinAcrossRemoval leaves one blank line between surviving blocks. At EOF
+// the empty element supplies just the last source line's terminating newline.
+func joinAcrossRemoval(kept, lines []string, next int) ([]string, int) {
+	kept = trimSeparator(kept)
+	if len(kept) > 0 {
+		kept = append(kept, "")
 	}
-	return content
+	for next < len(lines) && strings.Trim(lines[next], " \t") == "" {
+		next++
+	}
+	return kept, next
+}
+
+// trimSeparator leaves hard breaks and indentation on nonblank lines intact.
+func trimSeparator(lines []string) []string {
+	for len(lines) > 0 && strings.Trim(lines[len(lines)-1], " \t") == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+var legacySections = [][]string{
+	strings.Split(strings.Trim(legacyGovernanceCurrent, "\n"), "\n"),
+	strings.Split(strings.Trim(legacyGovernanceHISS16, "\n"), "\n"),
+}
+
+// legacySpan matches only complete generated lines, never part of a user's paragraph.
+func legacySpan(lines []string) int {
+	if legacyBadge.MatchString(lines[0]) {
+		return 1
+	}
+	for _, section := range legacySections {
+		if len(lines) >= len(section) && slices.Equal(lines[:len(section)], section) {
+			return len(section)
+		}
+	}
+	return 0
 }
 
 // Reference labels of the block's badge links. Markdown reference labels are document-wide,
@@ -368,16 +416,12 @@ func baselineParagraph(state State) []string {
 	return []string{debtRecordedLine, count + debtRecordedSuffix}
 }
 
-// insertManagedBlock adds only the line breaks needed to separate the footer from LF text.
+// insertManagedBlock separates the footer from the last nonblank source line.
 func insertManagedBlock(content, block string) string {
-	separator := "\n\n"
-	switch {
-	case content == "" || strings.HasSuffix(content, "\n\n"):
-		separator = ""
-	case strings.HasSuffix(content, "\n"):
-		separator = "\n"
+	if content == "" {
+		return block + "\n"
 	}
-	return content + separator + block + "\n"
+	return content + "\n\n" + block + "\n"
 }
 
 // StripBlock removes the managed block and its adjacent blank separator. Content
@@ -391,9 +435,6 @@ func StripBlock(content string) string {
 	if err != nil || first < 0 {
 		return content
 	}
-	out := withoutManagedBlock(normalized, first, last)
-	if strings.HasSuffix(normalized, End+"\n") && strings.HasSuffix(out, "\n\n") {
-		out = strings.TrimSuffix(out, "\n")
-	}
+	out, _ := withoutGenerated(normalized, first, last, false)
 	return util.RestoreLineEndings(out, crlf)
 }

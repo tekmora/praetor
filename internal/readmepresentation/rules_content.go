@@ -255,16 +255,23 @@ func parseSvgWidth(content string) (float64, bool) {
 	return 0, false
 }
 
+// sectionHeading restricts the shared ATX parser to the level that delimits README sections.
+func sectionHeading(trimmed string) (string, bool) {
+	if !strings.HasPrefix(trimmed, "##") || strings.HasPrefix(trimmed, "###") {
+		return "", false
+	}
+	return util.MarkdownHeadingText(trimmed)
+}
+
 func checkSectionHeading(line string, lineNum int, relPath string, state *sectionState, findings, infos *[]Finding) {
 	trimmed := strings.TrimSpace(line)
 	if strings.Contains(trimmed, readmegovernance.Start) {
 		state.governanceSeen = true
 	}
-	text, ok := util.MarkdownHeadingText(trimmed)
-	if !ok || !strings.HasPrefix(trimmed, "## ") {
+	clean, ok := sectionHeading(trimmed)
+	if !ok {
 		return
 	}
-	clean := strings.TrimSpace(text)
 	if state.governanceSeen {
 		if !state.governanceInfoEmitted && infos != nil {
 			state.governanceInfoEmitted = true

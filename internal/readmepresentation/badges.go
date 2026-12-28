@@ -23,6 +23,7 @@ type presentationLine struct {
 	badges  []int
 	figure  bool
 	managed bool
+	isH2    bool
 }
 
 var (
@@ -82,10 +83,7 @@ func (line *presentationLine) parse(raw string, refs map[string]string) {
 		return // Indented code, including examples inside blockquotes.
 	}
 	line.raw = raw
-	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(trimmed, "## ") {
-		line.heading, _ = util.MarkdownHeadingText(trimmed)
-	}
+	line.heading, line.isH2 = sectionHeading(strings.TrimSpace(raw))
 	text := raw
 	if strings.Contains(text, "![") || strings.Contains(strings.ToLower(text), "<img") {
 		text = imageRe.ReplaceAllStringFunc(stripInlineCode(text), func(image string) string {
@@ -139,15 +137,24 @@ func imageSource(image string, refs map[string]string) (alt, src string) {
 	return m[1], refs[strings.ToLower(key)]
 }
 
-// Identify the image itself. The enclosing link and nearby group comments
-// cannot turn a different badge into a required one.
+// A release label in alt text can describe an opaque image, but cannot
+// override a badge path that displays a different subject, such as Go.
 func badgeRank(alt, src string) int {
-	if rank, ok := matchNamedBadgeGroup(strings.ToLower(strings.TrimSpace(alt))); ok {
+	rank, _ := matchNamedBadgeGroup(strings.ToLower(strings.TrimSpace(alt)))
+	if rank > 1 {
 		return rank
 	}
-	if strings.Contains(src, "/github/actions/workflow/status/") {
+	path, _, _ := strings.Cut(src, "?")
+	if strings.Contains(path, "/github/actions/workflow/status/") {
 		return 2
 	}
-	rank, _ := matchNamedBadgeGroup(strings.ToLower(imageAttribute(badgePathRe, src)))
+	label := strings.ToLower(imageAttribute(badgePathRe, path))
+	switch label {
+	case "v":
+		return 1
+	case "":
+		return rank
+	}
+	rank, _ = matchNamedBadgeGroup(label)
 	return rank
 }

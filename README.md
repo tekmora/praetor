@@ -6,7 +6,7 @@
 
 Praetor keeps repository checks, documentation and coding agent instructions in sync across your projects.
 
-  [![Version: Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
+  [![Release: unreleased](https://img.shields.io/badge/release-unreleased-64748b?style=for-the-badge)](https://github.com/tekmora/praetor/releases)
   [![Checks](https://img.shields.io/github/actions/workflow/status/tekmora/praetor/ci.yml?style=for-the-badge&label=checks)](https://github.com/tekmora/praetor/actions/workflows/ci.yml)
   [![License: EUPL 1.2](https://img.shields.io/badge/License-EUPL_1.2-blue.svg?style=for-the-badge)](LICENSES/EUPL-1.2.txt)
 
@@ -213,6 +213,7 @@ Developed in the open at [github.com/tekmora/praetor](https://github.com/tekmora
 
 ## Project status
 
+[![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
 [![HISS Governance](https://img.shields.io/badge/Standard-HISS_Governance-06B6D4?style=for-the-badge&logo=nasa)](https://tekmora.github.io/praetor/standards/hiss-spec/)
 [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP_Server-10B981?style=for-the-badge)](https://modelcontextprotocol.io)
 [![Dual-Surface Docs](https://img.shields.io/badge/llms.txt-Enabled-06B6D4?style=for-the-badge)](https://tekmora.github.io/praetor/llms.txt)

@@ -196,19 +196,57 @@ func TestReconcileNegativeRejectsInvalidAndMalformedInputs(t *testing.T) {
 
 const legacyHISS16Badge = "[![HISS-16 Compliant](https://img.shields.io/badge/Standards-HISS--16%20Compliant-brightgreen)](AGENTS.md)"
 
-// TestReconcileLegacyBadgeBeforeBlock preserves blank lines and code indentation across a moved block.
+// TestReconcileLegacyBadgeBeforeBlock keeps one separator and the original code indentation.
 func TestReconcileLegacyBadgeBeforeBlock(t *testing.T) {
-	for _, tc := range []struct{ padding, tail string }{
-		{"", "\n\n    demo\n"},
-		{" \t", "\n\n\n\tdemo\n"},
+	for _, tc := range []struct{ padding, separator, code string }{
+		{"", "\n\n", "    demo\n"},
+		{" \t", "\n\n\n", "\tdemo\n"},
 	} {
-		input := "# Demo\n" + legacyHISS16Badge + tc.padding + "\n" + previousBlock + tc.tail
+		input := "# Demo\n" + legacyHISS16Badge + tc.padding + "\n" + previousBlock + tc.separator + tc.code
 		got, changed, err := Reconcile(input, State{})
-		if err != nil || !changed || !strings.HasPrefix(got, "# Demo"+tc.tail+"\n"+Start+"\n") {
+		if err != nil || !changed || !strings.HasPrefix(got, "# Demo\n\n"+tc.code+"\n"+Start+"\n") {
 			t.Fatalf("legacy migration changed the example: got %q, changed=%v err=%v", got, changed, err)
 		}
 		if err := Verify(got, State{}); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestReconcileMarkdownJoin(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"indented code", "Intro.\n" + previousBlock + "\n    example\n", "Intro.\n\n    example\n"},
+		{"paragraphs", "Intro.  \n" + previousBlock + "\nNext line.\n", "Intro.  \n\nNext line.\n"},
+		{"legacy badge", "# Demo\n\n" + legacyHISS16Badge + "\n\nHuman text.\n", "# Demo\n\nHuman text.\n"},
+		{"padded join", "Intro.  \n \t\n" + previousBlock + "\n\t\n\texample\n", "Intro.  \n\n\texample\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed, err := Reconcile(tc.input, State{})
+			if err != nil || !changed || !strings.HasPrefix(got, tc.want+"\n"+Start+"\n") {
+				t.Fatalf("join = %q, changed=%v err=%v", got, changed, err)
+			}
+			if findings := testsupport.MarkdownFindings(got); len(findings) != 0 {
+				t.Fatalf("reconciled Markdown: %v", findings)
+			}
+			if err := Verify(got, State{}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReconcilePreservesUserLinksAndImages(t *testing.T) {
+	for _, line := range []string{
+		"[HISS-16 Compliant](AGENTS.md)",
+		"![HISS-16 Compliant](https://img.shields.io/badge/Standards-HISS--16%20Compliant-brightgreen)",
+		legacyHISS16Badge + " [Guide](guide.md)",
+		legacyHISS16Badge + " ![Diagram](diagram.png)",
+		"~~~markdown\n" + legacyHISS16Badge + "\n~~~",
+	} {
+		input := "# Demo\n\n" + line + "\n"
+		got, _, err := Reconcile(input, State{})
+		if err != nil || !strings.HasPrefix(got, input+"\n"+Start+"\n") {
+			t.Fatalf("user content %q changed: %q, err=%v", line, got, err)
 		}
 	}
 }
@@ -401,7 +439,7 @@ func TestReconcilePlacesOneFooter(t *testing.T) {
 		"first adoption": heading + body,
 		"before title":   previousBlock + "\n\n" + heading + body,
 		"after title":    heading + previousBlock + "\n\n" + body,
-		"middle":         heading + "Intro.  \n" + previousBlock + "\n" + strings.TrimPrefix(body, "Intro.  \n"),
+		"middle":         heading + strings.Replace(body, "## Usage\n\n", "## Usage\n"+previousBlock+"\n", 1),
 		"stale footer":   heading + body + "\n" + previousBlock,
 		"current footer": want,
 	} {

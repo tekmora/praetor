@@ -38,6 +38,9 @@ func TestPresentationFirstScreen(t *testing.T) {
 		{"reference image", intro + "[![Version][v]][home]" + checks + licence + "\n[v]: v?style=for-the-badge\n[home]: /", "", 0},
 		{"shortcut image", intro + "[![Version]](home)" + checks + licence + "\n\n[version]: v?style=for-the-badge", "", 0},
 		{"old Go badge", intro + "![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge)" + checks + licence, RuleIDBadgeBlock, 3},
+		{"relabeled Go badge", intro + "[![Version: Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://go.dev)" + checks + licence, RuleIDBadgeBlock, 3},
+		{"release link around language", intro + "[![Release](https://img.shields.io/badge/Python-3.14-blue?style=for-the-badge)](releases)" + checks + licence, RuleIDBadgeBlock, 3},
+		{"project release", intro + "[![Release](https://img.shields.io/github/v/release/acme/widgets?style=for-the-badge)](releases)" + checks + licence, "", 0},
 		{"linked html", intro + version + checks + "<a href=\"/LICENSE\">" + licence + "</a>", "", 0},
 		{"banner below title", "# Tools\n<img src='banner.png' height='120'>\nBuild tools.\n" + badges, "", 0},
 		{"linked banner", "[![Banner](header.png)](home)\n" + intro + badges, "", 0},
@@ -74,6 +77,26 @@ func TestPresentationFirstScreen(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { checkFirstScreen(t, tc.doc, tc.rule, tc.line) })
 	}
 	checkFooterBadges(t, body, extra)
+}
+
+func TestStatusSectionBoundaries(t *testing.T) {
+	const extra = "![Security](https://img.shields.io/badge/security-ok-blue?style=for-the-badge)"
+	const prefix = testsupport.ReadmeHeader + "## Status\n"
+	line := strings.Count(prefix, "\n") + 1
+	checkFirstScreen(t, prefix+extra+"\n##\tUsage\nMore.\n", RuleIDBadgeBlock, line)
+	checkFirstScreen(t, prefix+extra+"\n  ##\tUsage ###\nMore.\n", RuleIDBadgeBlock, line)
+	checkFirstScreen(t, prefix+extra+"\n##\nMore.\n", RuleIDBadgeBlock, line)
+	checkFirstScreen(t, prefix+extra+"\n##\tStatus\nMore.\n", RuleIDSections, line+1)
+	checkFirstScreen(t, testsupport.ReadmeHeader+"##\tStatus\n"+extra+"\n##\tLicence\n", "", 0)
+	for _, sample := range []string{"###\tUsage", "##Usage", "    ##\tUsage", "~~~\n##\tUsage\n~~~"} {
+		checkFirstScreen(t, prefix+extra+"\n\n"+sample+"\n", "", 0)
+	}
+	for _, sample := range []string{
+		"[Release](https://img.shields.io/github/v/release/acme/widgets?style=for-the-badge)",
+		"![Release](diagram.png)", "[![Go Version](go.png)](https://go.dev)",
+	} {
+		checkFirstScreen(t, prefix+sample+"\n##\tUsage\nMore.\n", "", 0)
+	}
 }
 
 // TestShortcutBadgePlacement checks the image's line and ignores literal examples and unused definitions.
