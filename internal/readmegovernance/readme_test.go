@@ -194,10 +194,28 @@ func TestReconcileNegativeRejectsInvalidAndMalformedInputs(t *testing.T) {
 	}
 }
 
+const legacyHISS16Badge = "[![HISS-16 Compliant](https://img.shields.io/badge/Standards-HISS--16%20Compliant-brightgreen)](AGENTS.md)"
+
+// TestReconcileLegacyBadgeBeforeBlock preserves blank lines and code indentation across a moved block.
+func TestReconcileLegacyBadgeBeforeBlock(t *testing.T) {
+	for _, tc := range []struct{ padding, tail string }{
+		{"", "\n\n    demo\n"},
+		{" \t", "\n\n\n\tdemo\n"},
+	} {
+		input := "# Demo\n" + legacyHISS16Badge + tc.padding + "\n" + previousBlock + tc.tail
+		got, changed, err := Reconcile(input, State{})
+		if err != nil || !changed || !strings.HasPrefix(got, "# Demo"+tc.tail+"\n"+Start+"\n") {
+			t.Fatalf("legacy migration changed the example: got %q, changed=%v err=%v", got, changed, err)
+		}
+		if err := Verify(got, State{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestReconcileBoundaryPreservesCustomBadgeAndMigratesLegacyOutput(t *testing.T) {
 	custom := "[![HISS policy](https://img.shields.io/badge/Custom-HISS-blue)](policy.md)"
-	legacy := "[![HISS-16 Compliant](https://img.shields.io/badge/Standards-HISS--16%20Compliant-brightgreen)](AGENTS.md)"
-	input := custom + "\n" + legacy + legacyGovernanceHISS16 + "\nHuman tail.\n"
+	input := custom + "\n" + legacyHISS16Badge + legacyGovernanceHISS16 + "\nHuman tail.\n"
 	state := State{
 		BaselineKnown:        true,
 		DocumentationEnabled: true,
@@ -208,7 +226,7 @@ func TestReconcileBoundaryPreservesCustomBadgeAndMigratesLegacyOutput(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(out, custom) != 1 || strings.Contains(out, legacy) || strings.Contains(out, "standardsctl audit") {
+	if strings.Count(out, custom) != 1 || strings.Contains(out, legacyHISS16Badge) || strings.Contains(out, "standardsctl audit") {
 		t.Fatalf("legacy migration changed custom content or retained generated output:\n%s", out)
 	}
 	if strings.Contains(out, "Standards-HISS%20Adopted") {
@@ -224,7 +242,7 @@ func TestReconcileBoundaryPreservesCustomBadgeAndMigratesLegacyOutput(t *testing
 
 func TestReconcileBoundaryMigratesEveryShippedFalseComplianceBadge(t *testing.T) {
 	cases := map[string]string{
-		"hiss-16": "[![HISS-16 Compliant](https://img.shields.io/badge/Standards-HISS--16%20Compliant-brightgreen)](AGENTS.md)" + legacyGovernanceHISS16,
+		"hiss-16": legacyHISS16Badge + legacyGovernanceHISS16,
 		"current": "[![HISS Compliant](https://img.shields.io/badge/Standards-HISS%20Compliant-brightgreen)](AGENTS.md)" + legacyGovernanceCurrent,
 	}
 	for name, input := range cases {

@@ -6,7 +6,7 @@
 
 Praetor keeps repository checks, documentation and coding agent instructions in sync across your projects.
 
-  [![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
+  [![Version: Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
   [![Checks](https://img.shields.io/github/actions/workflow/status/tekmora/praetor/ci.yml?style=for-the-badge&label=checks)](https://github.com/tekmora/praetor/actions/workflows/ci.yml)
   [![License: EUPL 1.2](https://img.shields.io/badge/License-EUPL_1.2-blue.svg?style=for-the-badge)](LICENSES/EUPL-1.2.txt)
 
@@ -217,8 +217,8 @@ Developed in the open at [github.com/tekmora/praetor](https://github.com/tekmora
 [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP_Server-10B981?style=for-the-badge)](https://modelcontextprotocol.io)
 [![Dual-Surface Docs](https://img.shields.io/badge/llms.txt-Enabled-06B6D4?style=for-the-badge)](https://tekmora.github.io/praetor/llms.txt)
 [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
-<!-- praetor:funding-badges:start -->
-<!-- praetor:funding-badges:end -->
+  <!-- praetor:funding-badges:start -->
+  <!-- praetor:funding-badges:end -->
 
 <!-- praetor:readme-governance:start -->
 [![Documentation Governance][praetor-docs-badge]][praetor-docs-runs]

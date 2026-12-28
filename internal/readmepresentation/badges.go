@@ -26,11 +26,11 @@ type presentationLine struct {
 }
 
 var (
-	// Capture Markdown alt text, then either a URL or a reference label.
+	// Shortcut images omit the destination and use their alt text as the reference label.
 	// Permit one balanced parenthetical label such as (unreleased) in badge URLs.
 	// Consume an optional outer link without using it to classify the image.
 	imageRe = regexp.MustCompile(`(?i)\[?!\[([^\]]*)\]` +
-		`(?:\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+["'][^"']*["'])?\s*\)|\[([^\]]*)\])` +
+		`(?:\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+["'][^"']*["'])?\s*\)|\[([^\]]*)\])?` +
 		`(?:\](?:\([^)]*\)|\[[^\]]*\]))?|<img\b[^>]*>`)
 	imageRefRe   = regexp.MustCompile(`^ {0,3}\[([^\]]+)\]:\s*<?([^>\s]+)`)
 	imageSrcRe   = regexp.MustCompile(`(?i)\ssrc\s*=\s*["']?([^\s"'<>]+)`)
@@ -78,15 +78,21 @@ func presentationLines(lines []string) []presentationLine {
 // parse fills a presentation line from raw text by detecting level-two headings and classifying
 // images as figures or badges using reference links.
 func (line *presentationLine) parse(raw string, refs map[string]string) {
+	if leadingSpaces(stripBlockquote(raw)) > 3 {
+		return // Indented code, including examples inside blockquotes.
+	}
 	line.raw = raw
 	trimmed := strings.TrimSpace(raw)
-	if leadingSpaces(raw) <= 3 && strings.HasPrefix(trimmed, "## ") {
+	if strings.HasPrefix(trimmed, "## ") {
 		line.heading, _ = util.MarkdownHeadingText(trimmed)
 	}
 	text := raw
 	if strings.Contains(text, "![") || strings.Contains(strings.ToLower(text), "<img") {
 		text = imageRe.ReplaceAllStringFunc(stripInlineCode(text), func(image string) string {
 			alt, src := imageSource(image, refs)
+			if src == "" {
+				return image // An unresolved shortcut is literal text.
+			}
 			if !hasBadgeStyle(src) {
 				line.figure = true
 			} else if len(line.badges) < 4 {

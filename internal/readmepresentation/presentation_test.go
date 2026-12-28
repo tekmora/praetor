@@ -36,6 +36,8 @@ func TestPresentationFirstScreen(t *testing.T) {
 		{"unterminated badge", intro + strings.Replace(badges, "v-1-blue", "v-1_(unreleased-blue", 1), RuleIDBadgeBlock, 3},
 		{"three on one line", intro + badges, "", 0},
 		{"reference image", intro + "[![Version][v]][home]" + checks + licence + "\n[v]: v?style=for-the-badge\n[home]: /", "", 0},
+		{"shortcut image", intro + "[![Version]](home)" + checks + licence + "\n\n[version]: v?style=for-the-badge", "", 0},
+		{"old Go badge", intro + "![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge)" + checks + licence, RuleIDBadgeBlock, 3},
 		{"linked html", intro + version + checks + "<a href=\"/LICENSE\">" + licence + "</a>", "", 0},
 		{"banner below title", "# Tools\n<img src='banner.png' height='120'>\nBuild tools.\n" + badges, "", 0},
 		{"linked banner", "[![Banner](header.png)](home)\n" + intro + badges, "", 0},
@@ -72,6 +74,24 @@ func TestPresentationFirstScreen(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { checkFirstScreen(t, tc.doc, tc.rule, tc.line) })
 	}
 	checkFooterBadges(t, body, extra)
+}
+
+// TestShortcutBadgePlacement checks the image's line and ignores literal examples and unused definitions.
+func TestShortcutBadgePlacement(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\n"
+	const definition = "\n\n[Security]: https://img.shields.io/badge/security-ok-blue?style=for-the-badge\n"
+	line := strings.Count(prefix, "\n") + 1
+	for _, sample := range []string{"![Security]", "   ![security]", "[![Security]](report)", "![Security][]"} {
+		checkFirstScreen(t, prefix+sample+definition, RuleIDBadgeBlock, line)
+	}
+	for _, sample := range []string{
+		"[Security]", "![Security](icon.png)", "![Security][other]", "<!-- ![Security] -->",
+		"`![Security]`", "~~~md\n![Security]\n~~~", "    ![Security]", "\t![Security]",
+	} {
+		checkFirstScreen(t, prefix+sample+definition, "", 0)
+	}
+	checkFirstScreen(t, prefix+"![Security]\n\n~~~md"+definition+"~~~\n", "", 0)
+	checkFirstScreen(t, testsupport.ReadmeHeader+"## Status\n\n![Security]"+definition, "", 0)
 }
 
 // checkFooterBadges distinguishes closing sections from badges above substantive content.
@@ -470,6 +490,7 @@ func TestPresentation_Boundary_LineCapAndControlCharScrub(t *testing.T) {
 	}
 }
 
+// TestPresentation_Smoke_ExemplarAndRepoReadme requires a clean exemplar and a valid repository introduction.
 func TestPresentation_Smoke_ExemplarAndRepoReadme(t *testing.T) {
 	testDir := filepath.Join("testdata")
 	exemplar := readTestExemplar(t, testDir)
@@ -481,6 +502,12 @@ func TestPresentation_Smoke_ExemplarAndRepoReadme(t *testing.T) {
 	repoFindings, repoInfos, err := CheckFileWithInfo(t.Context(), repoRoot, "README.md")
 	if err != nil {
 		t.Fatalf("repo README smoke error: %v", err)
+	}
+	for _, finding := range repoFindings {
+		switch finding.RuleID {
+		case RuleIDAbsent, RuleIDBadgeBlock, RuleIDTagline:
+			t.Errorf("repository README introduction: %s", finding.String())
+		}
 	}
 	t.Logf("smoke counts: exemplar findings=%d infos=%d; repo README.md findings=%d infos=%d",
 		len(exFindings), len(exInfos), len(repoFindings), len(repoInfos))
