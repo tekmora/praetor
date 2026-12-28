@@ -124,6 +124,9 @@ A failed observation can leave a retry marker. A successful retry clears it in t
   mark the entire same set of worktrees. Paths, devices and inodes must match.
   A different worktree at the previous path cannot clear the retry marker.
 
+If input traversal reaches its node limit with values left to inspect, the recorder
+keeps ownership unknown. A partial set of matches cannot clear that observation.
+
 Only digests go into retry names. The recorder never saves command text. A killed
 recorder that could not record a retry, an opaque command that failed during discovery,
 or an unmatched retry keeps ownership unknown. A stop then checks recent activity.

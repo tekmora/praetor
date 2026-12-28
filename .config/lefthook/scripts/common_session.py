@@ -163,6 +163,8 @@ def _extract_strings(data):
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
+    if stack:
+        raise HookError("tool input exceeds the path discovery node limit")
     return result
 
 
@@ -352,8 +354,12 @@ def _touched_paths(payload, root, budget):
             continue
         if resolved == root:
             continue
-        if _is_worktree_touched(resolved, tool_name, tool_input, strings):
-            touched[str(resolved)] = resolved.stat()
+        before = resolved.stat()
+        matched = _is_worktree_touched(resolved, tool_name, tool_input, strings)
+        if not os.path.samestat(before, resolved.stat()):
+            raise OSError("worktree identity changed while matching paths")
+        if matched:
+            touched[str(resolved)] = before
     budget.timeout(SESSION_GIT_TIMEOUT)
     return touched
 

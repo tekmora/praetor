@@ -395,8 +395,19 @@ func plainHereDoc(before, after string) bool {
 	return false
 }
 
+// continuesShellLine detects a backslash-newline pair that can turn a command into an argument.
+func continuesShellLine(line string) bool {
+	if strings.HasPrefix(strings.TrimSpace(line), "#") {
+		return false
+	}
+	return (len(line)-len(strings.TrimRight(line, `\`)))%2 != 0
+}
+
 // extractHereDoc reads one supported declaration through its physical closing line.
 func extractHereDoc(lines []string, start int, declaration string, marker int) (string, int, error) {
+	if start > 0 && continuesShellLine(lines[start-1]) {
+		return "", start, errors.New("continued heredoc command is unsupported")
+	}
 	word, stripTabs := strings.CutPrefix(declaration[marker+2:], "-")
 	token := strings.TrimLeft(word, " \t")
 	delimiter, quoted, width, err := util.ShellHereDocDelimiter(token)

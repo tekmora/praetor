@@ -927,6 +927,47 @@ class CheckpointTests(unittest.TestCase):
         self.record_tool("moved", tree)
         self.assert_recorder_did_not_end("moved")
 
+    def test_retry_incomplete_discovery(self):
+        """One overlooked worktree must prevent a later partial observation from succeeding."""
+        tree = self.add_linked_worktree()
+        other = self.add_linked_worktree("checkpoint/overlooked")
+        inputs = [str(tree)] * (common.MAX_EXTRACT_NODES - 2)
+        payload = {"session_id": "overflow", "tool_input": {"files": [str(other), *inputs]}}
+        self.assertEqual(common_session._extract_strings({"files": inputs}), inputs)
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises((common.HookError, OSError)),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("overflow", tree)
+        self.assert_recorder_did_not_end("overflow")
+        with self.assertRaisesRegex(common.HookError, "node limit"):
+            common_session._extract_strings(payload["tool_input"])
+
+    def test_retry_replacement_during_matching(self):
+        """A newly installed tree must not supply the identity of the path just matched."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        match = common_session._is_worktree_touched
+
+        def match_and_replace(*args):
+            """Replace the worktree before returning a successful match."""
+            found = match(*args)
+            if found:
+                git(self.root, "worktree", "move", str(tree), str(moved))
+                git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+            return found
+
+        with (
+            patched("common", "_is_worktree_touched", side_effect=match_and_replace),
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.record_tool("matching", tree)
+        self.record_tool("matching", tree)
+        self.assert_recorder_did_not_end("matching")
+
     def test_retry_replacement_after_discovery(self):
         """A changed path between discovery and the first mark keeps the old observation."""
         tree = self.add_linked_worktree()

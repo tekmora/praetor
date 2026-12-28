@@ -1632,6 +1632,7 @@ func TestExtractShellEmptyDelimiter(t *testing.T) {
 // A spaced hyphen is part of the word. Compound commands cannot silently drop output.
 func TestExtractShellDeclarationBounds(t *testing.T) {
 	for _, script := range []string{
+		": " + "\\" + "\ncat <<''\nmessage\n\n",
 		"cat << -''\n\n-\n",
 		"cat <<''; echo 'first'\n\necho 'second'\n",
 		"echo 'first'; cat <<''\n\necho 'second'\n",
