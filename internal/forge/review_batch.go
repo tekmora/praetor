@@ -68,7 +68,7 @@ func reviewBatchArgs(repo string, numbers []int) ([]string, error) {
 			return nil, errors.New("review batch contains invalid or duplicate number")
 		}
 		seen[number] = true
-		fmt.Fprintf(&query, `pr%d:pullRequest(number:%d){number state headRefOid
+		fmt.Fprintf(&query, `pr%d:pullRequest(number:%d){number state headRefOid headRefName
  reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{id isResolved path line
  comments(first:1){nodes{author{login} createdAt}}}}}`, number, number)
 	}

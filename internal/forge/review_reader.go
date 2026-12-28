@@ -36,6 +36,7 @@ type ReviewSnapshot struct {
 	Number           int
 	State            string
 	HeadRefOID       string
+	HeadRefName      string // Empty when the forge did not name the head branch.
 	Threads          []ReviewThread
 	Reviews          []PullRequestReview
 	ChecksTerminal   bool
@@ -169,7 +170,7 @@ func (r GHReviewReader) Read(ctx context.Context, repo string, number int) (Revi
 const reviewReadQuery = `query($owner:String!,$name:String!,$number:Int!,
  $threadsAfter:String,$reviewsAfter:String,$checksAfter:String,
  $threads:Boolean!=true,$reviews:Boolean!=true,$checks:Boolean!=true){
- repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid
+ repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid headRefName
  reviewThreads(first:100,after:$threadsAfter) @include(if:$threads){pageInfo{hasNextPage endCursor} nodes{id isResolved path line
  comments(first:1){nodes{author{login} createdAt}}}}
  reviews(first:100,after:$reviewsAfter) @include(if:$reviews){pageInfo{hasNextPage endCursor} nodes{id author{login} state submittedAt}}

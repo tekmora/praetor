@@ -93,7 +93,7 @@ func reviewPageFixture(t *testing.T, kind string, count, page int, more bool, cu
 	}
 	empty := map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}}
 	connection := map[string]any{"nodes": nodes, "pageInfo": map[string]any{"hasNextPage": more, "endCursor": cursor}}
-	pull := map[string]any{"number": 7, "state": "OPEN", "reviewThreads": empty, "reviews": empty}
+	pull := map[string]any{"number": 7, "state": "OPEN", "headRefName": "fix/fixture", "reviewThreads": empty, "reviews": empty}
 	checks := any(empty)
 	switch kind {
 	case "threads":

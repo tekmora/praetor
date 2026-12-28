@@ -22,7 +22,11 @@ func TestOpenPrivateScheduleDirectory_Negative_UnsupportedOffLinux(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer parent.Close()
+	t.Cleanup(func() {
+		if err := parent.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	if _, err := openPrivateScheduleDirectory(parent, scheduleTranscriptDir, "schedule transcript store"); !errors.Is(err, errScheduleTranscriptsUnsupported) {
 		t.Fatalf("open the transcript store off Linux: %v, want %v", err, errScheduleTranscriptsUnsupported)
 	}
@@ -37,7 +41,11 @@ func TestReadStoredScheduleTranscript_Negative_UnsupportedOffLinux(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	source := SuiteTranscript{ID: "t", SHA256: transcriptSHA256([]byte("{}\n"))}
 	if _, _, err := readStoredScheduleTranscript(t.Context(), root, "t.jsonl", source, dir); !errors.Is(err, errScheduleTranscriptsUnsupported) {
 		t.Fatalf("read a stored transcript off Linux: %v, want %v", err, errScheduleTranscriptsUnsupported)

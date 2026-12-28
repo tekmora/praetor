@@ -21,7 +21,7 @@ func reviewBatchFixture(t *testing.T, numbers []int, more bool) []byte {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pull.Number, pull.HeadRefOID = number, "fixture-head"
+		pull.Number, pull.HeadRefOID, pull.HeadRefName = number, "fixture-head", "fix/fixture"
 		pulls[fmt.Sprintf("pr%d", number)] = pull
 	}
 	data, err := json.Marshal(map[string]any{"data": map[string]any{"repository": pulls}})
@@ -63,7 +63,7 @@ func assertReviewBatchSnapshots(t *testing.T, result map[int]ReviewSnapshot, num
 	t.Helper()
 	for _, number := range numbers {
 		p := result[number]
-		if p.Number != number || p.HeadRefOID != "fixture-head" || len(p.Threads) != 1 {
+		if p.Number != number || p.HeadRefOID != "fixture-head" || p.HeadRefName != "fix/fixture" || len(p.Threads) != 1 {
 			t.Fatalf("snapshot fields lost for #%d: %+v", number, p)
 		}
 		thread := p.Threads[0]
@@ -80,7 +80,7 @@ func assertReviewBatchQuery(t *testing.T, args []string, numbers []int) {
 	if fields["owner"] != "example" || fields["name"] != "widget" {
 		t.Fatalf("non-null variables not bound: %v", fields)
 	}
-	for _, field := range []string{"$owner:String!", "$name:String!", "number state headRefOid", "reviewThreads(first:100)",
+	for _, field := range []string{"$owner:String!", "$name:String!", "number state headRefOid headRefName", "reviewThreads(first:100)",
 		"pageInfo{hasNextPage endCursor}", "id isResolved path line", "comments(first:1){nodes{author{login} createdAt}}"} {
 		if !strings.Contains(fields["query"], field) {
 			t.Errorf("batch query missing %q", field)
@@ -209,8 +209,8 @@ func TestReviewBatchTruncatedThreadsUseRead(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || len(result[7].Threads) != 101 || calls.Load() != 3 {
-				t.Fatalf("fallback incomplete: threads=%d calls=%d err=%v", len(result[7].Threads), calls.Load(), err)
+			if err != nil || len(result[7].Threads) != 101 || result[7].HeadRefName != "fix/fixture" || calls.Load() != 3 {
+				t.Fatalf("fallback incomplete: threads=%d branch=%q calls=%d err=%v", len(result[7].Threads), result[7].HeadRefName, calls.Load(), err)
 			}
 		})
 	}
@@ -223,6 +223,9 @@ func reviewBatchFallbackRun(t *testing.T, failure string, calls *atomic.Int32, c
 		call := calls.Add(1)
 		if call == 1 {
 			return reviewBatchFixture(t, []int{7}, true), nil
+		}
+		if !strings.Contains(strings.Join(args, " "), "headRefOid headRefName") {
+			t.Error("the read of one pull request does not ask for its head branch")
 		}
 		if failure == "command" {
 			return nil, errors.New("planted fallback failure")

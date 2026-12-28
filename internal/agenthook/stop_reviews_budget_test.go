@@ -242,7 +242,7 @@ func TestStopReviewLongFailureNotice(t *testing.T) {
 	path := filepath.Join(root, "praetor-stop-reviews.json")
 	writeStopReviewCache(t, path, stopReviewCache{Repository: "example/widget", Head: "fixture-head",
 		CheckedAt: now.Add(-5 * time.Minute), Verdict: Verdict{Outcome: Allow}})
-	verdict := stopReviewFallback(t.Context(), path, "example/widget", "fixture-head", now, Verdict{Outcome: Deny}, errors.New(strings.Repeat("planted ", 2000)))
+	verdict := stopReviewFallback(t.Context(), path, stopReviewOwner{repository: "example/widget", head: "fixture-head"}, now, Verdict{Outcome: Deny}, errors.New(strings.Repeat("planted ", 2000)))
 	for _, client := range []string{"claude", "codex", "gemini", "agy"} {
 		dialect, ok := DialectFor(client)
 		if !ok {

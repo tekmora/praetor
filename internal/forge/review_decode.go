@@ -48,6 +48,7 @@ type reviewPullRaw struct {
 	Number        int
 	State         string
 	HeadRefOID    string
+	HeadRefName   string
 	ReviewThreads reviewConnection[reviewThreadRaw]
 	Reviews       reviewConnection[reviewRaw]
 	Commits       struct{ Nodes []reviewCommitRaw }
@@ -118,7 +119,7 @@ func (p reviewPullRaw) threadSnapshot(number int) (ReviewSnapshot, error) {
 	if err != nil {
 		return ReviewSnapshot{}, err
 	}
-	return ReviewSnapshot{Number: p.Number, State: p.State, HeadRefOID: p.HeadRefOID, Threads: threads}, nil
+	return ReviewSnapshot{Number: p.Number, State: p.State, HeadRefOID: p.HeadRefOID, HeadRefName: p.HeadRefName, Threads: threads}, nil
 }
 
 // ValidReviewPRState reports whether a pull request state string is recognized by GitHub.

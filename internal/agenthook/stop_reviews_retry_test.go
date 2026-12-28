@@ -510,7 +510,7 @@ func TestStopReviewThrottleBudgetMetadata(t *testing.T) {
 				calls++
 				return command(ctx, dir, args...)
 			}}
-			result := readStopReviewsResult(t.Context(), ctx, reader, "example/widget", time.Now())
+			result := readStopReviewsResult(t.Context(), ctx, reader, stopReviewOwner{}, "example/widget", time.Now())
 			got := result.verdict
 			if tc.name == "local-cap" && !strings.Contains(got.Reason, localCapMessage) {
 				t.Errorf("minute cap lost: %+v", got)
@@ -703,7 +703,7 @@ func testStopReviewScript(t *testing.T, script string) {
 	wantClass, want := wantStopReviewScript(script[tries-1], tries)
 	*now = ctxStart
 	reader.tries = 0
-	result := readStopReviewsResult(ctx, ctx, reader, "example/widget", ctxStart).read
+	result := readStopReviewsResult(ctx, ctx, reader, stopReviewOwner{}, "example/widget", ctxStart).read
 	assertStopReviewAttempts(t, reader.tries, *sleeps, tries)
 	if result.class != wantClass || !errors.Is(result.err, reader.batches[tries-1].err) {
 		t.Fatalf("class=%d want=%d last=%v", result.class, wantClass, result.err)
