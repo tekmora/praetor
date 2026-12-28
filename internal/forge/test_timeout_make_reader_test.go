@@ -4,7 +4,26 @@
 
 package forge
 
-import "testing"
+import (
+	"testing"
+)
+
+// TestAuditTestTimeouts_MakeTestTargets keeps the timeout visible after each generated flag.
+func TestAuditTestTimeouts_MakeTestTargets(t *testing.T) {
+	for _, recipe := range []string{
+		`@go test -bench ".*" -benchmem ./...`,
+		`@go test "./$$pkg" -run '^$$' -fuzz "$$pattern" -fuzztime "$$duration" -fuzzminimizetime 2s`,
+		`@go test -cover -coverprofile=coverage.out ./...`,
+	} {
+		t.Run(recipe, func(t *testing.T) {
+			body := "test:\n\t" + recipe
+			assertTimeoutFile(t, "Makefile", body+"\n", "")
+			assertTimeoutFile(t, "Makefile", body+" -timeout=30m\n", "")
+			assertTimeoutFile(t, "Makefile", body+" -timeout 45m\n", ":2 sets 45m, above the 30m bound")
+			assertTimeoutFile(t, "Makefile", body+" -timeout=0\n", ":2 unverifiable test invocation: 0 disables the test deadline")
+		})
+	}
+}
 
 // TestAuditTestTimeouts_MakeTargetSpecificGOFLAGS distinguishes exported bindings from lookalike syntax.
 func TestAuditTestTimeouts_MakeTargetSpecificGOFLAGS(t *testing.T) {
