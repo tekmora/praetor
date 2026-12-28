@@ -15,6 +15,43 @@ import (
 // shellGitWordEnd finds the places where the walk can ask for a call of git: the ends of "am" and "commit".
 var shellGitWordEnd = regexp.MustCompile(`(?:am|commit)\b`)
 
+// TestShellReaderGitCallAtCommandEndScansOnce counts the bytes read when the first query already reaches the last word.
+func TestShellReaderGitCallAtCommandEndScansOnce(t *testing.T) {
+	command := "git -c user.name=" + strings.Repeat("x", 32744) + " commit"
+	read, before := 0, shellScanned
+	shellScanned = func(step string, size int) {
+		if step == "commit" {
+			read += size
+		}
+	}
+	defer func() { shellScanned = before }()
+	for _, suffix := range []string{"", "\n", "   ", " -m message", " && echo done"} {
+		read = 0
+		walk := newShellSpans(command + suffix)
+		if !walk.callsGit(len(command)) || read != len(command) {
+			t.Errorf("suffix %q: git call read %d bytes, want one pass over %d", suffix, read, len(command))
+		}
+	}
+	word := " -m" + strings.Repeat("x", 32768)
+	for _, row := range []struct{ prefix, suffix string }{
+		{"git -C am", word}, {"git -C am -C am", word}, {"git -c commit -C am", word}, {"git -C am -C am -C am", word},
+		{"git -c user.name=" + strings.Repeat("x", 32739) + " -C am -C am", " -m '" + strings.Repeat(".", 32768) + "'"},
+	} {
+		read = 0
+		prefix := row.prefix
+		full := prefix + " commit"
+		walk := newShellSpans(full + row.suffix)
+		for _, match := range shellGitWordEnd.FindAllStringIndex(prefix, -1) {
+			if walk.callsGit(match[1]) {
+				t.Fatalf("option mistaken for a call in %q", prefix)
+			}
+		}
+		if !walk.callsGit(len(full)) || read > 12*len(full) {
+			t.Errorf("prefix %.30q: searched %d bytes for a %d-byte call before a long message", prefix, read, len(full))
+		}
+	}
+}
+
 // shellGitCallRows are the commands of the existing tables.
 func shellGitCallRows(t *testing.T) []string {
 	t.Helper()

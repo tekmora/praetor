@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -427,7 +426,7 @@ type shellSpans struct {
 	named     bool
 	// direct says that git itself runs the subcommand.
 	direct bool
-	// callEnd is where the first call of git in the command being read ends, zero while none is found; callFree is how far
+	// callEnd is a prefix known to contain a git call, zero while none is found; callFree is how far
 	// that command was searched without one (callsGit).
 	callEnd, callFree int
 }
@@ -861,20 +860,37 @@ func (s *shellSpans) programName() string {
 	return s.program
 }
 
-// callsGit tells whether shellCommitPattern matches in the command being read, up to end, which is the end of a word. A match
-// stays one when the text goes on behind a word, so one search answers many words: a miss is searched twice as far as asked,
-// and the end of the first match is found once, by halving. A search up to every "am" and "commit" grew with the square of
-// their number: 24 KB of such words took 9.5 s, the hook's budget is 10 s.
+// callsGit answers increasing word ends. A direct hit covers all later words.
+// On a miss, at most one probe extends the known miss or narrows the interval
+// to a known hit. No further work happens until another query asks for it.
 func (s *shellSpans) callsGit(end int) bool {
-	if s.callEnd == 0 && end > s.callFree {
-		ahead := s.wordCut(min(len(s.command), s.start+2*(end-s.start)))
-		if !s.matchesCommit(ahead) {
-			s.callFree = ahead
-			return false
-		}
-		s.callEnd = s.wordCut(s.start + sort.Search(ahead-s.start, func(i int) bool { return s.matchesCommit(s.wordCut(s.start + i)) }))
+	if end <= s.callFree {
+		return false
 	}
-	return s.callEnd > 0 && end >= s.callEnd
+	if s.callEnd != 0 && end >= s.callEnd {
+		return true
+	}
+	if s.matchesCommit(end) {
+		s.callEnd = end
+		return true
+	}
+	first := s.callFree == 0
+	s.callFree = end
+	if first {
+		return false
+	}
+	ahead := min(len(s.command), s.start+2*(end-s.start))
+	if s.callEnd != 0 {
+		ahead = end + (s.callEnd-end)/2
+	}
+	if cut := s.wordCut(end, ahead); cut > end {
+		if s.matchesCommit(cut) {
+			s.callEnd = cut
+		} else {
+			s.callFree = cut
+		}
+	}
+	return false
 }
 
 // matchesCommit searches the command being read, from its start to cut, for shellCommitPattern.
@@ -883,11 +899,11 @@ func (s *shellSpans) matchesCommit(cut int) bool {
 	return shellCommitPattern.MatchString(joinLineContinuations(s.command[s.start:cut]))
 }
 
-// wordCut returns the first place from at on where a cut ends no word early: the end of the command, or in front of a byte that
-// \b takes for no part of a word.
-func (s *shellSpans) wordCut(at int) int {
-	for at < len(s.command) && syntax.IsWordChar(rune(s.command[at])) {
-		at++
+// wordCut rounds down to the last word boundary within the search budget.
+// Rounding up could pull an entire message into a short lookahead.
+func (s *shellSpans) wordCut(floor, at int) int {
+	for at > floor && at < len(s.command) && syntax.IsWordChar(rune(s.command[at])) {
+		at--
 	}
 	return at
 }

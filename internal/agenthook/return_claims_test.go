@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/cordanaLLM/praetor/internal/caveman"
 )
@@ -168,14 +169,17 @@ func TestReturnClaims_SyntheticSurveyAllShapes(t *testing.T) {
 	writeTestLines(t, root, "internal/caveman/contract.go", 60, "")
 	writeTestLines(t, root, ".config/lefthook/praetor.yml", 30, "")
 
-	// Evidence tokens end at whitespace. Keep the temporary path out of
-	// the text, and exercise the absolute in-tree paths directly below.
-	const contract, lefthook = "internal/caveman/contract.go", ".config/lefthook/praetor.yml"
+	// Evidence tokens end at whitespace. Always exercise absolute paths
+	// directly, and include them in the text whenever it can represent them.
+	contract, lefthook := "internal/caveman/contract.go", ".config/lefthook/praetor.yml"
 	for path, line := range map[string]int{contract: 45, lefthook: 16} {
 		citation := caveman.ReturnCitation{Path: filepath.Join(root, path), Line: line}
 		if miss := checkCitation(t.Context(), root, citation); miss != "" {
 			t.Fatal(miss)
 		}
+	}
+	if !strings.ContainsFunc(root, unicode.IsSpace) {
+		contract, lefthook = filepath.Join(root, contract), filepath.Join(root, lefthook)
 	}
 	// Keep the planted pronoun outside the root, even on a spaced TMPDIR.
 	outsidePath := filepath.Join(filepath.VolumeName(root)+string(filepath.Separator), "us", "other.go")
