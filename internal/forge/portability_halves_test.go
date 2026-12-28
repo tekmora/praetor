@@ -16,6 +16,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // portabilityWorkflow is the engine's platform matrix, read from the repository root.
@@ -73,7 +74,10 @@ func stepHalvesProblem(step, pkg, half string) string {
 		`-run "$` + half + `" "${` + pkg + `##-*}"`,
 		`-skip "$` + half + `" "${` + pkg + `##-*}"`,
 	} {
-		want := `go test -json -timeout 30m ` + args
+		want := `go test -json -count=1 -timeout 30m ` + args
+		if args == `"${packages[@]##-*}"` {
+			want = `go test -json -timeout 30m ` + args
+		}
 		expected := strings.Fields(want)
 		count := 0
 		for _, command := range source.Commands {
@@ -112,8 +116,8 @@ func halvesCommandHasPrefix(expected []string, wordCount int, wordAt func(int) s
 
 // TestPortability_CommentCannotSupplyPackageSelection verifies that commented-out or echoed go test invocations are not counted as package-selecting commands by stepHalvesProblem.
 func TestPortability_CommentCannotSupplyPackageSelection(t *testing.T) {
-	const head = `go test -json -timeout 30m`
-	const main = head + ` "${packages[@]##-*}"`
+	const head = `go test -json -count=1 -timeout 30m`
+	const main = `go test -json -timeout 30m "${packages[@]##-*}"`
 	const adopt = head + ` "${adopt##-*}"`
 	step := strings.Join([]string{
 		`cli_half='^TestA$'`,
@@ -152,10 +156,31 @@ func readPortability(t *testing.T) string {
 	return string(data)
 }
 
+// readPortabilitySelections follows the same literal include in both matrix steps so planted
+// changes can exercise the shared body in either caller without executing the workflow.
+func readPortabilitySelections(t *testing.T) string {
+	t.Helper()
+	const path = ".github/scripts/portability_isolated.sh"
+	body, err := os.ReadFile(filepath.Join(engineRoot, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const source = `source ` + path + ` "$adopt" "$cli" "$cli_half"`
+	include := regexp.MustCompile(`(?m)^([ ]+)` + regexp.QuoteMeta(source) + `$`)
+	workflow := readPortability(t)
+	if len(include.FindAllStringIndex(workflow, 3)) != 2 {
+		t.Fatal("expected one isolated package selection in each test job")
+	}
+	return include.ReplaceAllStringFunc(workflow, func(call string) string {
+		indent := call[:strings.Index(call, "source")]
+		return indent + strings.ReplaceAll(strings.TrimSuffix(string(body), "\n"), "\n", "\n"+indent)
+	})
+}
+
 // Positive (engine-main-452c74e3c-windows-timeout-20261019): cmd/standardsctl passed the
 // 30-minute go test bound on Windows with no test hanging, so the matrix runs it in two halves.
 func TestPortability_LongestPackageRunsInHalves(t *testing.T) {
-	if problem := halvesProblem(readPortability(t), "cli", "cli_half"); problem != "" {
+	if problem := halvesProblem(readPortabilitySelections(t), "cli", "cli_half"); problem != "" {
 		t.Fatalf("%s: %s", portabilityWorkflow, problem)
 	}
 }
@@ -163,8 +188,9 @@ func TestPortability_LongestPackageRunsInHalves(t *testing.T) {
 // Negative: a step that drops the -skip half (those tests never run), keeps the package in the
 // main run (it runs whole again), or loses the pattern is refused.
 func TestPortability_Negative_PlantedHalvesAreRefused(t *testing.T) {
-	step := readPortability(t)
+	step := readPortabilitySelections(t)
 	planted := map[string]string{
+		"cached result":         strings.Replace(step, " -count=1 ", " ", 1),
 		"no -skip half":         strings.Replace(step, `-skip "$cli_half"`, `-run "$cli_half"`, 1),
 		"package in main run":   strings.Replace(step, ` -e "$cli"`, "", 1),
 		"no pattern":            strings.Replace(step, `cli_half='`, `cli_part='`, 1),
@@ -206,7 +232,7 @@ func cliTestNames(t *testing.T) []string {
 // Boundary: the pattern splits cmd/standardsctl's tests into two non-empty halves, so neither
 // invocation runs nothing and none runs everything.
 func TestPortability_Boundary_HalvesAreBothNonEmpty(t *testing.T) {
-	m := regexp.MustCompile(`cli_half='([^']+)'`).FindStringSubmatch(readPortability(t))
+	m := regexp.MustCompile(`cli_half='([^']+)'`).FindStringSubmatch(readPortabilitySelections(t))
 	if m == nil {
 		t.Fatal("no cli_half pattern")
 	}
@@ -226,9 +252,12 @@ func TestPortability_Boundary_HalvesAreBothNonEmpty(t *testing.T) {
 
 // TestPortability_PlantedPackageSelection requires the main and adopt command in each matrix job to select its package.
 func TestPortability_PlantedPackageSelection(t *testing.T) {
-	workflow := readPortability(t)
+	workflow := readPortabilitySelections(t)
 	for _, operand := range []string{`"${packages[@]##-*}"`, `"${adopt##-*}"`} {
-		const prefix = `go test -json -timeout 30m `
+		prefix := `go test -json -timeout 30m `
+		if operand == `"${adopt##-*}"` {
+			prefix = `go test -json -count=1 -timeout 30m `
+		}
 		command := prefix + operand
 		first, last := strings.Index(workflow, command), strings.LastIndex(workflow, command)
 		if first < 0 || last <= first {
@@ -239,6 +268,40 @@ func TestPortability_PlantedPackageSelection(t *testing.T) {
 			if problem := halvesProblem(mutant, "cli", "cli_half"); problem == "" {
 				t.Errorf("dropping %s at %d left package selection green", operand, at)
 			}
+		}
+	}
+}
+
+// TestPortability_IsolatedExit replays the sourced helper with a failed preceding package,
+// an early failure inside the helper, an unselected group and a successful full selection.
+func TestPortability_IsolatedExit(t *testing.T) {
+	const runner = `set -euo pipefail
+RUNNER_TEMP=$1 ADOPT=$2 CLI=$3 status=$4 first=$5
+go() {
+  printf '%s\n' "$*"
+  if [[ "$*" == *" example/adopt" ]]; then return "$first"; fi
+}
+show() { cat "$1"; }
+source .github/scripts/portability_isolated.sh example/adopt example/cli '^TestA'
+printf 'final=%s\n' "$status"
+`
+	for _, tc := range []struct {
+		adopt, cli, prior, first, final string
+		calls                           int
+	}{
+		{"true", "true", "0", "0", "0", 3},
+		{"true", "true", "0", "7", "7", 3},
+		{"false", "true", "8", "0", "8", 2},
+		{"true", "false", "0", "0", "0", 1},
+		{"false", "false", "0", "0", "0", 0},
+	} {
+		dir, err := filepath.Abs(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := util.RunCommand(t.Context(), engineRoot, "bash", "-c", runner, "portability", filepath.ToSlash(dir), tc.adopt, tc.cli, tc.prior, tc.first)
+		if err != nil || !strings.HasSuffix(out, "final="+tc.final) || strings.Count(out, "test -json -count=1 -timeout 30m ") != tc.calls {
+			t.Errorf("selection %+v: %q, %v", tc, out, err)
 		}
 	}
 }
