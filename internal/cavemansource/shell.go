@@ -49,7 +49,7 @@ func continuedDeclaration(lines, code []string, index int) bool {
 }
 
 func extractShellLine(item discoveredInput, lines, code []string, index int) (*Source, int, error) {
-	line := strings.TrimSpace(lines[index])
+	line := strings.Trim(lines[index], " \t")
 	if line == "" || strings.HasPrefix(line, "#") {
 		return nil, index, nil
 	}
