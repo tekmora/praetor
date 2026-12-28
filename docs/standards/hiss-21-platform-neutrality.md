@@ -94,7 +94,8 @@ REST page holds because exhaustion has not been proved. A bot with no published 
 cannot be detected by this counter.
 
 `.github/workflows/review-hold-release.yml` serializes writes in the canonical repository.
-Submitted or dismissed reviews and created, edited or deleted review comments inspect only
+New inline comments share the review submission event. Submitted or dismissed
+reviews and edits or deletions of review comments inspect only
 the PR in the event payload. [GitHub loads the workflow from the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows),
 which for a [review](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review)
 is the PR merge branch. Only the release job requests Actions write access. It accepts a
@@ -140,6 +141,13 @@ The pilot covers this platform workflow. Adoption rollout can reuse `RenderRevie
 Committed copies are checked against their renderers by `TestReviewHoldRendering`, and
 `TestReviewHoldCounter` / `TestReviewHoldRelease` execute the actual Bash and jq against API
 fixtures without accessing the forge.
+
+Linux, macOS and the first Windows shard source `.github/scripts/portability_isolated.sh`
+after the main package list. It runs the selected adoption tests and both halves of the CLI
+suite with `-count=1`. This avoids hashing those suites' test inputs after a pass. The main
+package list still uses cached test results, and every selection can reuse compiled packages.
+Each invocation keeps its 30-minute bound. A failed selection leaves the step red and the
+remaining selections still run.
 
 The Windows leg runs as two shard jobs, `windows-shard` with `matrix.shard` 1 and 2.
 "Compile Every Package" and "Vet Every Package" run the full package list on both shard legs.

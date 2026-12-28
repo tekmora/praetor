@@ -168,6 +168,38 @@ func ReadFilePrefix(path string, limit int64) (data []byte, resultErr error) {
 	return data, nil
 }
 
+// ReadFileTail reads at most the last limit bytes of the regular file at path, for a reader of
+// an append-only log that only needs its newest rows. cut reports that bytes before the
+// returned ones were left unread, so the first line returned may be a partial one. It is
+// ReadFilePrefix from the other end: the same limit and regular-file checks.
+func ReadFileTail(path string, limit int64) (data []byte, cut bool, resultErr error) {
+	if err := checkReadLimit(limit); err != nil {
+		return nil, false, err
+	}
+	file, err := openRegular(path, func() (os.FileInfo, error) { return os.Stat(path) }, func() (*os.File, error) {
+		// #nosec G304 -- callers confine path to their root before opening it.
+		return os.Open(path)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("util: stat %q: %w", path, err)
+	}
+	if info.Size() > limit {
+		if _, err = file.Seek(info.Size()-limit, io.SeekStart); err != nil {
+			return nil, false, fmt.Errorf("util: seek %q: %w", path, err)
+		}
+		cut = true
+	}
+	if data, err = io.ReadAll(io.LimitReader(file, limit)); err != nil {
+		return nil, false, fmt.Errorf("util: read %q: %w", path, err)
+	}
+	return data, cut, nil
+}
+
 // ReadLimitedIn is ReadFileLimited for the entry name inside dir, a pinned directory handle
 // (os.Root): name is inspected and opened through that handle, which follows a link only while
 // it stays inside dir, and the read carries ReadFileLimited's limit and regular-file check.

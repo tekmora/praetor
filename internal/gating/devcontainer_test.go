@@ -293,6 +293,7 @@ func devcontainerConfig(t *testing.T, repo string, runtime *fakeRuntime) *stageC
 // the built image by its ID, the race stage in the stage worktree mounted at its own path with
 // HOME in the user cache directory, and the signed stage output names the image.
 func TestGoStagesRunInTheDevcontainer(t *testing.T) {
+	t.Setenv("GOMAXPROCS", "2")
 	t.Setenv(TestStageTimeoutEnv, "") // the expected command line carries the default bound
 	t.Setenv("CI", "")
 	t.Setenv("GITHUB_ACTIONS", "")
@@ -317,6 +318,9 @@ func TestGoStagesRunInTheDevcontainer(t *testing.T) {
 	}
 	var sawVerify, sawTest bool
 	for _, call := range runtime.inside("go") {
+		if i := slices.Index(call.runArgs, "GOMAXPROCS=2"); i < 1 || call.runArgs[i-1] != "--env" {
+			t.Errorf("go %q lost the host CPU budget in the runtime arguments", call.args)
+		}
 		switch strings.Join(call.args, " ") {
 		case "mod verify":
 			sawVerify = call.workdir == resolved
@@ -892,6 +896,26 @@ func TestContainerEnvForwardsModuleAndProxySettings(t *testing.T) {
 	for _, call := range runtime.inside("go") {
 		if !slices.Contains(call.runArgs, "GOPROXY=https://proxy.corp.example") {
 			t.Errorf("go %q ran without the host's GOPROXY: %q", call.args, call.runArgs)
+		}
+	}
+}
+
+// TestContainerCPUBudget preserves only explicit limits accepted by the Go runtime.
+func TestContainerCPUBudget(t *testing.T) {
+	bare := containerEnv("/h", func(string) (string, bool) { return "", false })
+	for _, value := range []string{"1", "2", "2147483647", "", "0", "-1", "1.5", "2147483648"} {
+		env := containerEnv("/h", func(name string) (string, bool) {
+			if name == "GOMAXPROCS" {
+				return value, true
+			}
+			return "", false
+		})
+		want := bare
+		if value == "1" || value == "2" || value == "2147483647" {
+			want = append(slices.Clone(bare), "GOMAXPROCS="+value)
+		}
+		if !slices.Equal(env, want) {
+			t.Errorf("GOMAXPROCS=%q: got %q, want %q", value, env, want)
 		}
 	}
 }

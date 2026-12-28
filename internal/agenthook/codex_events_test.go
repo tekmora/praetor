@@ -25,6 +25,9 @@ var codexEventFixtures = []struct {
 	{"post-tool.json", EventPostTool, &codexhook.PostToolUseCommandInput{}},
 	{"stop.json", EventStop, &codexhook.StopCommandInput{}},
 	{"subagent-stop.json", EventPostReturn, &codexhook.SubagentStopCommandInput{}},
+	{"pre-compact.json", EventPreCompact, &codexhook.PreCompactCommandInput{}},
+	{"post-compact.json", EventPostCompact, &codexhook.PostCompactCommandInput{}},
+	{"session-start-compact.json", EventCompactRestore, &codexhook.SessionStartCommandInput{}},
 }
 
 func readCodexEvent(t *testing.T, file, root string) []byte {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -347,5 +348,16 @@ func TestCommandExitCode(t *testing.T) {
 	stderr.Reset()
 	if code := commandExitCode(&stderr, errors.New("plain failure")); code != 1 || stderr.String() != "Error: plain failure\n" {
 		t.Errorf("plain failure: %d %q", code, stderr.String())
+	}
+}
+
+func TestRestoreAcknowledgesOnlySuccessfulWrites(t *testing.T) {
+	acks := 0
+	response := agenthook.Response{Stdout: []byte("tasks"), AfterWrite: func() error { acks++; return nil }}
+	if err := writeHookResponse(failingWriter{}, io.Discard, response); err == nil || acks != 0 {
+		t.Fatal("a failed handoff must be retried")
+	}
+	if err := writeHookResponse(io.Discard, io.Discard, response); err != nil || acks != 1 {
+		t.Fatal("a complete handoff must be acknowledged")
 	}
 }

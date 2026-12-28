@@ -232,7 +232,7 @@ on:
   pull_request_review:
     types: [submitted, dismissed]
   pull_request_review_comment:
-    types: [created, edited, deleted]
+    types: [edited, deleted]
   check_run: {types: [completed]}
   status:
   schedule:

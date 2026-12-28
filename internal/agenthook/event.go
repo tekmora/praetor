@@ -45,6 +45,13 @@ const (
 	// EventSubagentStart adds the read-only context to a subagent of a read-only role as it
 	// starts. It cannot block the start.
 	EventSubagentStart Event = "subagent-start"
+	// EventPreCompact writes the session checkpoint before a compaction and, where the client
+	// takes them, prints the summary instructions. None of the compaction events blocks.
+	EventPreCompact Event = "pre-compact"
+	// EventPostCompact checks the summary of a finished compaction against its budget.
+	EventPostCompact Event = "post-compact"
+	// EventCompactRestore returns the checkpoint's open tasks to the context after it.
+	EventCompactRestore Event = "compact-restore"
 )
 
 // Input and output bounds (HISS-02). MaxInputBytes is the bound of the Python adapters.
@@ -127,6 +134,9 @@ type Canonical struct {
 	TranscriptPath string
 	// ResolvedModel is the model a Claude launch receipt reports the subagent runs on.
 	ResolvedModel string
+	// Observed names the session a Claude post-tool, stop or prompt payload belongs to, so the
+	// start fill of its last compaction can be read once (observeCompaction).
+	Observed compactionInput
 }
 
 // Outcome is the decision class of a verdict.
@@ -154,9 +164,11 @@ type Verdict struct {
 
 // Response is what the process writes and the code it exits with.
 type Response struct {
-	Stdout   []byte
-	Stderr   []byte
-	ExitCode int
+	// AfterWrite acknowledges a restore only after stdout accepted its full body.
+	AfterWrite func() error `json:"-"`
+	Stdout     []byte
+	Stderr     []byte
+	ExitCode   int
 }
 
 // String renders a response for diagnostics with its streams as text.

@@ -32,6 +32,9 @@ type ReplaceOptions struct {
 // ErrStageRefused and ErrAccessWouldChange mark a replacement that was given up with the old file
 // untouched and no pending file left, so another way of writing may follow.
 var (
+	// ErrSnapshotChanged means comparison failed before publication. Only
+	// this conflict is safe to retry after observing the new contents.
+	ErrSnapshotChanged = errors.New("snapshot changed before replacement")
 	// ErrStageRefused: the directory takes no new file.
 	ErrStageRefused = errors.New("the directory takes no new file")
 	// ErrAccessWouldChange: the new file is not proven to be as reachable as the old one (KeepAccess).
@@ -263,7 +266,7 @@ func verifyReplacement(ctx context.Context, root *os.Root, name string, options 
 		return 0, err
 	}
 	if !bytes.Equal(current.Bytes(), options.Expected) {
-		return 0, fmt.Errorf("snapshot changed before replacement: %s", name)
+		return 0, fmt.Errorf("%w: %s", ErrSnapshotChanged, name)
 	}
 	if options.VerifiedExecutable && !options.KeepAccess {
 		return options.Mode, nil

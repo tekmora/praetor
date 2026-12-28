@@ -145,8 +145,16 @@ no finding:
   `TestCIWorkflowApply_Negative_KeepsAnEditedCopy` in `internal/flavor/ci_prior_test.go`).
 - **Praetor's own workflows.** `ci.yml`, `compliance.yml`, `pages.yml`, `portability.yml` and
   `security.yml` run on `ready_for_review` and begin every job a pull request starts with the
-  draft step; their schedule, dispatch and protected-branch push triggers stay. `ci.yml` also
-  keeps `edited`, because its governance step reads the pull request body, and its push on
+  draft step. Their schedule, dispatch and protected-branch push triggers stay.
+  `pull-request-governance.yml` runs the required **Release & Bot Configuration Validation** check.
+  On a pull request it reads the current text for the event head, validates the signed
+  receipt and checks documentation drift.
+  Title and description edits leave the original code checks running. The configuration
+  check verifies that the latest code run matches the pull request, source repository,
+  exact commit and target branch. After changing the target, reopen the pull request
+  or push a new signed commit to run the checks against that branch. Returning to the
+  previous target also needs a run created after the most recent branch change.
+  Both `ci.yml` and `pull-request-governance.yml` run on pushes to
   `checkpoint/**`, the hosted run behind the lighter checkpoint pre-push policy
   ([remote checkpoints](git-hooks.md#remote-checkpoints)). A push carries no pull request, so the
   draft step never stops that run. Beside a checkpoint's draft pull request it reports the same
@@ -188,7 +196,10 @@ when GitHub links the run to that single pull request. A fork and commit alone
 cannot distinguish two pull requests against different base branches.
 Leaving both inputs empty scans all open pull requests.
 
-A review or review comment checks only its own PR.
+Submitting or dismissing a review checks only that pull request. A new inline
+comment can arrive with a review submission. The submission starts the check
+once. Editing or deleting a comment still starts a separate check. An inline
+comment without a review submission waits for the next trigger.
 [GitHub selects the workflow at the event ref](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
 [Reviews](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review)
 and [review comments](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review_comment)

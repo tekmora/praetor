@@ -26,6 +26,13 @@ const (
 	dispatchBudget       = 10 * time.Second
 	claudeDispatchBudget = 25 * time.Second
 	returnBudget         = 30 * time.Second
+	// The compaction rows (order engine-pre-compact-hook-20261225). Each registration adds
+	// the launcher's two probes and five seconds of start-up and cleanup room, so a slow
+	// disk never holds a compaction up for long.
+	preCompactBudget = 10 * time.Second
+	// postCompactBudget and the record writes' floor after it (recordFloor) stay inside 5 s.
+	postCompactBudget    = 4500 * time.Millisecond
+	compactRestoreBudget = 5 * time.Second
 )
 
 func budgetForRow(row Registration) time.Duration {
@@ -50,6 +57,12 @@ func budgetFor(event Event) time.Duration {
 		return stopTotalBudget
 	case EventEnvironment:
 		return environmentBudget
+	case EventPreCompact:
+		return preCompactBudget
+	case EventPostCompact:
+		return postCompactBudget
+	case EventCompactRestore:
+		return compactRestoreBudget
 	default:
 		return preToolBudget
 	}

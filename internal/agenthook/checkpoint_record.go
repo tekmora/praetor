@@ -24,8 +24,10 @@ import (
 const (
 	checkpointSessionsDir = "praetor-checkpoint/sessions"
 	checkpointProbePrefix = "probe-"
-	checkpointRecordLimit = 512 * 1024
-	checkpointMarkLimit   = 1024
+	// checkpointPendingPrefix names the file of an observation that has not ended.
+	checkpointPendingPrefix = "pending-"
+	checkpointRecordLimit   = 512 * 1024
+	checkpointMarkLimit     = 1024
 	// checkpointMarkerReader is the line of an evaluator that reads the marker files itself.
 	checkpointMarkerReader = "return common.session_worktrees(record_file)"
 )

@@ -64,6 +64,28 @@
           }
         ]
       }
+    ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B .config/agent/hooks/praetor_hook.py gemini pre-compact",
+            "timeout": 25000
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B .config/agent/hooks/praetor_hook.py gemini compact-restore",
+            "timeout": 20000
+          }
+        ]
+      }
     ]
   },
   "mcpServers": {

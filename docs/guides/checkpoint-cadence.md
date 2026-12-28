@@ -50,6 +50,15 @@ same head, as GitHub judges it: within one workflow, only the run of a job with 
 duplicate names never hide a failure: two workflows sharing a job name, status contexts, and
 runs without a workflow name or start time are all judged.
 
+When moving **Release & Bot Configuration Validation** between **CI Enforcement**
+and **Pull Request Governance and Configuration**, check the workflow name beside
+each result. A failure or cancellation from the previous workflow stays visible
+even after the new workflow passes on the same commit. This also applies when
+rolling back. Fix any underlying failure and publish the next signed checkpoint
+on a fresh commit that includes the intended workflow definitions. Confirm that
+the planner reads that commit and reports the checks as passed. Editing the
+description or rerunning the replacement workflow cannot clear the old result.
+
 The hosted gates Praetor emits fail on a draft by design: their first step prints
 an error annotation titled `Gate not run on a draft` with a fixed message and
 exits 1, and the gate runs once the draft is marked ready

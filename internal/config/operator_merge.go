@@ -266,8 +266,15 @@ func (h *HookSettings) targets() map[string]any {
 		"hooks.scope": &h.Scope, "hooks.command_policy.deny": &h.CommandPolicy.Deny, "hooks.python": &h.Python,
 		"hooks.admission.enforce": &h.Admission.Enforce, "hooks.admission.scope_form": &h.Admission.ScopeForm,
 		"hooks.admission.max_jobs_divisor": &h.Admission.MaxJobsDivisor, "hooks.admission.commands": &h.Admission.Commands,
-		"hooks.merge.helper":      &h.Merge.Helper,
-		"hooks.worktrees.enforce": &h.Worktrees.Enforce,
+		"hooks.merge.helper":                  &h.Merge.Helper,
+		"hooks.worktrees.enforce":             &h.Worktrees.Enforce,
+		"hooks.compaction.instructions_file":  &h.Compaction.InstructionsFile,
+		"hooks.compaction.summary_max_chars":  &h.Compaction.SummaryMaxChars,
+		"hooks.compaction.start_fill_percent": &h.Compaction.StartFillPercent,
+		"hooks.compaction.consecutive":        &h.Compaction.Consecutive,
+		"hooks.compaction.window_tokens":      &h.Compaction.WindowTokens,
+		"hooks.compaction.restore_max_rows":   &h.Compaction.RestoreMaxRows,
+		"hooks.compaction.escalate_command":   &h.Compaction.EscalateCommand,
 	}
 }
 

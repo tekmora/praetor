@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"time"
 )
 
 // CommandBytes retains exact bounded stdout and stderr, including partial failure output.
@@ -43,6 +44,21 @@ func (b *commandBuffer) Write(p []byte) (int, error) {
 type commandStdinKey struct{}
 
 type commandContextCancelKey struct{}
+
+type commandKillDelayKey struct{}
+
+// WithCommandKillDelay makes a command of the returned context be killed delay after its
+// context asked it to stop, instead of CommandWaitDelay after. It only shortens: delay is
+// above zero and at most CommandWaitDelay.
+func WithCommandKillDelay(ctx context.Context, delay time.Duration) (context.Context, error) {
+	if ctx == nil {
+		return nil, errors.New("command kill delay requires a context")
+	}
+	if delay <= 0 || delay > CommandWaitDelay {
+		return nil, fmt.Errorf("command kill delay %s is not above 0 and at most %s", delay, CommandWaitDelay)
+	}
+	return context.WithValue(ctx, commandKillDelayKey{}, delay), nil
+}
 
 // WithCommandContextCancellation makes bounded commands skip immediate signal forwarding by
 // CancelCommandsOnSignal on Unix. Their own context still terminates their process groups,
@@ -183,6 +199,9 @@ func boundedCommand(ctx context.Context, dir, name string, stdin io.Reader, args
 		return nil, err
 	}
 	cmd.WaitDelay = CommandWaitDelay
+	if delay, ok := ctx.Value(commandKillDelayKey{}).(time.Duration); ok {
+		cmd.WaitDelay = delay
+	}
 	cmd.Env = commandEnvironment(ctx, cmd)
 	cmd.Stdin = stdin
 	if cmd.Stdin == nil {

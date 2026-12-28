@@ -94,6 +94,53 @@ type failingObserver struct{}
 
 func (failingObserver) Write([]byte) (int, error) { return 0, errors.New("observer refused") }
 
+// replaceObserver swaps the source name while the pinned file is still being copied.
+type replaceObserver struct{ newPath, path string }
+
+func (r replaceObserver) Write(p []byte) (int, error) {
+	if err := os.Rename(r.newPath, r.path); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// TestSourceReplacementConflicts distinguishes an atomic swap from a failed read.
+func TestSourceReplacementConflicts(t *testing.T) {
+	dir := t.TempDir()
+	path, next := filepath.Join(dir, "current"), filepath.Join(dir, "replacement")
+	for _, file := range []string{path, next} {
+		if err := os.WriteFile(file, []byte("unchanged"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Open(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, openErr := stableCopy(t.Context(), &bytes.Buffer{}, other, before, 100)
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(openErr, ErrSnapshotChanged) {
+		t.Errorf("replacement during open: %v", openErr)
+	}
+	_, _, failure := DigestBinarySnapshotTo(t.Context(), path, 100, failingObserver{})
+	if failure == nil || errors.Is(failure, ErrSnapshotChanged) {
+		t.Fatalf("ordinary reader failure classified as a conflict: %v", failure)
+	}
+	_, _, err = DigestBinarySnapshotTo(t.Context(), path, 100, replaceObserver{next, path})
+	if errors.Is(err, os.ErrPermission) {
+		t.Skipf("platform refused to replace an open file: %v", err)
+	}
+	if !errors.Is(err, ErrSnapshotChanged) {
+		t.Fatalf("replacement during copy: %v", err)
+	}
+}
+
 // TestDigestBinarySnapshotToObserverSeesDigestedBytes checks that the observer receives
 // exactly the bytes the digest covers, that an observer error fails the digest, and that
 // an empty file and an over-bound file behave as they do without an observer.

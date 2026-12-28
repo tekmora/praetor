@@ -65,8 +65,7 @@ func scanExceptionFixture(t *testing.T, tc exceptionScanCase) *dedupe.DedupeRepo
 		"secondFile":{"name":%q,"start":30,"end":39}}]}`,
 			filepath.Join(root, foreignPath), filepath.Join(root, foreignPath))
 	}
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 	foreignFP := "000000000000"
 	if tc.foreign {
@@ -181,8 +180,7 @@ func TestForeignScan_ExceptionRootBoundary(t *testing.T) {
 			"firstFile":{"name":%q,"start":1,"end":10},
 			"secondFile":{"name":%q,"start":1,"end":10}}]}`,
 				filepath.Join(root, mainPath), filepath.Join(other, "app.py"))
-			t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-			t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+			testsupport.UseFakeJscpd(t, "")
 			t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 			unguarded, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{
 				RepoPath: root, AcrossRoots: []string{other},
@@ -211,12 +209,12 @@ func TestForeignScan_ExceptionRootBoundary(t *testing.T) {
 	}
 }
 
+// TestForeignScan_Negative_ScannedForeignExceptionWithoutDuplicateIsStale requires a reported match for an exception after a successful scan.
 func TestForeignScan_Negative_ScannedForeignExceptionWithoutDuplicateIsStale(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package sample\n")
 	writeFile(t, root, "interop.c", "int f(void) { return 0; }\n")
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", `{"duplicates":[]}`)
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{
 		RepoPath: root,
@@ -387,8 +385,7 @@ func TestForeignScan_Positive_CannedReport(t *testing.T) {
 	setupCannedFixtures(t, root1, root2)
 	canned := buildCannedReport(root1, root2)
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	opts := dedupe.ScanOptions{
@@ -463,14 +460,13 @@ func TestForeignScan_Negative_BinaryNotFound(t *testing.T) {
 	}
 }
 
+// TestForeignScan_Negative_VersionMismatch checks that a mismatched scanner marks the scan incomplete.
 func TestForeignScan_Negative_VersionMismatch(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
 	writeFile(t, root, "app.py", "print('hello')\n")
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_VERSION", "jscpd 5.3.0")
+	testsupport.UseFakeJscpd(t, "jscpd 5.3.0")
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
 	if err != nil {
@@ -496,13 +492,13 @@ func TestForeignScan_Negative_VersionMismatch(t *testing.T) {
 	}
 }
 
+// TestForeignScan_Negative_ReportOverByteBound rejects an oversized report instead of treating it as empty.
 func TestForeignScan_Negative_ReportOverByteBound(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
 	writeFile(t, root, "app.py", "print('hello')\n")
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_OVERSIZED", "1")
 
 	_, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -511,6 +507,7 @@ func TestForeignScan_Negative_ReportOverByteBound(t *testing.T) {
 	}
 }
 
+// TestForeignScan_Positive_ThreeCopyFragmentMerged combines pairwise matches of the same fragment into one group.
 func TestForeignScan_Positive_ThreeCopyFragmentMerged(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
@@ -540,8 +537,7 @@ func TestForeignScan_Positive_ThreeCopyFragmentMerged(t *testing.T) {
 		filepath.Join(root, "a.py"), filepath.Join(root, "c.py"),
 	)
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -581,6 +577,7 @@ func TestForeignScan_Boundary_GoOnlyRepoRunsNoJscpd(t *testing.T) {
 	}
 }
 
+// TestForeignScan_Boundary_AcrossWithMainRootOnlyBehavesLikeNoAcross checks that adding only the main root leaves the result unchanged.
 func TestForeignScan_Boundary_AcrossWithMainRootOnlyBehavesLikeNoAcross(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
@@ -599,8 +596,7 @@ func TestForeignScan_Boundary_AcrossWithMainRootOnlyBehavesLikeNoAcross(t *testi
   ]
 }`, filepath.Join(root, "a.py"), filepath.Join(root, "b.py"))
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{
@@ -621,6 +617,7 @@ func TestForeignScan_Boundary_AcrossWithMainRootOnlyBehavesLikeNoAcross(t *testi
 	}
 }
 
+// TestForeignScan_Boundary_SelfPairYieldsNoGroup discards a match of a range against itself.
 func TestForeignScan_Boundary_SelfPairYieldsNoGroup(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
@@ -639,8 +636,7 @@ func TestForeignScan_Boundary_SelfPairYieldsNoGroup(t *testing.T) {
   ]
 }`, filepath.Join(root, sveltePath), filepath.Join(root, sveltePath))
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -652,6 +648,7 @@ func TestForeignScan_Boundary_SelfPairYieldsNoGroup(t *testing.T) {
 	}
 }
 
+// TestForeignScan_Boundary_SameFileDifferentLinesYieldsTwoLocations keeps both occurrences of a repeated range within a single file.
 func TestForeignScan_Boundary_SameFileDifferentLinesYieldsTwoLocations(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
@@ -669,8 +666,7 @@ func TestForeignScan_Boundary_SameFileDifferentLinesYieldsTwoLocations(t *testin
   ]
 }`, filepath.Join(root, "app.py"), filepath.Join(root, "app.py"))
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -692,6 +688,7 @@ func TestForeignScan_Boundary_SameFileDifferentLinesYieldsTwoLocations(t *testin
 	}
 }
 
+// TestForeignScan_Positive_ContiguousCloneSpanMergedToOneCopy joins adjacent matches for one contiguous fragment.
 func TestForeignScan_Positive_ContiguousCloneSpanMergedToOneCopy(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
@@ -720,8 +717,7 @@ func TestForeignScan_Positive_ContiguousCloneSpanMergedToOneCopy(t *testing.T) {
 		filepath.Join(root, "a", "trivy_scan.py"), filepath.Join(root, "b", "trivy_scan.py"),
 	)
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -754,14 +750,14 @@ type realRepeatCase struct {
 	wantLines []int
 }
 
+// runRealRepeatCase checks that merging adjacent segments preserves separate copies.
 func runRealRepeatCase(t *testing.T, tc realRepeatCase) {
 	t.Helper()
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
 	writeFile(t, root, "app.py", "# python fixture\n")
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", tc.canned(root))
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -858,6 +854,7 @@ func TestForeignScan_Negative_SplitBlockBesideItsOwnRepeat(t *testing.T) {
 	})
 }
 
+// TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups keeps two matches separate across a one-line gap.
 func TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
@@ -886,8 +883,7 @@ func TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups(t *testing.T) {
 		filepath.Join(root, "a.py"), filepath.Join(root, "b.py"),
 	)
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -904,6 +900,7 @@ func TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups(t *testing.T) {
 	}
 }
 
+// TestForeignScan_Boundary_EndAbsentZeroMergesByStartPlusLinesMinusOne infers the inclusive end when the scanner omits it.
 func TestForeignScan_Boundary_EndAbsentZeroMergesByStartPlusLinesMinusOne(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
@@ -932,8 +929,7 @@ func TestForeignScan_Boundary_EndAbsentZeroMergesByStartPlusLinesMinusOne(t *tes
 		filepath.Join(root, "a.py"), filepath.Join(root, "b.py"),
 	)
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -973,8 +969,7 @@ func TestForeignScan_Boundary_UnmergedGroupHashUnchanged(t *testing.T) {
   ]
 }`, filepath.Join(root, "app.py"), filepath.Join(root, "app.py"))
 
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), dedupe.ScanOptions{RepoPath: root})
@@ -1239,8 +1234,7 @@ func rustDuplicateScanFixture(t *testing.T) string {
 	canned := fmt.Sprintf(`{"duplicates":[{"format":"rust","lines":12,"tokens":60,
 		"firstFile":{"name":%q,"start":1,"end":12},
 		"secondFile":{"name":%q,"start":1,"end":12}}]}`, lib, util)
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 	return root
 }
@@ -1343,8 +1337,7 @@ func dualPythonCloneFixture(t *testing.T) (root, canned string) {
 // plantFakeJscpdReport sets environment variables to mock the jscpd binary and supply a canned JSON report.
 func plantFakeJscpdReport(t *testing.T, canned string) {
 	t.Helper()
-	t.Setenv("PRAETOR_TEST_FAKE_JSCPD", "1")
-	t.Setenv("PRAETOR_JSCPD_BIN", os.Args[0])
+	testsupport.UseFakeJscpd(t, "")
 	t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 }
 

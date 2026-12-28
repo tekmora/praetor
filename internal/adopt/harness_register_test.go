@@ -158,7 +158,7 @@ func TestAdoptForceHarnessCarriesManifestRegisterBlock(t *testing.T) {
 // without `task:` only where the repository registers the pre-dispatch hook, decided the way
 // compile-context decides it, so the adopted AGENTS.md verifies either way (#504). Positive: a
 // repository whose .claude/settings.json already registers it. Negative: a plain repository,
-// where adoption registers only the pre-tool row. Boundary: both results pass compile-context's
+// where adoption registers no pre-dispatch row. Boundary: both results pass compile-context's
 // register block verification unchanged.
 func TestAdoptRegisterBlockFollowsDispatchHook(t *testing.T) {
 	const claim = "registered dispatch hook denies brief missing `task:`"
