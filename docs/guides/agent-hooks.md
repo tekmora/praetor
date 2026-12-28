@@ -939,7 +939,10 @@ The parser reads text as data in these forms:
 
 - a here-document whose delimiter is one bare word of letters, digits, `.`, `_` and `-`, the
   same word behind a backslash, or one quoted word without `$`, backquotes, quotes and
-  backslashes. An empty quoted delimiter ends at the first blank line. The closing line must
+  backslashes. An empty quoted delimiter ends at the first blank line. The interceptor
+  accepts that form only on an initial standalone `cat` declaration. Use named delimiters
+  for other readers, including the GitHub CLI, so that a partially updated interceptor
+  never grants new access to submitted text before the native policy runs. The closing line must
   be the same for every shell. Behind a bare delimiter a
   line that ends in a backslash is joined with the next one before it is compared, as Bash does,
   and a command behind that closing line is read as a command;

@@ -928,6 +928,56 @@ class CheckpointTests(unittest.TestCase):
         self.record_tool("moved", tree)
         self.assert_recorder_did_not_end("moved")
 
+    def test_retry_resolution_runtime_error(self):
+        """Python versions reporting a symlink loop as RuntimeError must still reach Stop."""
+        tree = self.add_linked_worktree()
+        payload = {"session_id": "loop", "tool_input": {"command": f"test -L {tree}/loop"}}
+        with (
+            patched("common", "resolved_relative_to", side_effect=RuntimeError("loop")),
+            self.assertRaises(common.HookError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assert_recorder_did_not_end("loop")
+
+    def test_retry_temporarily_prunable(self):
+        """A missing Git pointer is not proof that the checkout cannot return."""
+        tree = self.add_linked_worktree()
+        other = self.add_linked_worktree("checkpoint/prunable")
+        listing = common.listed_worktrees(self.root, common.HookBudget(5))
+        other_entry = next(item for item in listing if item["path"] == str(other.resolve()))
+        other_entry["prunable"] = True
+        payload = {"session_id": "prunable", "tool_input": {"files": [str(tree), str(other)]}}
+        with (
+            patched("common", "listed_worktrees", return_value=listing),
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises((common.HookError, OSError)),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("prunable", tree)
+        self.assert_recorder_did_not_end("prunable")
+
+    def test_retry_opaque_budget_after_discovery(self):
+        """The in-memory replay key must exist before a later budget check fails."""
+        tree = self.add_linked_worktree()
+        payload = {"session_id": "spent", "tool_input": {"files": [str(tree)]}}
+        budget = common.HookBudget(5)
+        discover = common_session._touched_paths
+
+        def spend_budget(*args):
+            """End the available time just after collecting a complete set."""
+            touched = discover(*args)
+            budget.timeout = mock.Mock(side_effect=TimeoutError)
+            return touched
+
+        with (
+            patched("common", "_touched_paths", side_effect=spend_budget),
+            self.assertRaises(TimeoutError),
+        ):
+            common.record_tool_worktrees(payload, self.root, budget)
+        self.assert_recorder_did_not_end("spent")
+        common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assertEqual(common.session_worktrees(self.session_record("spent")), {str(tree.resolve())})
+
     def test_retry_unreadable_worktree(self):
         """A missing resolution must not authorize recovery for a strict subset of the input."""
         tree = self.add_linked_worktree()
@@ -980,6 +1030,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertRaises(TimeoutError),
         ):
             self.record_tool("proof", tree)
+        original = next(record.with_suffix(".d").glob("pending-retry-*"))
         write = common_session._write_session_json
 
         def refuse_proof(folder, target, value):
@@ -993,6 +1044,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertRaisesRegex(PermissionError, "identity receipt"),
         ):
             self.record_tool("proof", tree)
+        self.assertTrue(original.exists())
         self.assertIsNone(common.session_worktrees(record))
         self.record_tool("proof", tree)
         self.assertEqual(common.session_worktrees(record), {str(tree.resolve())})

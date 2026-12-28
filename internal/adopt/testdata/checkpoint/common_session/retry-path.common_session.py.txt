@@ -362,7 +362,12 @@ def _touched_paths(payload, root, budget):
         budget.timeout(SESSION_GIT_TIMEOUT)
         # Only Git can establish that a listed path has no checkout to judge.
         # A local resolution failure must never certify a partial match set.
-        if entry.get("bare") or entry.get("prunable"):
+        if entry.get("bare"):
+            continue
+        if entry.get("prunable"):
+            candidate = Path(entry["path"]).resolve()
+            if _is_worktree_touched(candidate, tool_name, tool_input, strings):
+                raise HookError("cannot establish ownership of a prunable worktree")
             continue
         resolved = Path(entry["path"]).resolve(strict=True)
         if resolved == root:
@@ -440,7 +445,8 @@ def _failed_mark_set(marks, touched, budget, *, refresh=False):
     # even if the command itself was opaque. Do not retain the command or its output.
     identities = []
     for path in sorted(touched):
-        budget.timeout(SESSION_GIT_TIMEOUT)
+        if refresh:
+            budget.timeout(SESSION_GIT_TIMEOUT)
         info = Path(path).stat() if refresh else touched[path]
         identities.append((path, info.st_dev, info.st_ino))
     digest = hashlib.sha256(json.dumps(identities).encode()).hexdigest()
@@ -476,6 +482,7 @@ def _record_markers(record_file, pending, payload, root, budget):
                 pending.replace(retry)
         raise
     try:
+        budget.timeout(SESSION_GIT_TIMEOUT)
         _mark_worktrees(record_file.parent, record_file, touched)
         if _failed_mark_set(pending.parent, touched, budget, refresh=True) != failed:
             raise OSError("worktree identity changed while recording markers")
@@ -514,7 +521,11 @@ def record_tool_worktrees(payload, root, budget):
     # a copy of the markers.
     handle, pending = tempfile.mkstemp(prefix=PENDING_PREFIX, dir=marks)
     os.close(handle)
-    _record_markers(record_file, Path(pending), payload, root, budget)
+    try:
+        _record_markers(record_file, Path(pending), payload, root, budget)
+    except RuntimeError as error:
+        # Python before 3.13 reports symlink loops as RuntimeError, not OSError.
+        raise HookError("checkpoint could not resolve tool paths") from error
 
 
 def list_for_other_checkout(root, session_hash, budget):

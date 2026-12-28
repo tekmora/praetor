@@ -109,6 +109,9 @@ UNKNOWN_ARGUMENTS = (
 WAY_OUT = "; message naming such flag goes through file: git commit -F FILE, gh --body-file FILE"
 
 
+EMPTY_HERE = re.compile(r"<<-?[ \t]*(?:''|\"\")")
+
+
 def command_segments(command, short_pattern):
     """Scan executable message bodies iteratively, with no recursive parser calls."""
     queue, parts, seen = [(command, SHELL, 0)], [], set()
@@ -173,7 +176,7 @@ def scan_shell_input(source, short_pattern):
 
 def scan_command_spans(command, short_pattern):
     """Mask data operands while collecting executable message substitutions."""
-    if not commit_command(command, short_pattern):
+    if not commit_command(command, short_pattern) and not EMPTY_HERE.search(command):
         return [(command, bool(re.search(READ_ONLY_VETO, command)))], []
     spans = CommandSpans(command, short_pattern)
     for _ in range(len(command)):
@@ -1219,16 +1222,16 @@ class CommandSpans:
                 "invalid shell command: pending here-document bound exceeded: 16"
             )
         delimiter = word[1].strip("\"'\\")
-        self.documents.append(
-            (
-                delimiter,
-                opener[1] == "-",
-                len(self.parts),
-                len(self.stack),
-                delimiter == word[1],
-                self.position,
-            )
-        )
+        # An interceptor can be refreshed before native forge inspection runs.
+        if not delimiter:
+            head = self.command[: self.position].strip(" \t")
+            end = word.end()
+            tail = self.command[end:].partition("\n")[0].strip(" \t")
+            if head != "cat" or tail:
+                raise ValueError("use a named here-document delimiter")
+        levels = len(self.parts), len(self.stack)
+        flags = delimiter == word[1], self.position
+        self.documents.append((delimiter, opener[1] == "-", *levels, *flags))
         self.position = word.end()
         return True
 
