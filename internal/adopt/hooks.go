@@ -410,18 +410,11 @@ func mergeCheckPrePushCommand() string {
 // within the 35 lines the strictest public dogfood policy allows (checkpoint_loc_test.go).
 const blockEvasionTemplate = `#!/usr/bin/env python3
 # SPDX-License-Identifier: EUPL-1.2
-"""Agent PreToolUse evasion interceptor (HISS), written by praetorctl adopt.
+"""PreToolUse shell command policy, written by praetorctl adopt.
 
-Wire this script as a PreToolUse hook of the agent harness's shell tool. The harness passes
-the pending tool call as one JSON object on stdin with the shell command at
-tool_input.command; a command may instead be passed as arguments. Exit code 2 blocks the
-call and returns the reason to the agent. Input of any other shape is refused, not allowed.
-
-The rules and their refusals are the engine's built-in command policy (internal/agenthook),
-rendered at adoption; operator rules belong in hooks.command_policy.deny of .standards.yaml.
-
-A git hook cannot observe --no-verify because git skips hooks entirely, so this script
-is deliberately not part of lefthook.yml.
+Pass tool_input.command as JSON on stdin or the command as arguments. Invalid input
+and blocked calls return exit 2. Wire this in the agent harness so a skipped Git hook
+cannot hide a command. Configure additional rules in hooks.command_policy.deny.
 """
 
 import json
@@ -646,6 +639,23 @@ def scan_body(text, short_pattern):
         return [(text, True)], []
 
 
+def walk_spans(command, short_pattern, *, document):
+    """Scan once and check that all pending constructs have closed."""
+    spans = CommandSpans(command, short_pattern)
+    step = spans.document_step if document else spans.step
+    for _ in range(len(command)):
+        if spans.position >= len(command):
+            break
+        step()
+    if not document:
+        spans.split(len(command), len(command))
+    if spans.stack:
+        raise ValueError("invalid shell command: unbalanced shell stack")
+    if spans.documents:
+        raise ValueError("invalid shell command: unterminated here-document")
+    return spans
+
+
 def scan_shell_input(source, short_pattern):
     """Choose command parsing or executable extraction from document data."""
     command, kind = source
@@ -653,15 +663,7 @@ def scan_shell_input(source, short_pattern):
         return scan_command_spans(command, short_pattern)
     if kind == BODY:
         return scan_body(command, short_pattern)
-    spans = CommandSpans(command, short_pattern)
-    for _ in range(len(command)):
-        if spans.position >= len(command):
-            break
-        spans.document_step()
-    if spans.stack:
-        raise ValueError("invalid shell command: unbalanced shell stack")
-    if spans.documents:
-        raise ValueError("invalid shell command: unterminated here-document")
+    spans = walk_spans(command, short_pattern, document=True)
     spans.nested.extend((execution, SHELL) for execution in spans.word_executions)
     return spans.raw_text(), spans.nested
 
@@ -670,16 +672,7 @@ def scan_command_spans(command, short_pattern):
     """Mask data operands while collecting executable message substitutions."""
     if not commit_command(command, short_pattern):
         return [(command, bool(re.search(READ_ONLY_VETO, command)))], []
-    spans = CommandSpans(command, short_pattern)
-    for _ in range(len(command)):
-        if spans.position >= len(command):
-            break
-        spans.step()
-    spans.split(len(command), len(command))
-    if spans.stack:
-        raise ValueError("invalid shell command: unbalanced shell stack")
-    if spans.documents:
-        raise ValueError("invalid shell command: unterminated here-document")
+    spans = walk_spans(command, short_pattern, document=False)
     if spans.whole:
         spans.parts = [("".join(spans.judged), True)]
     spans.nested.extend(spans.document_commands())
@@ -1034,11 +1027,7 @@ class SimpleCommand:
 
 
 class CommandList:
-    """Split the skeleton of a command into simple commands, pipelines and substitutions.
-
-    The skeleton is the command with quoted text, comments and here-documents blanked and joined
-    lines marked, so every sign left in it is a sign of the shell.
-    """
+    """Split the unquoted shell syntax into commands, pipelines and substitutions."""
 
     def __init__(self, command, skeleton):
         """Read every command and note which pipelines read data alone."""
@@ -1265,13 +1254,7 @@ class CommandList:
 
 
 class CommandSpans:
-    """Walk raw shell spans with bounded frames and here-document body lines.
-
-    The patterns below list the expansions and arithmetic that this reader knows. At another one,
-    and where a line, a document or a substitution can end elsewhere, the walk goes on and the
-    rule judges the text as it stands as well (raw), so this can only add a refusal. An unknown
-    delimiter is refused. A sign without a pattern is read as a plain one.
-    """
+    """Check raw text too when bounded shell parsing leaves an ambiguous expansion."""
 
     nesting_limit = 16
     here_line_limit = 256
@@ -1748,11 +1731,7 @@ class CommandSpans:
         return True
 
     def newline(self):
-        """Consume bounded document bodies before ending an outer command.
-
-        A document that waits outside the innermost double quotes starts behind them. For one that
-        waits at another depth beside this line the shells differ.
-        """
+        """Consume documents at their opening depth, flagging ambiguous quote boundaries."""
         depth = len(self.stack)
         quote = max((i for i, ch in enumerate(self.stack) if ch == '"'), default=-1)
         self.raw |= any(quote < doc[3] != depth for doc in self.documents)
@@ -1775,12 +1754,7 @@ class CommandSpans:
         return True
 
     def document_ends(self, line, joined, document):
-        """Compare a logical line with the delimiter; doubt an end that not all shells read alike.
-
-        Behind a bare delimiter Bash joins a line that ends in a backslash before it compares;
-        behind a quoted one the joined line is the line itself. Bash also ends a document inside
-        a substitution at a line with a parenthesis behind the delimiter.
-        """
+        """Compare joined lines and flag ambiguous continuations and closing parentheses."""
         delimiter, tabs = document[:2]
         if tabs:
             line, joined = line.lstrip("\t"), joined.lstrip("\t")
@@ -2187,7 +2161,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"11da63cce3f2712399092040b08fa65188aaba66cd6f017bacdebc95a0e8b899": "explicit long message file options and quoted blank delimiters",
+	"ef3b9d5fd124f17ab1b455c3b2ac09be719daed211caf5d5279d00894843fe36": "explicit long message file options and quoted blank delimiters",
 	"be2d36c9749f175e61c335a872397d86b42d7e63dc855f6155bd113c19ed2bf3": "bounded adjacent word pairs for adopter Ruff B905",
 	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",
