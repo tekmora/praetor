@@ -24,18 +24,22 @@ const (
 	durationFlag
 )
 
-// timeoutTestFlags describes the flags in the engine's test commands. Go 1.27.4's
+// timeoutTestFlags describes the flags in engine and adopter test commands. Go 1.27.5's
 // cmd/go/internal/test/testflag.go and cmd/go/internal/work/build.go register the Go
 // flags. cmd/go/internal/test/flagdefs.go lists the flags with a test.* spelling.
 var timeoutTestFlags = map[string]struct {
 	kind      testFlagKind
 	forwarded bool
 }{
+	"bench":                 {valueFlag, true},
+	"benchmem":              {switchFlag, true},
 	"count":                 {valueFlag, true},
+	"cover":                 {switchFlag, false},
 	"covermode":             {valueFlag, false},
 	"coverprofile":          {valueFlag, true},
 	"exec":                  {valueFlag, false},
 	"fuzz":                  {valueFlag, true},
+	"fuzzminimizetime":      {valueFlag, true},
 	"fuzztime":              {valueFlag, true},
 	"json":                  {switchFlag, false},
 	"mod":                   {valueFlag, false},

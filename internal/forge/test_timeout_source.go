@@ -360,11 +360,11 @@ func (s timeoutSource) checkCommand(script string, command hiss.ShellCodeCommand
 	return findings, true, reason
 }
 
-// commandArgs recognizes adoption's literal exec recipe head after the shell reader has
-// resolved exec. A Make variable in program position still requires the checked wrapper.
+// commandArgs recognizes both generated Make recipe heads after Make prefix
+// removal. Older recipes lack exec. Check the original spelling in both cases.
 func (s timeoutSource) commandArgs(script string, command hiss.ShellCodeCommand) ([]hiss.ShellCodeWord, string) {
 	words := command.Words
-	if s.file == "Makefile" && len(words) >= 2 && script[:words[1].Span[1]] == "exec 'go' 'test'" {
+	if s.file == "Makefile" && len(words) >= 2 && strings.TrimPrefix(script[:words[1].Span[1]], "exec ") == "'go' 'test'" {
 		return words[2:], ""
 	}
 	program := words[0]
