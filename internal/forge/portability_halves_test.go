@@ -162,7 +162,7 @@ func readPortabilitySelections(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const source = `source ` + path + ` "$adopt" "$cli" "$cli_half"`
+	const source = `source "$RUNNER_TEMP/portability_isolated.sh" "$adopt" "$cli" "$cli_half"`
 	include := regexp.MustCompile(`(?m)^([ ]+)` + regexp.QuoteMeta(source) + `$`)
 	workflow := readPortability(t)
 	if len(include.FindAllStringIndex(workflow, 3)) != 2 {

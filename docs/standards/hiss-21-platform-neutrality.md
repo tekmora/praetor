@@ -143,7 +143,11 @@ Committed copies are checked against their renderers by `TestReviewHoldRendering
 fixtures without accessing the forge.
 
 Linux, macOS and the first Windows shard source `.github/scripts/portability_isolated.sh`
-after the main package list. It runs the selected adoption tests and both halves of the CLI
+after the main package list. Each job stages the driver from the workflow commit before
+checking out the source. This lets a pull request that predates the driver test its exact
+head. An unavailable or empty driver fails the job. The read token stays in the staging step.
+
+The driver runs the selected adoption tests and both halves of the CLI
 suite with `-count=1`. This avoids hashing those suites' test inputs after a pass. The main
 package list still uses cached test results, and every selection can reuse compiled packages.
 Each invocation keeps its 30-minute bound. A failed selection leaves the step red and the

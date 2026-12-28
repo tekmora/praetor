@@ -339,12 +339,28 @@ jobs:
           echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
+      # The topic can predate the workflow's helper. Fetch the helper before
+      # reading the topic and keep the read token out of every test step.
+      - &stage-workflow-driver
+        name: Stage Workflow Test Driver
+        if: github.event.pull_request.draft != true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/scripts/portability_isolated.sh?ref=$GITHUB_WORKFLOW_SHA" \
+            > "$RUNNER_TEMP/portability_isolated.sh"
+          test -s "$RUNNER_TEMP/portability_isolated.sh"
+
       - name: Checkout Source Code
         if: github.event.pull_request.draft != true
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Go Toolchain
         if: github.event.pull_request.draft != true
@@ -542,7 +558,8 @@ jobs:
           else
             echo "run-1 skipped: no selected packages outside adopt and CLI"
           fi
-          source .github/scripts/portability_isolated.sh "$adopt" "$cli" "$cli_half"
+          # shellcheck source=.github/scripts/portability_isolated.sh
+          source "$RUNNER_TEMP/portability_isolated.sh" "$adopt" "$cli" "$cli_half"
           exit "$status"
         env:
           ADOPT: ${{ steps.scope.outputs.adopt }}
@@ -847,12 +864,15 @@ jobs:
           echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
+      - *stage-workflow-driver
+
       - name: Checkout Source Code
         if: github.event.pull_request.draft != true
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Go Toolchain
         if: github.event.pull_request.draft != true
@@ -1000,7 +1020,8 @@ jobs:
             echo "run-1 skipped: no selected packages outside adopt and CLI for shard $SHARD"
           fi
           if [ "$SHARD" = 1 ]; then
-            source .github/scripts/portability_isolated.sh "$adopt" "$cli" "$cli_half"
+            # shellcheck source=.github/scripts/portability_isolated.sh
+            source "$RUNNER_TEMP/portability_isolated.sh" "$adopt" "$cli" "$cli_half"
           fi
           exit "$status"
         env:
