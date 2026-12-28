@@ -935,6 +935,7 @@ class CheckpointTests(unittest.TestCase):
         discover = common_session._touched_paths
 
         def discover_and_replace(*args):
+            """Move the listed tree before the recorder can start marking it."""
             touched = discover(*args)
             git(self.root, "worktree", "move", str(tree), str(moved))
             git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")

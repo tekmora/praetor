@@ -395,6 +395,7 @@ func plainHereDoc(before, after string) bool {
 	return false
 }
 
+// extractHereDoc reads one supported declaration through its physical closing line.
 func extractHereDoc(lines []string, start int, declaration string, marker int) (string, int, error) {
 	word, stripTabs := strings.CutPrefix(declaration[marker+2:], "-")
 	token := strings.TrimLeft(word, " \t")
