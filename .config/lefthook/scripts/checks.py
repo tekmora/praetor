@@ -493,6 +493,7 @@ def package_relative(path, directory):
 def _resolve_test_embeds(directory, packages):
     """Go resolves test embed patterns only when listing tests."""
     def unresolved(pkg):
+        """Identify packages whose test embed patterns still need file lists."""
         return (pkg.get("TestEmbedPatterns") and not pkg.get("TestEmbedFiles")
                 or pkg.get("XTestEmbedPatterns") and not pkg.get("XTestEmbedFiles"))
 
@@ -529,6 +530,7 @@ def _go_importers(packages, changed):
 
 
 def go_packages(directory, names, reverse=False):
+    """Select packages affected by source, configuration or embedded input changes."""
     if not names or not (directory / "go.mod").exists():
         return []
     sources = {name for name in names if Path(name).suffix in GO_EXTENSIONS}
@@ -723,6 +725,7 @@ def race_packages_arg(packages):
 
 
 def run_full_gate(directory, packages=None):
+    """Run the gate with the selected race scope and verify its receipt."""
     command = [*CLI, "gate"]
     report = run([*command, "deadline", "--json"], cwd=directory, env=clean_env(),
                  timeout=GATE_QUERY_TIMEOUT)

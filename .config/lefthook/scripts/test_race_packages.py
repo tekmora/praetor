@@ -86,6 +86,7 @@ class RacePackages(unittest.TestCase):
 
     @staticmethod
     def seed_packages(root):
+        """Create an embedding package, its importer and an unrelated package."""
         for name in ("a", "b", "c"):
             (root / name).mkdir()
         (root / "a/assets").mkdir()
