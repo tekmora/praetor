@@ -41,6 +41,7 @@ type earlierEntry struct {
 	written, edited string
 }
 
+// earlierEntries pairs each historical generated entry with an adopter edit that must survive.
 func earlierEntries(t *testing.T) []earlierEntry {
 	t.Helper()
 	former := edited(t, writtenPinEntry, currentPinAddress, formerPinAddress)

@@ -186,10 +186,12 @@ func planRenovateEngineRule(ctx context.Context, data []byte, refresh bool) ([]b
 // package selectors. Keep the guard local to the disabled engine rule.
 const renovateEngineMinimumAge = "7 days"
 
+// renderRenovateEngineRule builds the disabled selector for all current engine names.
 func renderRenovateEngineRule() (jsontext.Value, error) {
 	return engineRuleWithAge(renovateEngineNames(), renovateEngineMinimumAge)
 }
 
+// engineRuleWithAge renders both the current format and its age-free predecessor.
 func engineRuleWithAge(names []string, age string) (jsontext.Value, error) {
 	raw, err := json.Marshal(renovateRule{
 		Description: renovateEngineDescription, MatchPackageNames: names, MinimumReleaseAge: age,
@@ -244,6 +246,7 @@ func withRenovateEngineRule(rules []jsontext.Value, refresh bool) ([]jsontext.Va
 	return append(next, raw), true, nil
 }
 
+// renovateDisablingPatterns counts only an unconditional exclusion for the requested matcher.
 func renovateDisablingPatterns(rule jsontext.Value, matcher string) ([]string, bool) {
 	object, _ := decodeRenovateRule(rule)
 	if object == nil {
