@@ -546,6 +546,23 @@ func TestReconcileRejectsBadMarkers(t *testing.T) {
 	}
 }
 
+// TestReconcileIndentedFences keeps literal delimiters intact when moving an existing footer.
+func TestReconcileIndentedFences(t *testing.T) {
+	for _, literal := range []string{"    ~~~", "\t~~~", "  \t```", "    ```go"} {
+		body := "# Demo\n\n" + literal + "\n"
+		got, changed, err := Reconcile(previousBlock+"\n\n"+body, State{})
+		if err != nil || !changed || !strings.HasPrefix(got, body+"\n"+Start+"\n") || StripBlock(got) != body {
+			t.Fatalf("literal %q: output=%q changed=%v err=%v", literal, got, changed, err)
+		}
+		if err := Verify(got, State{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, managed, err := RecordedState(got, "", ""); err != nil || !managed {
+			t.Fatalf("literal %q: managed=%v err=%v", literal, managed, err)
+		}
+	}
+}
+
 // TestReconcileFooterDiscovery preserves quoted markers and rejects a footer that
 // the next reconciliation could not find outside a fence or within the line budget.
 func TestReconcileFooterDiscovery(t *testing.T) {
@@ -559,6 +576,10 @@ func TestReconcileFooterDiscovery(t *testing.T) {
 		want  error
 	}{
 		{previousBlock + "\n\n~~~markdown\n", ErrMissing},
+		{previousBlock + "\n\n# Demo\n\n   ~~~\n", ErrMissing},
+		{previousBlock + "\n\n   ```go\n", ErrMissing},
+		{previousBlock + "\n\n~~~\n    ~~~\n", ErrMissing},
+		{previousBlock + "\n\n```\n\t```\n", ErrMissing},
 		{strings.Repeat("line\n", util.MaxMarkedBlockLines-1), util.ErrMarkedBlockBudget},
 	} {
 		if out, changed, err := Reconcile(tc.input, State{}); !errors.Is(err, tc.want) || changed || out != "" {

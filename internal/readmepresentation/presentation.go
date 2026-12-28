@@ -168,7 +168,7 @@ func (c *bodyScanContext) finishFence() {
 
 func (c *bodyScanContext) step(line string, idx int) {
 	unquoted := stripBlockquote(line)
-	trimmed := strings.TrimSpace(unquoted)
+	trimmed := util.MarkdownBlockLine(unquoted)
 	wasOpen := c.fence.Open()
 	isInside := c.fence.Inside(trimmed)
 
@@ -184,14 +184,14 @@ func (c *bodyScanContext) step(line string, idx int) {
 		c.finishFence()
 		return
 	}
-	if advanceCommentState(trimmed, &c.inComment) {
+	if advanceCommentState(strings.TrimSpace(unquoted), &c.inComment) || trimmed == "" {
 		return
 	}
-	if leadingSpaces(unquoted) <= 3 && strings.Contains(trimmed, readmegovernance.Start) {
+	if strings.Contains(trimmed, readmegovernance.Start) {
 		c.secState.governanceSeen = true
 	}
 	c.mermaidWait = false
-	if idx > c.headerLimit && leadingSpaces(unquoted) <= 3 {
+	if idx > c.headerLimit {
 		clean := stripInlineComments(unquoted)
 		checkSvgBelowHeader(c.rootDir, stripInlineCode(clean), c.relPath, idx+1, c.findings)
 		checkSectionHeading(clean, idx+1, c.relPath, c.secState, c.findings, c.infos)

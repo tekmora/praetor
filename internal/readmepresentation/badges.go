@@ -33,7 +33,12 @@ var (
 	// Match the image alone so its outer link cannot affect classification.
 	imageRe = regexp.MustCompile(`(?i)!\[([^\]]*)\]` +
 		`(?:\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+["'][^"']*["'])?\s*\)|\[([^\]]*)\])?|<img\b[^>]*>`)
-	imageRefRe   = regexp.MustCompile(`^ {0,3}\[([^\]]+)\]:\s*<?([^>\s]+)`)
+	// imageRefRe allows an empty remainder when the destination follows on the next line.
+	imageRefRe = regexp.MustCompile(`^ {0,3}\[([^\[\]]+)\]:[ \t]*(.*)$`)
+	// refTargetRe requires a complete destination and optional title. A following
+	// image or definition must remain available to the scanner.
+	refTargetRe = regexp.MustCompile(`^(<[^<>\s]+>|(?:[^\s()<>\[\]]|\([^\s()<>]*\))+)` +
+		`(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*$`)
 	imageSrcRe   = regexp.MustCompile(`(?i)\ssrc\s*=\s*["']?([^\s"'<>]+)`)
 	imageAltRe   = regexp.MustCompile(`(?i)\salt\s*=\s*["']?([^"'>]+)`)
 	badgeStyleRe = regexp.MustCompile(`(?:^|&)style=for-the-badge(?:&|$)`)
@@ -47,22 +52,15 @@ var (
 func presentationLines(lines []string) []presentationLine {
 	view := make([]presentationLine, len(lines))
 	clean := make([]string, len(lines))
-	refs := make(map[string]string)
 	var fence util.MarkdownFence
 	var comment string
 	for i, line := range lines {
 		clean[i], comment = view[i].source(line, &fence, comment)
-		if m := imageRefRe.FindStringSubmatch(clean[i]); m != nil {
-			key := strings.ToLower(m[1])
-			if refs[key] == "" {
-				refs[key] = m[2]
-			}
-			clean[i] = ""
-		}
 	}
+	refs := collectImageReferences(clean)
 	for i := 0; i < len(clean) && i < MaxLines; i++ {
 		unquoted := stripBlockquote(clean[i])
-		if leadingSpaces(unquoted) > 3 {
+		if util.MarkdownIndentedCode(unquoted) {
 			view[i].code = strings.TrimSpace(unquoted) != ""
 			continue
 		}
@@ -74,19 +72,44 @@ func presentationLines(lines []string) []presentationLine {
 	return view
 }
 
+// collectImageReferences keeps the first definition for each label. A destination
+// may follow on the very next line. Clear both lines only after a complete match.
+func collectImageReferences(lines []string) map[string]string {
+	refs := make(map[string]string)
+	for i := 0; i < len(lines) && i < MaxLines; i++ {
+		m := imageRefRe.FindStringSubmatch(lines[i])
+		if m == nil || strings.TrimSpace(m[1]) == "" {
+			continue
+		}
+		end, target := i, m[2]
+		if target == "" && i+1 < len(lines) {
+			end++
+			target = strings.TrimLeft(lines[end], " \t")
+		}
+		dest := imageAttribute(refTargetRe, target)
+		if dest == "" {
+			continue
+		}
+		key := strings.ToLower(m[1])
+		if refs[key] == "" {
+			refs[key] = strings.Trim(dest, "<>")
+		}
+		clear(lines[i : end+1])
+		i = end
+	}
+	return refs
+}
+
 // source preserves indented lines for multiline image tags but keeps their
 // literal delimiters out of the fence, comment and badge group state.
 func (line *presentationLine) source(raw string, fence *util.MarkdownFence, comment string) (string, string) {
 	if comment == "" {
-		unquoted := stripBlockquote(raw)
-		if !fence.Open() && leadingSpaces(unquoted) > 3 {
-			return raw, ""
-		}
-		if fence.Inside(strings.TrimSpace(unquoted)) {
+		trimmed := util.MarkdownBlockLine(stripBlockquote(raw))
+		if fence.Inside(trimmed) {
 			line.code = true
 			return "", ""
 		}
-		if !strings.Contains(raw, "<!--") {
+		if trimmed == "" || !strings.Contains(raw, "<!--") {
 			return raw, ""
 		}
 		line.group, _ = parseBadgeGroup(stripInlineCode(raw))
@@ -134,11 +157,23 @@ func presentationText(raw, open string) (string, string) {
 func (line *presentationLine) parse(raw string, refs map[string]string) {
 	line.raw = raw
 	line.heading, line.isH2 = sectionHeading(strings.TrimSpace(raw))
-	text := raw
-	if strings.Contains(text, "![") || strings.Contains(strings.ToLower(text), "<img") {
-		text = line.stripImages(stripInlineCode(text), refs)
+	var text strings.Builder
+	pos := 0
+	for _, span := range util.MarkdownCodeSpans(raw, len(raw)) {
+		text.WriteString(line.visibleProse(raw[pos:span.Start], refs))
+		text.WriteString(raw[span.Start:span.End])
+		pos = span.End
 	}
-	line.text = strings.TrimSpace(layoutTagRe.ReplaceAllString(text, ""))
+	text.WriteString(line.visibleProse(raw[pos:], refs))
+	line.text = strings.TrimSpace(text.String())
+}
+
+// visibleProse removes image and layout markup only outside literal code spans.
+func (line *presentationLine) visibleProse(text string, refs map[string]string) string {
+	if strings.Contains(text, "![") || strings.Contains(strings.ToLower(text), "<img") {
+		text = line.stripImages(text, refs)
+	}
+	return layoutTagRe.ReplaceAllString(text, "")
 }
 
 // stripImages classifies resolved images and leaves literal shortcuts and surrounding text visible.
@@ -202,10 +237,9 @@ func hasBadgeStyle(src string) bool {
 	return badgeStyleRe.MatchString(strings.ReplaceAll(query, "&amp;", "&"))
 }
 
-// imageAttribute returns the first captured attribute value from an HTML image tag or an empty string
-// when the pattern does not match.
-func imageAttribute(re *regexp.Regexp, tag string) string {
-	if m := re.FindStringSubmatch(tag); len(m) > 1 {
+// imageAttribute returns the first capture of an image pattern, or an empty string on a miss.
+func imageAttribute(re *regexp.Regexp, text string) string {
+	if m := re.FindStringSubmatch(text); len(m) > 1 {
 		return m[1]
 	}
 	return ""

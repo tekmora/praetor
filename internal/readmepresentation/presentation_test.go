@@ -16,6 +16,11 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+type firstScreenCase struct {
+	name, doc, rule string
+	line            int
+}
+
 // TestPresentationFirstScreen checks first-screen README presentation cases against expected rule
 // identifiers and line numbers.
 func TestPresentationFirstScreen(t *testing.T) {
@@ -28,14 +33,12 @@ func TestPresentationFirstScreen(t *testing.T) {
 		badges  = version + " " + checks + " " + licence
 		body    = intro + badges + "\n## Usage\nRun it.\n"
 	)
-	for _, tc := range []struct {
-		name, doc, rule string
-		line            int
-	}{
+	for _, tc := range []firstScreenCase{
 		{"unreleased badge", intro + strings.Replace(badges, "v-1-blue", "v-1_(unreleased)-blue", 1), "", 0},
 		{"unterminated badge", intro + strings.Replace(badges, "v-1-blue", "v-1_(unreleased-blue", 1), RuleIDBadgeBlock, 3},
 		{"three on one line", intro + badges, "", 0},
 		{"reference image", intro + "[![Version][v]][home]" + checks + licence + "\n[v]: v?style=for-the-badge\n[home]: /", "", 0},
+		{"split definition", intro + "![Version][v]\n\n[v]:\n  v?style=for-the-badge\n\n" + checks + licence, "", 0},
 		{"shortcut image", intro + "[![Version]](home)" + checks + licence + "\n\n[version]: v?style=for-the-badge", "", 0},
 		{"old Go badge", intro + "![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge)" + checks + licence, RuleIDBadgeBlock, 3},
 		{"relabeled Go badge", intro + "[![Version: Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://go.dev)" + checks + licence, RuleIDBadgeBlock, 3},
@@ -114,6 +117,32 @@ func TestTopBadgeSubjectsAndContinuity(t *testing.T) {
 	checkFirstScreen(t, strings.Replace(header, "![Checks]", "    \n\t\n![Checks]", 1), "", 0)
 }
 
+// TestBadgeInlineCode keeps visible code beside real badges while ignoring images inside spans.
+func TestBadgeInlineCode(t *testing.T) {
+	const header = testsupport.ReadmeHeader
+	const example = "![Security](icon.png?style=for-the-badge)"
+	for _, text := range []string{"install", "`install`", "``run `it` now``", "`" + example + "`"} {
+		doc := strings.Replace(header, "(releases)", "(releases) "+text, 1)
+		checkFirstScreen(t, doc, RuleIDBadgeBlock, 5)
+	}
+	const prefix = header + "## Usage\n\n"
+	for _, literal := range []string{"`" + example + "`", "``" + example + " ` sample``", "`<img src='s?style=for-the-badge'>`"} {
+		checkFirstScreen(t, prefix+literal, "", 0)
+		checkFirstScreen(t, prefix+literal+example, RuleIDBadgeBlock, strings.Count(prefix, "\n")+1)
+	}
+}
+
+// TestPresentationFenceIndentation checks that the header and body scans agree on literal runs.
+func TestPresentationFenceIndentation(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\n"
+	const extra = "![Security](s?style=for-the-badge)\n"
+	for _, indent := range []string{"    ", "\t", "  \t"} {
+		checkFirstScreen(t, prefix+indent+"~~~\n", "", 0)
+		checkFirstScreen(t, prefix+indent+"~~~\n"+extra, RuleIDBadgeBlock, strings.Count(prefix, "\n")+2)
+		checkFirstScreen(t, prefix+"   ~~~\n"+indent+"~~~\n"+extra+"   ~~~\n", "", 0)
+	}
+}
+
 // TestStatusCodeAndComments distinguishes literal delimiters from real comments
 // on either side of code spans and across line boundaries.
 func TestStatusCodeAndComments(t *testing.T) {
@@ -174,6 +203,35 @@ func TestShortcutBadgePlacement(t *testing.T) {
 	}
 	checkFirstScreen(t, prefix+"![Security]\n\n~~~md"+definition+"~~~\n", "", 0)
 	checkFirstScreen(t, testsupport.ReadmeHeader+"## Status\n\n![Security]"+definition, "", 0)
+}
+
+// TestMultilineBadgeReferences resolves a single continuation and reports the image's source line.
+func TestMultilineBadgeReferences(t *testing.T) {
+	const prefix = testsupport.ReadmeHeader + "## Usage\n\n"
+	const image = "![Security][sec]\n\n"
+	const dest = "https://img.shields.io/badge/security-ok-blue?style=for-the-badge"
+	line := strings.Count(prefix, "\n") + 1
+	for _, def := range []string{
+		"[sec]:\n  " + dest,
+		"   [SEC]: \t\n   <" + dest + "> \"Security\"",
+		"[sec]:\n" + dest + "\n[sec]: plain.png",
+		"[sec]:\n\n[sec]: " + dest,
+		"[sec]:\n<>\n[sec]: " + dest,
+		"[other]:\n[sec]:\n  " + dest,
+	} {
+		checkFirstScreen(t, prefix+image+def, RuleIDBadgeBlock, line)
+	}
+	for _, def := range []string{
+		"[sec]:", "[sec]:\n  \t", "[sec]:\n\n" + dest, "[sec]:\n  <>",
+		"[sec]:\n  <" + dest, "[sec]:\n" + dest + ">", "[sec]:\n" + dest + " trailing text",
+		"[sec]: <" + dest, "[sec]: plain.png\n[sec]:\n  " + dest,
+		"    [sec]:\n  " + dest, "\t[sec]:\n  " + dest,
+		"~~~\n[sec]:\n  " + dest + "\n~~~", "<!--\n[sec]:\n  " + dest + "\n-->",
+	} {
+		checkFirstScreen(t, prefix+image+def, "", 0)
+	}
+	checkFirstScreen(t, prefix+"[sec]:\n  "+dest, "", 0)
+	checkFirstScreen(t, prefix+"[sec]:\n![Security]("+dest+")", RuleIDBadgeBlock, line+1)
 }
 
 // checkFooterBadges distinguishes closing sections from badges above substantive content.

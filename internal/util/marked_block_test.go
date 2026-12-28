@@ -15,6 +15,34 @@ func testBlock(inner string) string {
 	return testBlockStart + "\n" + inner + "\n" + testBlockEnd
 }
 
+// TestFindMarkdownBlockIndentation checks both fence delimiters and literal markers.
+func TestFindMarkdownBlockIndentation(t *testing.T) {
+	for _, indent := range []string{"    ", "\t", " \t", "   \t"} {
+		for _, tc := range []struct {
+			prefix string
+			start  int
+		}{
+			{indent + "~~~\n", 1},
+			{indent + testBlockStart + "\n" + indent + testBlockEnd + "\n", 2},
+			{"   ~~~\n" + indent + "~~~\n" + testBlock("quoted") + "\n   ~~~\n", 6},
+		} {
+			first, last, err := FindMarkdownBlock(tc.prefix+testBlock("live"), testBlockStart, testBlockEnd)
+			if err != nil || first != tc.start || last != tc.start+2 {
+				t.Errorf("after %q: span %d..%d, err=%v", tc.prefix, first, last, err)
+			}
+		}
+	}
+}
+
+// TestFindMarkedBlockTrimmedFence preserves the indentation-insensitive scan for existing callers.
+func TestFindMarkedBlockTrimmedFence(t *testing.T) {
+	doc := "\t~~~\n" + testBlock("quoted") + "\n    ~~~\n" + testBlock("live")
+	first, last, err := FindMarkedBlock(doc, testBlockStart, testBlockEnd)
+	if err != nil || first != 5 || last != 7 {
+		t.Fatalf("trimmed scan: span %d..%d, err=%v", first, last, err)
+	}
+}
+
 func TestFindMarkedBlockPositive(t *testing.T) {
 	content := "# Title\n\n  " + testBlockStart + "  \nold\n" + testBlockEnd + "\ntail\n"
 	first, last, err := FindMarkedBlock(content, testBlockStart, testBlockEnd)

@@ -116,14 +116,14 @@ func Reconcile(content string, state State) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("README line endings are inconsistent: %w", err)
 	}
-	first, last, err := util.FindMarkedBlock(content, Start, End)
+	first, last, err := util.FindMarkdownBlock(content, Start, End)
 	if err != nil {
 		return "", false, fmt.Errorf("README governance markers: %w", err)
 	}
 	cleaned, custom := withoutGenerated(content, first, last, true)
 	out := insertManagedBlock(cleaned, renderBlock(state, custom))
 	// The footer must still be discoverable within the scan budget and outside code fences.
-	start, _, err := util.FindMarkedBlock(out, Start, End)
+	start, _, err := util.FindMarkdownBlock(out, Start, End)
 	if err != nil {
 		return "", false, fmt.Errorf("render README governance markers: %w", err)
 	}
@@ -140,7 +140,7 @@ func Verify(content string, state State) error {
 	if err != nil {
 		return fmt.Errorf("README line endings are inconsistent: %w", err)
 	}
-	first, _, err := util.FindMarkedBlock(normalized, Start, End)
+	first, _, err := util.FindMarkdownBlock(normalized, Start, End)
 	if err != nil {
 		return fmt.Errorf("README governance markers: %w", err)
 	}
@@ -174,7 +174,7 @@ func withoutGenerated(content string, first, last int, migrate bool) (string, bo
 	var custom bool
 	for i := 0; i < len(lines); {
 		line := lines[i]
-		if !fence.Inside(strings.TrimSpace(line)) {
+		if trimmed := util.MarkdownBlockLine(line); !fence.Inside(trimmed) && trimmed != "" {
 			if legacyBadge.MatchString(line) {
 				kept, i = joinAcrossRemoval(kept, lines, i+1)
 				continue
@@ -224,7 +224,7 @@ func reduceLegacySections(lines []string) []string {
 		line := lines[i]
 		i++
 		kept = append(kept, line)
-		if fence.Inside(strings.TrimSpace(line)) {
+		if fence.Inside(util.MarkdownBlockLine(line)) {
 			continue
 		}
 		if line == legacySections[0][0] {
@@ -502,7 +502,7 @@ func StripBlock(content string) string {
 	if err != nil {
 		return content
 	}
-	first, last, err := util.FindMarkedBlock(normalized, Start, End)
+	first, last, err := util.FindMarkdownBlock(normalized, Start, End)
 	if err != nil || first < 0 {
 		return content
 	}

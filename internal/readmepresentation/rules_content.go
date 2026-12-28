@@ -40,21 +40,6 @@ func stripBlockquote(line string) string {
 	return s
 }
 
-func leadingSpaces(line string) int {
-	width := 0
-	for i := 0; i < len(line) && i < 16; i++ {
-		switch line[i] {
-		case ' ':
-			width++
-		case '\t':
-			width += 4
-		default:
-			return width
-		}
-	}
-	return width
-}
-
 func stripInlineComments(line string) string {
 	if !strings.Contains(line, "<!--") {
 		return line
