@@ -268,7 +268,7 @@ func TestAManualStartIsMeasuredAgainstTheAutomaticWindow(t *testing.T) {
 	transcript.compaction(root, settings, 70000)
 	fields := map[string]any{"transcript_path": transcript.path, "trigger": "manual"}
 	compact(t, "claude", "pre-compact", root, settings, fields)
-	transcript.add(`{"type":"system","subtype":"compact_boundary","uuid":"m1","compactMetadata":{"trigger":"manual","preTokens":30000}}`,
+	transcript.add(`{"sessionId":"session-compaction","timestamp":"2026-12-25T10:00:00Z","type":"system","subtype":"compact_boundary","uuid":"m1","compactMetadata":{"trigger":"manual","preTokens":30000}}`,
 		usageRow(false, 2, 68998, 1000))
 	compact(t, "claude", "post-compact", root, settings, map[string]any{"compact_summary": "s"})
 	compact(t, "claude", "prompt", root, settings, fields)

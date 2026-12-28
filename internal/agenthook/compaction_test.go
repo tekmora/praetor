@@ -158,6 +158,11 @@ func compact(t *testing.T, client, event, root string, settings config.Compactio
 		Getenv: noEnvironment, WorkDir: root, Policy: policy(t), Settings: config.HookSettings{Compaction: settings},
 		Now: func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) },
 	})
+	if response.AfterWrite != nil && len(response.Stdout) > 0 {
+		if err := response.AfterWrite(); err != nil {
+			t.Fatalf("restore acknowledgment: %v", err)
+		}
+	}
 	if event != string(EventPrompt) && event != string(EventPostTool) && response.ExitCode != 0 {
 		t.Fatalf("%s %s must never fail its client: %s", client, event, response)
 	}
@@ -432,12 +437,14 @@ func (c *claudeTranscript) add(rows ...string) {
 	}
 }
 
+// boundaryRow writes a marker for the session and time used by compact.
 func boundaryRow(id string, preTokens int) string {
-	return fmt.Sprintf(`{"type":"system","subtype":"compact_boundary","uuid":%q,"compactMetadata":{"trigger":"auto","preTokens":%d}}`, id, preTokens)
+	return fmt.Sprintf(`{"sessionId":"session-compaction","timestamp":"2026-12-25T10:00:00Z","type":"system","subtype":"compact_boundary","uuid":%q,"compactMetadata":{"trigger":"auto","preTokens":%d}}`, id, preTokens)
 }
 
+// usageRow writes a request from the test session with known token counts.
 func usageRow(sidechain bool, input, read, creation int) string {
-	return fmt.Sprintf(`{"type":"assistant","isSidechain":%t,"message":{"model":"m","usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":9}}}`,
+	return fmt.Sprintf(`{"sessionId":"session-compaction","type":"assistant","isSidechain":%t,"message":{"model":"m","usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":9}}}`,
 		sidechain, input, read, creation)
 }
 
@@ -534,15 +541,15 @@ func TestUnreadableTranscriptIsUnavailableNeverZero(t *testing.T) {
 		"request still being appended":          {boundaryRow("b", 10) + "\n" + usageRow(false, 1, 2, 3)[:60], sampleAwaiting, 0},
 		"other row kinds carry usage":           {boundaryRow("b", 10) + "\n" + `{"type":"note","message":"x","usage":1}` + "\n" + usageRow(false, 1, 2, 3) + "\n", sampleMeasured, 6},
 	} {
-		path := filepath.Join(dir, "t.jsonl")
+		path := filepath.Join(dir, compactionSession+".jsonl")
 		writeFile(t, path, tc.content)
-		sample := readStartSample(t.Context(), path, "t")
+		sample := readStartSample(t.Context(), path, compactionSession)
 		if sample.state != tc.state || sample.start != tc.start || (sample.state == sampleUnavailable && sample.reason == "") {
 			t.Errorf("%s: %+v", name, sample)
 		}
 	}
 	for _, path := range []string{"", "relative.jsonl", filepath.Join(dir, "missing.jsonl"), filepath.Join(dir, "t.txt")} {
-		if sample := readStartSample(t.Context(), path, "t"); sample.state != sampleUnavailable || sample.reason == "" {
+		if sample := readStartSample(t.Context(), path, compactionSession); sample.state != sampleUnavailable || sample.reason == "" {
 			t.Errorf("%q: %+v", path, sample)
 		}
 	}
@@ -591,7 +598,7 @@ func TestCountedCompactionRejectsStaleStartSample(t *testing.T) {
 	var result compactionResult
 	call := compactionCall{client: "claude", root: root, input: compactionInput{Session: compactionSession, Transcript: transcript.path},
 		settings: settings.Effective(), store: store}
-	call.measureStart(t.Context(), &result)
+	call.measureStart(t.Context(), &result, false)
 	if loop := storedRecord(t, root).Loop; loop.Run != 2 || loop.Boundary != "b2" || len(sentLines(t, sent)) != 0 {
 		t.Fatalf("stale boundary accepted: %+v, sent %q", loop, sentLines(t, sent))
 	}

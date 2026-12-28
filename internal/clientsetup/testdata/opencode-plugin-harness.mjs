@@ -56,16 +56,24 @@ const tasks = (entry) => entry.parts[0].text.split("TASKS").length - 1;
 const output = { context: [] };
 await hooks["experimental.session.compacting"]({ sessionID: "s1" }, output);
 assert.deepEqual(output.context, ["RULES"]);
-assert.deepEqual(calls.at(-1), { event: "pre-compact", payload: { session_id: "s1", cwd: "/repo" } });
+const checkpoint = calls.at(-1).payload.compaction_id;
+assert.ok(checkpoint);
+assert.deepEqual(calls.at(-1), {
+  event: "pre-compact", payload: { session_id: "s1", cwd: "/repo", compaction_id: checkpoint },
+});
 
 await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } });
 assert.equal(calls.length, 1);
 await hooks.event({ event: { type: "session.compacted", properties: { sessionID: "s1" } } });
-assert.deepEqual(calls.at(-1), { event: "post-compact", payload: { session_id: "s1", cwd: "/repo", compact_summary: "SUMMARY s1" } });
+assert.deepEqual(calls.at(-1), {
+  event: "post-compact",
+  payload: { session_id: "s1", cwd: "/repo", compaction_id: checkpoint, compact_summary: "SUMMARY s1" },
+});
 
 // The first request after the compaction carries the tasks.
 const first = message("m1", "one");
 await transform([first]);
+assert.equal(calls.at(-1).payload.compaction_id, checkpoint);
 assert.equal(tasks(first), 1, "first request");
 // Every later request carries them too, on the same message, once, from one engine call.
 const again = message("m1", "one");
@@ -81,8 +89,8 @@ const only = message("m3", "three");
 await transform([only]);
 assert.equal(tasks(only), 1, "the anchor is gone");
 
-// A failing compact-restore keeps the restore pending until the engine recovers; a successful
-// empty response clears the pending marker and drops the old tasks.
+// A failing compact-restore keeps the restore pending until the engine recovers; an empty
+// skip drops old tasks but leaves the current generation eligible for recovery.
 fail = true;
 const empty = { context: [] };
 await hooks["experimental.session.compacting"]({ sessionID: "s1" }, empty);
@@ -114,8 +122,11 @@ const after = message("m3", "three");
 await transform([after]);
 assert.equal(tasks(after), 0, "old tasks dropped");
 const afterEmptyCalls = calls.filter((call) => call.event === "compact-restore").length;
-await transform([message("m4", "four")]);
-assert.equal(calls.filter((call) => call.event === "compact-restore").length, afterEmptyCalls, "empty success clears pending");
+replies["compact-restore"] = "TASKS";
+const retried = message("m4", "four");
+await transform([retried]);
+assert.equal(calls.filter((call) => call.event === "compact-restore").length, afterEmptyCalls + 1, "retry skipped restore");
+assert.equal(tasks(retried), 1, "tasks return once the skipped hook recovers");
 // A child session is a subagent's: no hook runs for it.
 const before = calls.length;
 const child = { context: [] };
@@ -175,4 +186,66 @@ assert.match(current.parts[0].text, /CURRENT TASKS/);
 const next = message("next", "next");
 await transform([next]);
 assert.match(next.parts[0].text, /CURRENT TASKS/, "late reply cannot overwrite current tasks");
+
+// A clock request started before a boundary must not take tasks from the next generation.
+let releaseClock, clockStarted;
+const clockWaiting = new Promise((resolve) => { clockStarted = resolve; });
+const resumeClock = new Promise((resolve) => { releaseClock = resolve; });
+Bun.spawn = (opts) => {
+  const proc = spawn(opts);
+  if (opts.cmd[3] === "prompt") {
+    Bun.spawn = spawn;
+    const output = proc.stdout;
+    proc.stdout = { text: async () => { clockStarted(); await resumeClock; return output.text(); } };
+  }
+  return proc;
+};
+const staleClock = message("stale-clock", "before");
+const previous = transform([staleClock]);
+await clockWaiting;
+await boundary();
+const nextClock = message("new-clock", "after");
+await transform([nextClock]);
+assert.equal(tasks(nextClock), 1);
+releaseClock();
+await previous;
+assert.equal(tasks(staleClock), 0);
+
+// A simultaneous restore does not supersede a compaction's summary.
+const messages = session.messages;
+let signalStart, finishRead;
+const reading = new Promise((resolve) => { signalStart = resolve; });
+const held = new Promise((resolve) => { finishRead = resolve; });
+session.messages = async () => {
+  session.messages = messages;
+  signalStart();
+  await held;
+  return { data: summary("overlap") };
+};
+const sameGeneration = boundary();
+await reading;
+const overlap = message("overlap", "after compaction");
+await transform([overlap]);
+assert.equal(tasks(overlap), 1);
+finishRead();
+await sameGeneration;
+assert.equal(calls.at(-1).payload.compact_summary, "SUMMARY overlap");
+
+// A slow summary lookup must not publish after a newer compaction takes over.
+let markWaiting, resumeLookup;
+const waiting = new Promise((resolve) => { markWaiting = resolve; });
+const resume = new Promise((resolve) => { resumeLookup = resolve; });
+session.messages = async () => {
+  session.messages = messages;
+  markWaiting();
+  await resume;
+  return { data: summary("superseded") };
+};
+const firstSummary = boundary();
+await waiting;
+await boundary();
+const posted = calls.filter((call) => call.event === "post-compact").length;
+resumeLookup();
+await firstSummary;
+assert.equal(calls.filter((call) => call.event === "post-compact").length, posted, "stale summary not posted");
 console.log("plugin harness ok");

@@ -115,7 +115,7 @@ func (c compactionCall) flush(ctx context.Context, result *compactionResult) {
 	case !hasCommandRoom(ctx):
 		c.releaseClaim(ctx, line, claimedAt, result)
 	default:
-		c.send(ctx, line, result)
+		c.send(ctx, line, claimedAt, result)
 	}
 }
 
@@ -167,7 +167,7 @@ func (c compactionCall) claimTry(ctx, claimCtx context.Context) (string, time.Ti
 		if err := c.store.locked(claimCtx, func() error { return nil }); err != nil {
 			return line, time.Time{}, err
 		}
-		claimed, claimedAt, active, stageTried, saveErr := c.publishClaim(ctx, claimCtx, line)
+		claimed, claimedAt, active, stageTried, saveErr := c.publishClaim(ctx, claimCtx, line, c.store.publish)
 		if stageTried {
 			staged = true
 		}
@@ -175,6 +175,9 @@ func (c compactionCall) claimTry(ctx, claimCtx context.Context) (string, time.Ti
 			return claimed, claimedAt, nil
 		}
 		line, failure = claimed, saveErr
+		if !publicationConflict(saveErr) {
+			break
+		}
 	}
 	if staged {
 		sweepErr = c.store.locked(claimCtx, c.store.sweepStaged)
@@ -184,7 +187,8 @@ func (c compactionCall) claimTry(ctx, claimCtx context.Context) (string, time.Ti
 
 // publishClaim re-reads the record right after the folder lock was observed free, timestamps the
 // claim and publishes it without waiting on the lock again.
-func (c compactionCall) publishClaim(ctx, claimCtx context.Context, fallback string) (string, time.Time, bool, bool, error) {
+func (c compactionCall) publishClaim(ctx, claimCtx context.Context, fallback string,
+	publish func(context.Context, []byte, []byte, bool) error) (string, time.Time, bool, bool, error) {
 	data, exists, err := contextopt.ObserveSnapshot(claimCtx, c.store.path)
 	if err != nil {
 		return fallback, time.Time{}, true, false, fmt.Errorf("read the compaction record: %w", err)
@@ -204,8 +208,13 @@ func (c compactionCall) publishClaim(ctx, claimCtx context.Context, fallback str
 	if err != nil {
 		return line, time.Time{}, true, false, err
 	}
-	err = c.store.publish(noWaitCtx, encoded, data, exists)
+	err = publish(noWaitCtx, encoded, data, exists)
 	if err != nil {
+		// A directory sync can fail after publication. No command has run,
+		// so return only this exact claim to the queue before reporting failure.
+		if line != "" && !publicationConflict(err) {
+			err = errors.Join(err, c.undoClaim(ctx, line, claimedAt))
+		}
 		return line, time.Time{}, true, true, err
 	}
 	c.store.tell(replaced)
@@ -215,7 +224,15 @@ func (c compactionCall) publishClaim(ctx, claimCtx context.Context, fallback str
 // releaseClaim returns an unused try to the pending line when publication finished without
 // leaving enough budget to start the command.
 func (c compactionCall) releaseClaim(ctx context.Context, line string, claimedAt time.Time, result *compactionResult) {
-	err := c.store.keep(ctx, func(record *compactionRecord) bool {
+	err := c.undoClaim(ctx, line, claimedAt)
+	if err != nil {
+		result.note("unused try not released: %v", err)
+	}
+}
+
+// undoClaim releases only the attempt this call started.
+func (c compactionCall) undoClaim(ctx context.Context, line string, claimedAt time.Time) error {
+	return c.store.keep(ctx, func(record *compactionRecord) bool {
 		entry := record.pendingOf(line)
 		if entry == nil || !entry.Started.Equal(claimedAt) {
 			return false
@@ -223,9 +240,6 @@ func (c compactionCall) releaseClaim(ctx context.Context, line string, claimedAt
 		entry.Tries, entry.Started = max(0, entry.Tries-1), time.Time{}
 		return true
 	})
-	if err != nil {
-		result.note("unused try not released: %v", err)
-	}
 }
 
 // settle flushes and, where the client shows what this compaction event answers, puts a
@@ -265,10 +279,10 @@ func (c compactionCall) takeLines(ctx context.Context, result *compactionResult,
 }
 
 // send runs the command for a claimed line and stores the outcome.
-func (c compactionCall) send(ctx context.Context, line string, result *compactionResult) {
+func (c compactionCall) send(ctx context.Context, line string, claimedAt time.Time, result *compactionResult) {
 	sendErr := escalate(ctx, c.settings.EscalateCommand, line)
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
-		return record.outcome(line, sendErr)
+		return record.outcome(line, claimedAt, sendErr)
 	})
 	if err != nil {
 		result.note("outcome of the line not recorded: %v", err)
@@ -281,10 +295,10 @@ func (c compactionCall) send(ctx context.Context, line string, result *compactio
 }
 
 // outcome stores how the try of line ended: a line the command took is removed.
-func (r *compactionRecord) outcome(line string, sendErr error) bool {
+func (r *compactionRecord) outcome(line string, claimedAt time.Time, sendErr error) bool {
 	entry := r.pendingOf(line)
 	switch {
-	case entry == nil:
+	case entry == nil || !entry.Started.Equal(claimedAt):
 		return false
 	case sendErr == nil:
 		r.Loop.Pending = slices.DeleteFunc(r.Loop.Pending, func(p pendingLine) bool { return p.Line == line })

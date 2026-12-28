@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/state"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -91,6 +92,7 @@ func TestCompactionDoesNotCertifyUnpairedSnapshot(t *testing.T) {
 	requireText(t, "unpaired restore", text, []string{"second task", "Last saved checkpoint"}, []string{"first task", "saved before this compaction"})
 }
 
+// TestCompactionRejectsForeignTranscript covers both file and row identities.
 func TestCompactionRejectsForeignTranscript(t *testing.T) {
 	for _, name := range []string{"foreign", compactionSession} {
 		root := compactionRepository(t, plantedTask)
@@ -100,7 +102,7 @@ func TestCompactionRejectsForeignTranscript(t *testing.T) {
 		compact(t, "claude", "pre-compact", root, settings, fields)
 		boundary := boundaryRow("b", 50000)
 		if name == compactionSession {
-			boundary = strings.Replace(boundary, "{", `{"sessionId":"another",`, 1)
+			boundary = strings.Replace(boundary, compactionSession, "another", 1)
 		}
 		transcript.add(boundary, usageRow(false, 1, 35000, 1))
 		compact(t, "claude", "post-compact", root, settings, map[string]any{"compact_summary": "s"})
@@ -252,7 +254,7 @@ func TestRenamedUsageStopsTheFirstSample(t *testing.T) {
 // TestForeignUsageAfterFirstRequestInvalidatesSample protects attribution
 // after a valid sample, until the next boundary starts a new measurement.
 func TestForeignUsageAfterFirstRequestInvalidatesSample(t *testing.T) {
-	foreign := strings.Replace(usageRow(false, 20, 0, 0), "{", `{"sessionId":"another",`, 1)
+	foreign := strings.Replace(usageRow(false, 20, 0, 0), compactionSession, "another", 1)
 	for _, last := range []string{
 		foreign,
 		strings.Replace(foreign, "false", `"false"`, 1),
@@ -265,5 +267,281 @@ func TestForeignUsageAfterFirstRequestInvalidatesSample(t *testing.T) {
 		if sample.state != sampleUnavailable {
 			t.Errorf("kept a sample from a mixed transcript: %+v", sample)
 		}
+	}
+}
+
+// A record operation after a spent event must not mint another recovery budget.
+func TestCompactionRecordWritesShareFloor(t *testing.T) {
+	deadline := time.Now().Add(-recordFloor)
+	ctx, stop := context.WithDeadline(t.Context(), deadline)
+	defer stop()
+	for range 2 {
+		write, cancel := writeContext(ctx)
+		until, ok := write.Deadline()
+		cancel()
+		if !ok || until.After(deadline.Add(recordFloor)) {
+			t.Fatal("a later write extended the recovery deadline")
+		}
+	}
+}
+
+// A long checkout path must not use up the task or ledger pointer budget.
+func TestCompactionRestoreKeepsTasksWithLongPaths(t *testing.T) {
+	base := strings.Repeat("deep/", 300)
+	point := compactionCheckpoint{TasksRead: true, OpenTasks: 1, Tasks: []string{"repair media index"},
+		Ledger: base + ".workingdir/OPEN.md"}
+	view := restoreView{path: base + ".workingdir/checkpoints/session.json", current: true, saved: &point, live: point}
+	text := restoreText(view, 1)
+	for _, want := range []string{"repair media index", ".workingdir/OPEN.md", ".workingdir/checkpoints/session.json"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("restore lost %q", want)
+		}
+	}
+}
+
+// An interrupted writer leaves the manual restore available to the next turn.
+func TestGeminiRestoreSurvivesInterruptedWriter(t *testing.T) {
+	root := compactionRepository(t, plantedTask)
+	settings := config.CompactionSettings{}
+	fields := map[string]any{"hook_event_name": "PreCompress", "trigger": "manual"}
+	compact(t, "gemini", "pre-compact", root, settings, fields)
+	writeFile(t, filepath.Join(root, ".workingdir", "OPEN.md"), "# Open\n\n```\n")
+	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.update(t.Context(), func(record *compactionRecord) bool {
+		record.notice("retry this notice")
+		record.Loop.Pending = []pendingLine{{Line: "retry this alert", Tries: maxSendTries}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	turn := map[string]any{"hook_event_name": "BeforeAgent", "prompt": "next"}
+	payload := map[string]any{"session_id": compactionSession, "cwd": root,
+		"hook_event_name": "BeforeAgent", "prompt": "first"}
+	undelivered := Run(t.Context(), Invocation{
+		Client: "gemini", Event: "compact-restore", Stdin: strings.NewReader(string(commandPayload(t, payload))),
+		Getenv: noEnvironment, WorkDir: root, Policy: policy(t),
+	})
+	before := storedRecord(t, root)
+	if len(undelivered.Stdout) == 0 || !before.Loop.Restore || before.Checkpoint.Used ||
+		len(before.Loop.Pending) != 1 || before.Loop.Pending[0].Shown {
+		t.Fatal("the restore was consumed before the response was written")
+	}
+	_, text := delivered(t, compact(t, "gemini", "compact-restore", root, settings, turn))
+	requireRestoredTask(t, root, text)
+	if !strings.Contains(text, "retry this notice") || !strings.Contains(text, "retry this alert") ||
+		len(storedRecord(t, root).Loop.Notices) != 0 {
+		t.Fatalf("notice not delivered exactly once: %s", text)
+	}
+}
+
+// TestOpenCodeRestoreRetriesSavedTasks keeps the saved fallback until stdout accepts it.
+func TestOpenCodeRestoreRetriesSavedTasks(t *testing.T) {
+	root := compactionRepository(t, plantedTask)
+	settings := config.CompactionSettings{}
+	compact(t, "opencode", "pre-compact", root, settings, nil)
+	writeFile(t, filepath.Join(root, ".workingdir", "OPEN.md"), "# Open\n\n```\n")
+	payload := map[string]any{"session_id": compactionSession, "cwd": root}
+	first := Run(t.Context(), Invocation{
+		Client: "opencode", Event: "compact-restore", Stdin: strings.NewReader(string(commandPayload(t, payload))),
+		Getenv: noEnvironment, WorkDir: root, Policy: policy(t),
+	})
+	requireRestoredTask(t, root, openCodeContext(t, first))
+	retry := compact(t, "opencode", "compact-restore", root, settings, nil)
+	requireRestoredTask(t, root, openCodeContext(t, retry))
+	if !storedRecord(t, root).Checkpoint.Used {
+		t.Fatal("successful retry did not consume the checkpoint")
+	}
+}
+
+// TestAwaitingStartBreaksConsecutiveRun ends an unmeasured interval when the next compaction begins.
+func TestAwaitingStartBreaksConsecutiveRun(t *testing.T) {
+	record := compactionRecord{Loop: compactionLoop{Run: 2, Measure: true, Boundary: "previous"}}
+	settings := config.CompactionSettings{}.Effective()
+	sample := startSample{state: sampleAwaiting, boundary: "next"}
+	record.applySample(sample, settings)
+	if record.Loop.Run != 2 || !record.Loop.Measure {
+		t.Errorf("an early prompt lost the pending measurement: %+v", record.Loop)
+	}
+	record.finishSample(sample, settings)
+	if record.Loop.Run != 0 || record.Loop.Measure {
+		t.Errorf("skipped compaction preserved a high streak: %+v", record.Loop)
+	}
+}
+
+// TestCompactionCheckpointPrecision preserves the ordering of events in the same second.
+func TestCompactionCheckpointPrecision(t *testing.T) {
+	root := compactionRepository(t)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 900000000, time.UTC)
+	call := compactionCall{now: now, root: root, store: compactionStore{ledger: filepath.Join(root, ".workingdir", "OPEN.md")}}
+	saved, err := time.Parse(time.RFC3339, call.checkpoint(t.Context()).Time)
+	if err != nil || !saved.Equal(now) {
+		t.Fatalf("boundary moved from %v to %v: %v", now, saved, err)
+	}
+}
+
+// TestGeminiShortDeadlineReportsMissingRestore holds the lock through both write attempts.
+func TestGeminiShortDeadlineReportsMissingRestore(t *testing.T) {
+	root := compactionRepository(t, plantedTask)
+	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.update(t.Context(), func(record *compactionRecord) bool {
+		record.Client = "gemini"
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release := holdFolderLock(t, store.dir)
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	call := compactionCall{client: "gemini", now: time.Now(), root: root, store: store, folder: true,
+		input: compactionInput{Trigger: "manual", Session: compactionSession}}
+	var result compactionResult
+	call.preCompact(ctx, &result)
+	if !strings.Contains(result.warning, "-restore-unmarked-") {
+		t.Fatalf("missing warning: %q", result.warning)
+	}
+}
+
+// TestCompactionPrunesAfterDirectorySyncFailure keeps the record bound after a successful link.
+func TestCompactionPrunesAfterDirectorySyncFailure(t *testing.T) {
+	root := compactionRepository(t)
+	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxCheckpointFiles {
+		writeFile(t, filepath.Join(store.dir, fmt.Sprintf("%016x.json", i)), `{"version":1}`)
+	}
+	failSync := func(ctx context.Context, root *os.Root, name string, data []byte, mode os.FileMode) (bool, error) {
+		created, err := contextopt.CreateRootSnapshot(ctx, root, name, data, mode)
+		if !created || err != nil {
+			t.Fatalf("publication failed: %v", err)
+		}
+		return true, os.ErrPermission
+	}
+	if err := store.create(t.Context(), []byte(`{"version":1}`), failSync); err == nil {
+		t.Fatal("sync failure lost")
+	}
+	others, err := store.otherRecords()
+	if err != nil || len(others) != maxCheckpointFiles-1 {
+		t.Fatalf("unexpected other records: %d, %v", len(others), err)
+	}
+}
+
+// A stale command completion must not release or remove a successor claim.
+func TestClaimOutcomeBelongsToOriginalTry(t *testing.T) {
+	now := time.Now()
+	for _, err := range []error{nil, os.ErrPermission} {
+		entry := pendingLine{Line: "notice", Tries: maxSendTries, Started: now}
+		record := compactionRecord{Loop: compactionLoop{Pending: []pendingLine{entry}}}
+		if record.outcome(entry.Line, now.Add(-sendWindow), err) || record.Loop.Pending[0] != entry {
+			t.Fatal("late outcome changed the live claim")
+		}
+		if !record.outcome(entry.Line, now, err) {
+			t.Fatal("current claim lost its outcome")
+		}
+	}
+}
+
+// A directory sync can fail after publication. Reapplying the mutation in
+// that case would count one compaction twice.
+func TestCompactionSyncFailureDoesNotReplayPublication(t *testing.T) {
+	root := compactionRepository(t)
+	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	increment := func(r *compactionRecord) bool { r.Loop.Compactions++; return true }
+	if err := store.update(t.Context(), increment); err != nil {
+		t.Fatal(err)
+	}
+	failAfterPublish := func(ctx context.Context, data, old []byte, exists bool) error {
+		if err := store.publish(ctx, data, old, exists); err != nil {
+			t.Fatal(err)
+		}
+		return os.ErrPermission
+	}
+	err = store.apply(t.Context(), func(r *compactionRecord) bool {
+		r.queue(reasonSummary, func() string { return "summary line" })
+		return increment(r)
+	}, failAfterPublish)
+	var result compactionResult
+	call := compactionCall{store: store}
+	call.checkPublication(t.Context(), &result, reasonSummary, "summary line")
+	if len(result.lines) != 0 || !strings.Contains(strings.Join(result.notes, " "), "published") {
+		t.Errorf("published alert reported as unsent: %v", result.notes)
+	}
+	if err == nil || storedRecord(t, root).Loop.Compactions != 2 {
+		t.Fatal("publication error lost or increment applied repeatedly")
+	}
+}
+
+// TestCompactionRequiresCurrentBoundary rejects unbound and obsolete
+// evidence even when the file name and the boundary ID appear valid.
+func TestCompactionRequiresCurrentBoundary(t *testing.T) {
+	marker, request := boundaryRow("fresh-id", 100), usageRow(false, 90, 0, 0)
+	dropSession := func(row string) string {
+		return strings.Replace(row, `"sessionId":"session-compaction",`, "", 1)
+	}
+	for name, rows := range map[string][]string{
+		"anonymous boundary": {dropSession(marker), request},
+		"anonymous usage":    {marker, dropSession(request)},
+		"stale marker":       {strings.Replace(marker, "10:00:00", "09:59:59", 1), request},
+		"undated marker":     {strings.Replace(marker, "timestamp", "oldTimestamp", 1), request},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := compactionRepository(t, plantedTask)
+			transcript := &claudeTranscript{t: t, path: filepath.Join(t.TempDir(), compactionSession+".jsonl")}
+			fields := map[string]any{"transcript_path": transcript.path, "trigger": "auto"}
+			settings := config.CompactionSettings{WindowTokens: 100}
+			compact(t, "claude", "pre-compact", root, settings, fields)
+			transcript.add(rows...)
+			compact(t, "claude", "post-compact", root, settings, fields)
+			compact(t, "claude", "pre-compact", root, settings, fields)
+			if loop := storedRecord(t, root).Loop; loop.Run != 0 || !strings.Contains(loop.StartFill, "unavailable") {
+				t.Fatalf("unbound start accepted: %+v", loop)
+			}
+		})
+	}
+}
+
+func TestOpenCodeSupersededCheckpoint(t *testing.T) {
+	root := compactionRepository(t, plantedTask)
+	settings := config.CompactionSettings{}
+	latest := map[string]any{"compaction_id": "B"}
+	compact(t, "opencode", "pre-compact", root, settings, latest)
+	writeFile(t, filepath.Join(root, ".workingdir", "OPEN.md"), "# Open\n\n```\n")
+	compact(t, "opencode", "compact-restore", root, settings, map[string]any{"compaction_id": "A"})
+	if storedRecord(t, root).Checkpoint.Used {
+		t.Fatal("superseded restore consumed the newer checkpoint")
+	}
+	restart := compact(t, "opencode", "compact-restore", root, settings, nil)
+	requireRestoredTask(t, root, openCodeContext(t, restart))
+	if storedRecord(t, root).Checkpoint.Used {
+		t.Fatal("plugin restart without a token consumed the newer checkpoint")
+	}
+	requireRestoredTask(t, root, openCodeContext(t, compact(t, "opencode", "compact-restore", root, settings, latest)))
+	if !storedRecord(t, root).Checkpoint.Used {
+		t.Fatal("current restore did not acknowledge the checkpoint")
+	}
+}
+
+func TestDelayedAckDoesNotHideFinalFailure(t *testing.T) {
+	old := pendingLine{Line: "failure", Tries: maxSendTries - 1, Cause: "previous failure"}
+	final := pendingLine{Line: old.Line, Tries: maxSendTries, Cause: "final failure"}
+	record := compactionRecord{Loop: compactionLoop{Pending: []pendingLine{final}}}
+	markShown(&record, []pendingLine{old})
+	if record.Loop.Pending[0].Shown {
+		t.Fatal("stale delivery consumed the final failure")
+	}
+	markShown(&record, []pendingLine{final})
+	if !record.Loop.Pending[0].Shown {
+		t.Fatal("final failure did not acknowledge")
 	}
 }

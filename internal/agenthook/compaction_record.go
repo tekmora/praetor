@@ -7,6 +7,7 @@ package agenthook
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -45,6 +46,7 @@ const (
 )
 
 var (
+	errRecoveryIncomplete = errors.New("compaction record recovery interrupted")
 	errConcurrentCreation = errors.New("compaction record created concurrently")
 	checkpointFileShape   = regexp.MustCompile(`^[0-9a-f]{16}\.json$`)
 	// stagedCopyShape is the name contextopt stages a replacement under and keeps when the
@@ -100,7 +102,8 @@ type pendingLine struct {
 type compactionStore struct {
 	repo, ledger, dir, path string
 	// say states what a write replaced; nil where a row states nothing.
-	say func(string)
+	say        func(string)
+	keepDamage bool // an automatic check cannot consume a pending restore
 }
 
 // sessionHash is the file-name form of a session id, the one the checkpoint session records of
@@ -192,11 +195,65 @@ func (p *compactionCheckpoint) shrink() bool {
 // read returns the stored record, fresh when there is none, and why stored bytes were not
 // usable.
 func (s compactionStore) read(ctx context.Context) (compactionRecord, error) {
-	data, exists, err := contextopt.ObserveSnapshot(ctx, s.path)
+	data, exists, err := s.observe(ctx)
 	if err != nil {
 		return compactionRecord{Version: compactionRecordVersion}, fmt.Errorf("read the compaction record: %w", err)
 	}
 	return decodeCompactionRecord(data, exists)
+}
+
+// observe distinguishes an interrupted directory replacement from a new session.
+func (s compactionStore) observe(ctx context.Context) ([]byte, bool, error) {
+	data, exists, err := contextopt.ObserveSnapshot(ctx, s.path)
+	if err != nil || exists {
+		return data, exists, err
+	}
+	return s.confirmAbsent(ctx)
+}
+
+// confirmAbsent closes the race where recovery published its replacement
+// and removed the marker after the reader first saw no record.
+func (s compactionStore) confirmAbsent(ctx context.Context) ([]byte, bool, error) {
+	if s.recovering() {
+		return nil, false, errRecoveryIncomplete
+	}
+	return contextopt.ObserveSnapshot(ctx, s.path)
+}
+
+// recovering reports an interrupted replacement of a directory by a record.
+func (s compactionStore) recovering() bool {
+	info, err := os.Lstat(s.path + ".recovering")
+	return err == nil && info.IsDir()
+}
+
+// installRecord publishes by rename. Only an empty directory needs a separate
+// removal, so mark that gap before removing it and never descend into it.
+func (s compactionStore) installRecord(ctx context.Context, root *os.Root, staged string) error {
+	name := filepath.Base(s.path)
+	marker := name + ".recovering"
+	if info, err := root.Lstat(name); err == nil && info.IsDir() {
+		if !s.recovering() {
+			if err := root.Mkdir(marker, util.SecureDirPerm); err != nil {
+				return err
+			}
+			if err := contextopt.SyncDirectory(ctx, root); err != nil {
+				return err
+			}
+		}
+		if err := root.Remove(name); err != nil {
+			return err
+		}
+	}
+	if err := root.Rename(staged, name); err != nil {
+		return err
+	}
+	if err := contextopt.SyncDirectory(ctx, root); err != nil {
+		return err
+	}
+	if s.recovering() {
+		return root.Remove(marker)
+	}
+	return nil
 }
 
 // locked runs use while holding the lock every writer of the folder holds.
@@ -218,19 +275,31 @@ func (s compactionStore) lockedRoot(ctx context.Context, use func(*os.Root) erro
 	return use(root)
 }
 
-// maintain removes a record that cannot be used, so the next write makes a new one, and the
-// staged copies failed writes left behind. It answers why a record was removed. Under the
-// folder lock no staged copy of a running write is taken.
-func (s compactionStore) maintain(ctx context.Context) (why string, err error) {
-	err = s.locked(ctx, func() error {
+// maintain replaces damaged records atomically. Until the rename succeeds,
+// an interrupted recovery leaves the original damage visible to the next turn.
+func (s compactionStore) maintain(ctx context.Context, retry bool) (why string, err error) {
+	err = s.lockedRoot(ctx, func(root *os.Root) error {
 		swept := s.sweepStaged()
-		if why = s.damage(); why == "" {
+		why = s.damage()
+		if why == "" {
 			return swept
 		}
-		if removeErr := os.Remove(s.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return errors.Join(swept, fmt.Errorf("remove the unreadable record: %w", removeErr))
+		record := compactionRecord{Version: compactionRecordVersion}
+		record.Loop.Restore = retry
+		record.notice(replacedNotice(why))
+		data, encodeErr := encodeCompactionRecord(&record)
+		if encodeErr != nil {
+			return errors.Join(swept, encodeErr)
 		}
-		return swept
+		name := ".praetor-" + rand.Text() + ".pending"
+		made, stageErr := contextopt.CreateRootSnapshot(ctx, root, name, data, util.SecureFilePerm)
+		if stageErr != nil {
+			return errors.Join(swept, stageErr)
+		}
+		if !made {
+			return errors.Join(swept, errConcurrentCreation)
+		}
+		return errors.Join(swept, s.installRecord(ctx, root, name))
 	})
 	return why, err
 }
@@ -239,6 +308,8 @@ func (s compactionStore) maintain(ctx context.Context) (why string, err error) {
 func (s compactionStore) damage() string {
 	info, err := os.Lstat(s.path)
 	switch {
+	case errors.Is(err, os.ErrNotExist) && s.recovering():
+		return errRecoveryIncomplete.Error()
 	case err != nil:
 		return ""
 	case !info.Mode().IsRegular():
@@ -296,8 +367,13 @@ func (s compactionStore) entries() (entries []os.DirEntry, err error) {
 // budget, and where reading used that up the write still has recordFloor.
 func writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	until := time.Now().Add(recordFloor)
-	if deadline, bounded := ctx.Deadline(); bounded && deadline.After(until) {
-		until = deadline
+	if deadline, bounded := ctx.Deadline(); bounded {
+		switch {
+		case deadline.After(until):
+			until = deadline
+		case deadline.Add(recordFloor).Before(until):
+			until = deadline.Add(recordFloor)
+		}
 	}
 	return context.WithDeadline(context.WithoutCancel(ctx), until)
 }
@@ -313,13 +389,22 @@ func (s compactionStore) keep(ctx context.Context, change func(*compactionRecord
 // update applies change to the stored record and publishes it, unless change reports that it
 // left the record alone. change runs again on the newer bytes when another call wrote first.
 func (s compactionStore) update(ctx context.Context, change func(*compactionRecord) bool) error {
+	return s.apply(ctx, change, s.publish)
+}
+
+// apply retries only a conflict known to precede publication.
+func (s compactionStore) apply(ctx context.Context, change func(*compactionRecord) bool,
+	publish func(context.Context, []byte, []byte, bool) error) error {
 	var failure error
 	for attempt := 0; attempt < compactionAttempts && ctx.Err() == nil; attempt++ {
-		data, exists, err := contextopt.ObserveSnapshot(ctx, s.path)
+		data, exists, err := s.observe(ctx)
 		if err != nil {
 			return fmt.Errorf("read the compaction record: %w", err)
 		}
 		record, unusable := decodeCompactionRecord(data, exists)
+		if unusable != nil && s.keepDamage {
+			return unusable
+		}
 		if !change(&record) {
 			return nil
 		}
@@ -330,13 +415,13 @@ func (s compactionStore) update(ctx context.Context, change func(*compactionReco
 		if err != nil {
 			return err
 		}
-		failure = s.publish(ctx, encoded, data, exists)
+		failure = publish(ctx, encoded, data, exists)
 		if failure == nil {
 			s.tell(replaced)
 			return nil
 		}
-		if !exists && !errors.Is(failure, errConcurrentCreation) {
-			break // a failed cleanup after publication must not apply the event twice
+		if !publicationConflict(failure) {
+			break // a sync or cleanup error can follow a successful publication
 		}
 	}
 	// A failed write keeps its staged copy; a full disk would fill the folder with them. An
@@ -345,30 +430,42 @@ func (s compactionStore) update(ctx context.Context, change func(*compactionReco
 	return errors.Join(failure, sweepErr, ctx.Err())
 }
 
+// publicationConflict names only failures known to precede a publication.
+func publicationConflict(err error) bool {
+	return errors.Is(err, errConcurrentCreation) || errors.Is(err, contextopt.ErrSnapshotChanged)
+}
+
 // publish serializes new records and retention under one folder lock. Existing
 // records keep the regular compare-and-swap writer.
 func (s compactionStore) publish(ctx context.Context, encoded, data []byte, exists bool) error {
 	if exists {
 		return contextopt.ReplaceSnapshot(ctx, s.path, encoded, contextopt.ReplaceOptions{Expected: data, Exists: true, Mode: util.SecureFilePerm})
 	}
+	return s.create(ctx, encoded, contextopt.CreateRootSnapshot)
+}
+
+// create owns the folder lock for both publication and retention.
+func (s compactionStore) create(ctx context.Context, encoded []byte,
+	publish func(context.Context, *os.Root, string, []byte, os.FileMode) (bool, error)) error {
 	return s.lockedRoot(ctx, func(root *os.Root) error {
 		remove, err := s.disposable(ctx)
 		if err != nil {
 			return err
 		}
-		created, err := contextopt.CreateRootSnapshot(ctx, root, filepath.Base(s.path), encoded, util.SecureFilePerm)
-		if err != nil {
-			return err
-		}
+		created, err := publish(ctx, root, filepath.Base(s.path), encoded, util.SecureFilePerm)
 		if !created {
+			if err != nil {
+				return err
+			}
 			return errConcurrentCreation
 		}
+		// Directory sync can fail after the link already occupies a slot.
 		for _, name := range remove {
 			if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 				s.tell(fmt.Sprintf("checkpoint saved, but pruning an older record failed: %v", err))
 			}
 		}
-		return nil
+		return err
 	})
 }
 

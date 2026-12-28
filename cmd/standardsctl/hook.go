@@ -144,12 +144,21 @@ func writeAdmissionRefusal(stderr io.Writer, reason string) error {
 // bytes cannot be delivered is a failure, so silence is never read as a delivered allow.
 func writeHookResponse(stdout, stderr io.Writer, response agenthook.Response) error {
 	_, diagnosticErr := stderr.Write(response.Stderr)
-	_, responseErr := stdout.Write(response.Stdout)
+	n, responseErr := stdout.Write(response.Stdout)
+	if responseErr == nil && n != len(response.Stdout) {
+		responseErr = io.ErrShortWrite
+	}
 	if response.ExitCode != 0 {
 		return exitStatusError{code: response.ExitCode}
 	}
 	if err := errors.Join(diagnosticErr, responseErr); err != nil {
 		return fmt.Errorf("write hook response: %w", err)
+	}
+	if response.AfterWrite != nil && n > 0 {
+		if err := response.AfterWrite(); err != nil {
+			_, diagnosticErr = fmt.Fprintf(stderr, "restore acknowledgment failed, tasks may repeat: %v\n", err)
+			return diagnosticErr
+		}
 	}
 	return nil
 }

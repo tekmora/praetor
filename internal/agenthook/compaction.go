@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
 // The compaction events (order engine-pre-compact-hook-20261225): a checkpoint and the summary
@@ -58,13 +59,14 @@ const compactionSource = "compact"
 
 // compactionInput is the client-neutral part of a compaction payload.
 type compactionInput struct {
-	Session    string
-	Workspace  string
-	Transcript string
-	Trigger    string
-	Source     string
-	Summary    string
-	Subagent   bool
+	Session      string
+	CompactionID string
+	Workspace    string
+	Transcript   string
+	Trigger      string
+	Source       string
+	Summary      string
+	Subagent     bool
 }
 
 // compactionCall is everything one compaction hook call works with.
@@ -75,17 +77,19 @@ type compactionCall struct {
 	settings config.CompactionSettings
 	store    compactionStore
 	// folder: the checkpoints folder could be made, so it can be cleared.
-	folder bool
-	now    time.Time
+	observed restoreEpoch
+	folder   bool
+	now      time.Time
 }
 
 // compactionResult is what one call hands the dialect: the text for the client's context, a
 // message for the user of a client whose pre-compact output is one, and the lines stated on
 // stderr.
 type compactionResult struct {
-	text    string
-	warning string
-	notes   []string
+	afterWrite func() error
+	text       string
+	warning    string
+	notes      []string
 	// lines are operator lines the event returns itself.
 	lines []pendingLine
 	// rules is the leading part of text that gives way when the answer is over the cap.
@@ -160,6 +164,18 @@ func runCompaction(ctx context.Context, dialect Dialect, row Registration, in In
 			response = dialect.encodeCompaction(row.Event, result)
 		}
 	}()
+	// A lock held across cleanup and publication must leave time for the
+	// read-only recovery path to explain whether the tasks can return.
+	// Post-compact has no such read. Let it wait for the full event
+	// budget to preserve a pending delivery behind a transient lock.
+	if row.Event != EventPostCompact {
+		bounded, err := contextopt.WithDirectoryLockBudget(ctx, recordFloor)
+		if err != nil {
+			result.note("compaction lock budget: %v, skipped", err)
+			return dialect.encodeCompaction(row.Event, result)
+		}
+		ctx = bounded
+	}
 	if call, ok := prepareCompaction(ctx, dialect, row, in, &result); ok {
 		switch row.Event {
 		case EventPreCompact:
@@ -194,12 +210,8 @@ func prepareCompaction(ctx context.Context, dialect Dialect, row Registration, i
 		result.note("operator settings unavailable: %v; built-in compaction settings used", in.SettingsError)
 		settings = config.CompactionSettings{}
 	}
-	now := time.Now
-	if in.Now != nil {
-		now = in.Now
-	}
 	return compactionCall{client: row.Client, root: root, input: input, settings: settings.Effective(),
-		store: store, folder: folder, now: now()}, true
+		store: store, folder: folder, now: hookTime(in.Now)}, true
 }
 
 // prepareStore locates the session's record and makes its folder, and reports whether it could.
@@ -231,29 +243,20 @@ func (c compactionCall) clearFolder(ctx context.Context, result *compactionResul
 	}
 	ctx, cancel := writeContext(ctx)
 	defer cancel()
-	maintain(ctx, c.store, result)
+	maintain(ctx, c.store, result, compactionClients[c.client].restorePerTurn)
 }
 
-// maintain clears an unusable record and leftovers before the event writes into the folder. A
-// replaced record is named on stderr now and in the next restore text.
-func maintain(ctx context.Context, store compactionStore, result *compactionResult) {
-	why, err := store.maintain(ctx)
-	if err != nil {
+// maintain states the result of cleanup only after publication.
+func maintain(ctx context.Context, store compactionStore, result *compactionResult, retry bool) {
+	why, err := store.maintain(ctx, retry)
+	switch {
+	case err != nil && why != "":
+		result.note("the compaction record is unreadable (%s) and could not be replaced or confirmed: %v", why, err)
+	case err != nil:
 		result.note("compaction folder not cleaned: %v", err)
+	case why != "":
+		result.note("%s", replacedNotice(why))
 	}
-	if why == "" {
-		return
-	}
-	text := replacedNotice(why)
-	err = store.update(ctx, func(record *compactionRecord) bool {
-		record.notice(text)
-		return true
-	})
-	if err != nil {
-		result.note("the compaction record is unreadable (%s) and could not be replaced: %v", why, err)
-		return
-	}
-	result.note("%s", text)
 }
 
 // readCompactionInput reads and decodes the payload. Record mode writes it and stops there.
@@ -297,7 +300,8 @@ func decodeCompaction(dialect Dialect, event Event, payload []byte) (compactionI
 	}
 	var agentID string
 	for key, target := range map[string]*string{
-		"cwd": &input.Workspace, "transcript_path": &input.Transcript, "trigger": &input.Trigger,
+		"compaction_id": &input.CompactionID,
+		"cwd":           &input.Workspace, "transcript_path": &input.Transcript, "trigger": &input.Trigger,
 		"source": &input.Source, "compact_summary": &input.Summary, "agent_id": &agentID,
 	} {
 		if *target, err = optionalString(object, key); err != nil {
@@ -345,10 +349,17 @@ func compactionRoot(ctx context.Context, workspace, workDir string) (string, str
 // named in what it returns.
 func (c compactionCall) preCompact(ctx context.Context, result *compactionResult) {
 	traits := compactionClients[c.client]
+	counts := !traits.manualOnly || c.input.Trigger == manualTrigger
+	// A ledger alert or pending message can write after the checkpoint fails.
+	// Keep unreadable bytes visible through every write of an automatic check.
+	c.store.keepDamage = !counts && traits.restorePerTurn
+	// Both folder operations can use the entire recovery budget. Preserve
+	// the observed restore state for diagnostics without adding another wait.
+	unmarked := counts && traits.restorePerTurn && c.silentTurn(ctx)
 	checkpoint := c.checkpoint(ctx)
 	c.clearFolder(ctx, result)
 	if traits.measuresFill {
-		c.measureStart(ctx, result)
+		c.measureStart(ctx, result, true)
 	}
 	var instructions, instructionsNote string
 	if traits.instructions {
@@ -357,10 +368,26 @@ func (c compactionCall) preCompact(ctx context.Context, result *compactionResult
 	if instructionsNote != "" {
 		checkpoint.note("%s", instructionsNote)
 	}
-	counts := !traits.manualOnly || c.input.Trigger == manualTrigger
-	err := c.store.keep(ctx, func(record *compactionRecord) bool {
+	err := c.saveCheckpoint(ctx, checkpoint, counts)
+	result.notes = append(result.notes, checkpoint.Notes...)
+	result.text, result.rules = instructions, instructions
+	if err != nil {
+		result.note("checkpoint not written: %v", err)
+		c.stateUnwritten(counts && traits.restorePerTurn && c.restoreMissing(ctx, unmarked), result)
+	}
+	c.checkLedger(ctx, checkpoint, result)
+	c.settle(ctx, result)
+}
+
+// saveCheckpoint keeps a pending manual checkpoint across automatic compression checks.
+func (c compactionCall) saveCheckpoint(ctx context.Context, checkpoint compactionCheckpoint, counts bool) error {
+	traits := compactionClients[c.client]
+	return c.store.keep(ctx, func(record *compactionRecord) bool {
 		if !counts && record.Loop.Restore {
 			return false // an automatic check cannot replace a pending manual checkpoint
+		}
+		if c.client == "opencode" && c.input.CompactionID != "" {
+			checkpoint.CompactionID = sessionHash(c.input.CompactionID)
 		}
 		record.Client, record.Checkpoint = c.client, &checkpoint
 		if counts {
@@ -369,25 +396,16 @@ func (c compactionCall) preCompact(ctx context.Context, result *compactionResult
 		}
 		return true
 	})
-	result.notes = append(result.notes, checkpoint.Notes...)
-	result.text, result.rules = instructions, instructions
-	if err != nil {
-		result.note("checkpoint not written: %v", err)
-		c.stateUnwritten(ctx, counts, result)
-	}
-	c.checkLedger(ctx, checkpoint, result)
-	c.settle(ctx, result)
 }
 
-// stateUnwritten names a failed checkpoint write where the client reads it. counts says the
-// compaction would mark a restore.
-func (c compactionCall) stateUnwritten(ctx context.Context, counts bool, result *compactionResult) {
+// stateUnwritten names a failed checkpoint write, distinguishing an absent restore mark.
+func (c compactionCall) stateUnwritten(unmarked bool, result *compactionResult) {
 	text := "The checkpoint could not be written before this compaction. The open tasks are in " +
 		oneLine(c.store.ledger) + "."
 	switch {
 	case compactionClients[c.client].instructions:
 		result.text += "\n" + text + " Say so in the summary."
-	case counts && c.silentTurn(ctx):
+	case unmarked:
 		result.warning = "praetor: " + c.unmarkedLine()
 	default:
 		result.warning = "praetor: " + text
@@ -397,11 +415,21 @@ func (c compactionCall) stateUnwritten(ctx context.Context, counts bool, result 
 // silentTurn reports that the per-turn restore row returns nothing for this record: the
 // client has such a row, the record reads and no restore is marked. A write that waited for the
 // folder lock may have used the budget up, so the read has the write's floor.
-func (c compactionCall) silentTurn(ctx context.Context) bool {
+func (c *compactionCall) silentTurn(ctx context.Context) bool {
+	return compactionClients[c.client].restorePerTurn && c.restoreMissing(ctx, false)
+}
+
+// restoreMissing distinguishes published bytes from a proposed write, even
+// after sync fails. Only an exhausted read budget needs the prior observation.
+func (c *compactionCall) restoreMissing(ctx context.Context, observed bool) bool {
 	ctx, cancel := writeContext(ctx)
 	defer cancel()
 	record, err := c.store.read(ctx)
-	return compactionClients[c.client].restorePerTurn && err == nil && !record.Loop.Restore
+	c.observed = record.epoch()
+	if err != nil {
+		return observed && ctx.Err() != nil
+	}
+	return !record.Loop.Restore
 }
 
 // unmarkedLine names a compression whose restore mark could not be stored: the per-turn row
@@ -424,6 +452,9 @@ func (c compactionCall) postCompact(ctx context.Context, result *compactionResul
 	line, checked := "", false
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
 		checked, line = true, ""
+		if !c.canAcknowledge(record.Checkpoint) {
+			return false
+		}
 		record.Loop.Summary, record.Loop.Measure = size, compactionClients[c.client].measuresFill
 		if chars > c.settings.SummaryMaxChars {
 			line = record.queue(reasonSummary, func() string { return c.line(*record, summaryReason) })
@@ -434,14 +465,14 @@ func (c compactionCall) postCompact(ctx context.Context, result *compactionResul
 		if !checked && chars > c.settings.SummaryMaxChars {
 			line = cutText(c.line(compactionRecord{}, summaryReason), maxStoredPathBytes)
 		}
-		result.note("summary size not recorded: %v", err)
-		result.unsent(line, unwritableCause)
+		result.note("summary write not confirmed: %v", err)
+		c.checkPublication(ctx, result, reasonSummary, line)
 	}
 	c.settle(ctx, result)
 }
 
 // restore returns the open tasks to the context, read from the ledger now. The saved
-// checkpoint is an extra, identified by its timestamp rather than a compaction id.
+// checkpoint is an extra. OpenCode also carries its generation across plugin events.
 func (c compactionCall) restore(ctx context.Context, result *compactionResult) {
 	traits := compactionClients[c.client]
 	if traits.restoreOnStart && c.input.Source != compactionSource {
@@ -465,17 +496,38 @@ func (c compactionCall) restore(ctx context.Context, result *compactionResult) {
 func (c compactionCall) returnState(ctx context.Context, live compactionCheckpoint, result *compactionResult) {
 	traits := compactionClients[c.client]
 	view := restoreView{path: c.store.path, live: live, carried: result.lines}
+	var generation restoreEpoch
+	deferDelivery := traits.restorePerTurn || c.client == "opencode"
+	var marked bool
 	result.lines = nil
 	err := c.store.keep(ctx, func(record *compactionRecord) bool {
 		view.take(record, time.Now())
 		view.current = view.current && c.fresh(traits, view.saved)
-		markShown(record, view.listed())
-		record.Loop.Restore, record.Loop.Measure = false, traits.measuresFill
+		generation = record.epoch()
+		marked = record.Loop.Restore
+		if deferDelivery {
+			return false
+		}
+		view.acknowledge(record)
+		record.Loop.Measure = traits.measuresFill
+		record.Loop.Restore = false
 		return true
 	})
 	if err != nil {
 		result.note("compaction record not updated: %v", err)
 		view.unwritable(err)
+	} else if deferDelivery && view.needsAcknowledgment(marked) && c.ownsRestore(view.saved, generation) {
+		result.afterWrite = func() error {
+			return c.store.keep(ctx, func(record *compactionRecord) bool {
+				if record.Loop.Restore != marked || record.epoch() != generation {
+					return false
+				}
+				view.acknowledge(record)
+				record.Loop.Measure = traits.measuresFill
+				record.Loop.Restore = false
+				return true
+			})
+		}
 	}
 	result.text = restoreText(view, c.settings.RestoreMaxRows)
 }
@@ -520,6 +572,7 @@ func (d Dialect) encodeCompaction(event Event, result compactionResult) Response
 		response.Stdout = []byte(result.text + "\n")
 	default:
 		response = d.encodeDelivery(Canonical{Event: event}, Verdict{AddedContext: result.text})
+		response.AfterWrite = result.afterWrite
 	}
 	response.ExitCode = 0
 	return stated(response, result.notes)

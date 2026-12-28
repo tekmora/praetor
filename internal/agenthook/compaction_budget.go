@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,14 @@ func summarySize(client, summary string) (string, int) {
 	}
 	chars := utf8.RuneCountInString(summary)
 	return strconv.Itoa(chars), chars
+}
+
+// finishSample closes the previous interval only as the next compaction begins.
+func (r *compactionRecord) finishSample(sample startSample, settings config.CompactionSettings) (string, bool) {
+	if sample.state == sampleAwaiting && sample.boundary != "" && sample.boundary != r.Loop.Boundary {
+		sample = unavailableSample("no completed request before the next compaction")
+	}
+	return r.applySample(sample, settings)
 }
 
 // applySample applies the fill one compaction started with to the run of high starts. It
@@ -107,22 +116,30 @@ func (r *compactionRecord) countStart(sample startSample, settings config.Compac
 
 // measureStart reads the fill the last compaction in the transcript started with and raises
 // the line when the run of high starts is complete.
-func (c compactionCall) measureStart(ctx context.Context, result *compactionResult) {
+func (c compactionCall) measureStart(ctx context.Context, result *compactionResult, final bool) {
 	line := ""
 	err := c.store.update(ctx, func(record *compactionRecord) bool {
 		line = ""
 		if record.Loop.Compactions == 0 || !record.Loop.Measure {
 			return false // no compaction is waiting to have its start fill read
 		}
-		reason, changed := record.applySample(readStartSample(ctx, c.input.Transcript, c.input.Session), c.settings)
+		sample := readStartSample(ctx, c.input.Transcript, c.input.Session)
+		if !final && sample.partial && sample.during(record.Checkpoint, c.now).state == sampleUnavailable {
+			return false
+		}
+		take := record.applySample
+		if final {
+			take = record.finishSample
+		}
+		reason, changed := take(sample.during(record.Checkpoint, c.now), c.settings)
 		if reason != "" {
 			line = record.queue(reasonStartFill, func() string { return c.line(*record, reason) })
 		}
 		return changed
 	})
 	if err != nil {
-		result.note("start fill not recorded: %v", err)
-		result.unsent(line, unwritableCause)
+		result.note("start fill write not confirmed: %v", err)
+		c.checkPublication(ctx, result, reasonStartFill, line)
 	}
 }
 
@@ -158,8 +175,8 @@ func (c compactionCall) checkLedger(ctx context.Context, point compactionCheckpo
 		if queued == "" {
 			queued = cutText(line, maxStoredPathBytes)
 		}
-		result.note("ledger line not recorded: %v", err)
-		result.unsent(queued, unwritableCause)
+		result.note("ledger line write not confirmed: %v", err)
+		c.checkPublication(ctx, result, reasonLedger, queued)
 	}
 }
 
@@ -171,4 +188,20 @@ func nameSlug(name string) string {
 		}
 		return '-'
 	}, strings.ToLower(name)), "-")
+}
+
+// checkPublication distinguishes a rejected update from a sync error after rename.
+// A published line belongs to the normal delivery path, even if another hook already sent it.
+func (c compactionCall) checkPublication(ctx context.Context, result *compactionResult, reason, line string) {
+	if line == "" {
+		return
+	}
+	ctx, cancel := writeContext(ctx)
+	defer cancel()
+	record, err := c.store.read(ctx)
+	if err == nil && slices.Contains(record.Loop.Raised, reason) {
+		result.note("line published but durability not confirmed: %s", line)
+		return
+	}
+	result.unsent(line, unwritableCause)
 }

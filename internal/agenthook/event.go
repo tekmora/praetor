@@ -163,9 +163,11 @@ type Verdict struct {
 
 // Response is what the process writes and the code it exits with.
 type Response struct {
-	Stdout   []byte
-	Stderr   []byte
-	ExitCode int
+	// AfterWrite acknowledges a restore only after stdout accepted its full body.
+	AfterWrite func() error `json:"-"`
+	Stdout     []byte
+	Stderr     []byte
+	ExitCode   int
 }
 
 // String renders a response for diagnostics with its streams as text.

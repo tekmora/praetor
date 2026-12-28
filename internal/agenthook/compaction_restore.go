@@ -6,6 +6,7 @@ package agenthook
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +42,7 @@ type restoreView struct {
 	live  compactionCheckpoint
 	saved *compactionCheckpoint
 	// current: the latest unused snapshot is recent enough to offer as a fallback.
-	// The clients do not pair pre-compact and restore with a shared event id.
+	// Only the OpenCode plugin can pair events with a shared generation.
 	current bool
 	// unwritten: the record took no write, so nothing can be marked as shown.
 	unwritten bool
@@ -55,17 +56,33 @@ type restoreView struct {
 // again on newer bytes when another call wrote first.
 func (v *restoreView) take(record *compactionRecord, now time.Time) {
 	v.saved, v.current, v.pending = nil, false, nil
-	v.notices, record.Loop.Notices = slices.Clone(record.Loop.Notices), nil
+	v.notices = slices.Clone(record.Loop.Notices[:min(len(record.Loop.Notices), maxRestoreNotes)])
 	if record.Checkpoint != nil {
 		saved := *record.Checkpoint
 		v.saved, v.current = &saved, !saved.Used
-		record.Checkpoint.Used = true
 	}
 	for _, entry := range record.Loop.Pending {
 		if !entry.Shown && !entry.running(now) {
 			v.pending = append(v.pending, entry)
 		}
 	}
+}
+
+// needsAcknowledgment avoids writing a replacement for an unreadable record when
+// the response could only display live data and nothing was pending on disk.
+func (v restoreView) needsAcknowledgment(marked bool) bool {
+	return marked || v.current || len(v.notices) != 0 || len(v.pending) != 0
+}
+
+// acknowledge consumes only content rendered for this restore, preserving concurrent notices.
+func (v restoreView) acknowledge(record *compactionRecord) {
+	if v.saved != nil && record.Checkpoint != nil && record.Checkpoint.Time == v.saved.Time {
+		record.Checkpoint.Used = true
+	}
+	if n := len(v.notices); n <= len(record.Loop.Notices) && slices.Equal(v.notices, record.Loop.Notices[:n]) {
+		record.Loop.Notices = record.Loop.Notices[n:]
+	}
+	markShown(record, v.listed())
 }
 
 // lines is what the restore lists as not sent: this event's own first, in place of a stored
@@ -94,7 +111,8 @@ func (v restoreView) listed() []pendingLine {
 // markShown marks the stored lines the restore holds.
 func markShown(record *compactionRecord, listed []pendingLine) {
 	for _, entry := range listed {
-		if stored := record.pendingOf(entry.Line); stored != nil {
+		if stored := record.pendingOf(entry.Line); stored != nil && stored.Tries == entry.Tries &&
+			stored.Cause == entry.Cause && stored.Started.Equal(entry.Started) {
 			stored.Shown = true
 		}
 	}
@@ -166,6 +184,7 @@ func unsentBlock(lines []pendingLine) string {
 	return block
 }
 
+// restoreHead bounds branch metadata before budgeting the open rows.
 func restoreHead(view restoreView) string {
 	point := view.live
 	text := "Context was compacted. Open state read at " + oneLine(point.Time) + ".\n" + checkpointLine(view)
@@ -174,7 +193,7 @@ func restoreHead(view restoreView) string {
 		if point.DirtyRead {
 			dirty = fmt.Sprintf("%d dirty paths", point.DirtyCount)
 		}
-		text += fmt.Sprintf("Branch %q at %s, %s.\n", point.Branch, clipRunes(point.Head, shortHead), dirty)
+		text += fmt.Sprintf("Branch %q at %s, %s.\n", clipRunes(point.Branch, 64), clipRunes(point.Head, shortHead), dirty)
 	}
 	if point.LedgerBytes > state.OpenReadLimit {
 		text += fmt.Sprintf("OPEN.md is over its read limit (%d > %d bytes): run praetorctl state task archive.\n",
@@ -185,14 +204,18 @@ func restoreHead(view restoreView) string {
 
 // checkpointLine names a session snapshot without attributing it to a specific compaction.
 func checkpointLine(view restoreView) string {
+	path := oneLine(view.path)
+	if utf8.RuneCountInString(path) > maxRestoreRow {
+		path = filepath.ToSlash(filepath.Join(".workingdir", "checkpoints", filepath.Base(view.path)))
+	}
 	switch {
 	case view.saved == nil:
 		return "No checkpoint was saved before this compaction.\n"
 	case view.current:
-		return "Last saved checkpoint (" + oneLine(view.saved.Time) + "): " + oneLine(view.path) + "\n"
+		return "Last saved checkpoint (" + oneLine(view.saved.Time) + "): " + path + "\n"
 	}
 	return "The saved checkpoint (" + oneLine(view.saved.Time) +
-		") may be from an earlier compaction: " + oneLine(view.path) + "\n"
+		") may be from an earlier compaction: " + path + "\n"
 }
 
 func restoreLabel(point compactionCheckpoint, shown, cut int) string {
@@ -219,7 +242,11 @@ func restoreFoot(point compactionCheckpoint, view restoreView) string {
 	if point.TasksRead {
 		text += fmt.Sprintf(" (%d open)", point.OpenTasks)
 	}
-	text += ": " + oneLine(point.Ledger) + "\n"
+	ledger := oneLine(point.Ledger)
+	if utf8.RuneCountInString(ledger) > maxRestoreRow {
+		ledger = ".workingdir/OPEN.md"
+	}
+	text += ": " + ledger + "\n"
 	notes := append(slices.Clone(view.notices), point.Notes...)
 	for _, note := range notes[:min(len(notes), maxRestoreNotes)] {
 		text += "Note: " + clipRunes(oneLine(note), maxRestoreNoteRow) + "\n"
@@ -251,4 +278,39 @@ func clipRunes(text string, limit int) string {
 		return text
 	}
 	return string([]rune(text)[:limit-1]) + "…"
+}
+
+// canAcknowledge leaves newer checkpoints intact when an older plugin request arrives late.
+// A plugin restarted without its token can still read the fallback without consuming it.
+func (c compactionCall) canAcknowledge(saved *compactionCheckpoint) bool {
+	if c.client != "opencode" || saved == nil {
+		return true
+	}
+	if c.input.CompactionID == "" {
+		return saved.CompactionID == ""
+	}
+	return sessionHash(c.input.CompactionID) == saved.CompactionID
+}
+
+// restoreEpoch identifies a checkpoint across folder cleanup and concurrent hook calls.
+type restoreEpoch struct {
+	count           int
+	captured, token string
+}
+
+// epoch includes the capture time because a replaced record restarts its counter.
+func (r compactionRecord) epoch() restoreEpoch {
+	e := restoreEpoch{count: r.Loop.Compactions}
+	if r.Checkpoint != nil {
+		e.captured, e.token = r.Checkpoint.Time, r.Checkpoint.CompactionID
+	}
+	return e
+}
+
+// ownsRestore binds the Gemini acknowledgment to the mark seen before reading live tasks.
+func (c compactionCall) ownsRestore(saved *compactionCheckpoint, current restoreEpoch) bool {
+	if compactionClients[c.client].restorePerTurn {
+		return c.observed == current
+	}
+	return c.canAcknowledge(saved)
 }

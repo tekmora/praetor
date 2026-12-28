@@ -39,6 +39,8 @@ type startSample struct {
 	state            sampleState
 	reason           string
 	boundary         string
+	partial          bool
+	marked           time.Time
 	preTokens, start int64
 	// manual: the operator's own command compacted, so preTokens is no window.
 	manual bool
@@ -55,7 +57,8 @@ type transcriptEnvelope struct {
 }
 
 type boundaryMembers struct {
-	UUID    string `json:"uuid"`
+	Marked  time.Time `json:"timestamp"`
+	UUID    string    `json:"uuid"`
 	Compact *struct {
 		Trigger   string `json:"trigger"`
 		PreTokens int64  `json:"preTokens"`
@@ -64,6 +67,21 @@ type boundaryMembers struct {
 
 func unavailableSample(reason string) startSample {
 	return startSample{state: sampleUnavailable, reason: reason}
+}
+
+// during rejects a stale or undated marker, even with an unseen ID.
+func (s startSample) during(point *compactionCheckpoint, now time.Time) startSample {
+	if s.state == sampleUnavailable {
+		return s
+	}
+	if point == nil {
+		return unavailableSample("no checkpoint for this marker")
+	}
+	before, err := time.Parse(time.RFC3339, point.Time)
+	if err != nil || s.marked.Before(before) || s.marked.After(now) {
+		return unavailableSample("the marker falls outside this compaction")
+	}
+	return s
 }
 
 // readStartSample reads the last maxTranscriptTailBytes of the transcript at path. One
@@ -84,7 +102,10 @@ func readStartSample(ctx context.Context, path, session string) startSample {
 		}
 	}
 	// A line the client is still appending has no line break yet.
-	return scanStartSample(ctx, data[:bytes.LastIndexByte(data, '\n')+1], session)
+	end := bytes.LastIndexByte(data, '\n') + 1
+	sample := scanStartSample(ctx, data[:end], session)
+	sample.partial = end < len(data)
+	return sample
 }
 
 // scanStartSample walks the rows once. Each boundary restarts the search for the first
@@ -119,10 +140,21 @@ func (s startSample) next(line []byte, session string) startSample {
 	if envelope.foreignTo(session) {
 		return unavailableSample("the transcript row belongs to another session")
 	}
+	return s.measureRow(line, envelope)
+}
+
+// measureRow requires positive session attribution for each row used as evidence.
+func (s startSample) measureRow(line []byte, envelope transcriptEnvelope) startSample {
 	switch {
 	case envelope.Type == "system" && envelope.Subtype == compactBoundary:
+		if envelope.Session == "" {
+			return unavailableSample("unattributed compaction marker")
+		}
 		return boundarySample(line)
 	case s.state == sampleAwaiting && envelope.Type == "assistant" && !envelope.Sidechain:
+		if envelope.Session == "" {
+			return unavailableSample("unattributed usage row")
+		}
 		return firstRequest(s, line)
 	}
 	return s
@@ -132,12 +164,13 @@ func (e transcriptEnvelope) foreignTo(session string) bool {
 	return e.Session != "" && e.Session != session
 }
 
+// boundarySample records the marker identity and time for a pending start.
 func boundarySample(line []byte) startSample {
 	var row boundaryMembers
 	if json.Unmarshal(line, &row) != nil || row.UUID == "" {
 		return unavailableSample("the compaction marker has another form")
 	}
-	sample := startSample{state: sampleAwaiting, boundary: row.UUID}
+	sample := startSample{state: sampleAwaiting, boundary: row.UUID, marked: row.Marked}
 	if row.Compact != nil {
 		sample.preTokens, sample.manual = row.Compact.PreTokens, row.Compact.Trigger == manualTrigger
 	}
@@ -184,7 +217,7 @@ func observeCompaction(ctx context.Context, row Registration, canonical Canonica
 	}
 	var result compactionResult
 	if record.Loop.Measure {
-		call.measureStart(ctx, &result)
+		call.measureStart(ctx, &result, false)
 	}
 	call.flush(ctx, &result)
 	// A denied answer carries no context (encodeVerdict), so it takes no line: the line stays
@@ -217,7 +250,8 @@ func pendingObservation(ctx context.Context, client string, observed compactionI
 	if err != nil || (!record.Loop.Measure && !record.waiting()) {
 		return none, empty, false
 	}
-	call := compactionCall{client: client, root: root, input: observed, settings: in.Settings.Compaction.Effective(), store: store}
+	call := compactionCall{client: client, root: root, input: observed, settings: in.Settings.Compaction.Effective(),
+		store: store, now: hookTime(in.Now)}
 	return call, record, true
 }
 

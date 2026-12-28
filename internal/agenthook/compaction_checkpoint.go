@@ -62,15 +62,16 @@ const builtinInstructions = `Summary rules for this compaction:
 
 // compactionCheckpoint is what is saved before a compaction.
 type compactionCheckpoint struct {
-	Time       string   `json:"time"`
-	Trigger    string   `json:"trigger,omitempty"`
-	Branch     string   `json:"branch,omitempty"`
-	Head       string   `json:"head,omitempty"`
-	DirtyCount int      `json:"dirty_count"`
-	DirtyRead  bool     `json:"dirty_read,omitempty"`
-	Dirty      []string `json:"dirty,omitempty"`
-	OpenTasks  int      `json:"open_tasks"`
-	Tasks      []string `json:"tasks,omitempty"`
+	CompactionID string   `json:"compaction_id,omitempty"`
+	Time         string   `json:"time"`
+	Trigger      string   `json:"trigger,omitempty"`
+	Branch       string   `json:"branch,omitempty"`
+	Head         string   `json:"head,omitempty"`
+	DirtyCount   int      `json:"dirty_count"`
+	DirtyRead    bool     `json:"dirty_read,omitempty"`
+	Dirty        []string `json:"dirty,omitempty"`
+	OpenTasks    int      `json:"open_tasks"`
+	Tasks        []string `json:"tasks,omitempty"`
 	// SessionTasks reports that Tasks name a worktree or branch of this session.
 	SessionTasks bool   `json:"session_tasks"`
 	TasksRead    bool   `json:"tasks_read"`
@@ -98,7 +99,7 @@ func cutText(s string, limit int) string {
 // checkpoint reads the open tasks, branch, head and dirty paths as they are now. A part that
 // cannot be read is noted and left out.
 func (c compactionCall) checkpoint(ctx context.Context) compactionCheckpoint {
-	point := compactionCheckpoint{Time: c.now.UTC().Format(time.RFC3339), Trigger: cutText(c.input.Trigger, maxDirtyBytes),
+	point := compactionCheckpoint{Time: c.now.UTC().Format(time.RFC3339Nano), Trigger: cutText(c.input.Trigger, maxDirtyBytes),
 		Transcript: cutText(c.input.Transcript, maxStoredPathBytes), Ledger: cutText(c.store.ledger, maxStoredPathBytes)}
 	branch, head, err := state.InspectHead(ctx, c.root)
 	if err != nil {

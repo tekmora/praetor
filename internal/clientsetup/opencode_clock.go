@@ -67,10 +67,11 @@ const compaction = async (event, payload) => {
     const { stdout, stderr, exitCode } = await callHook(event, payload);
     if (stderr) console.error(stderr.trim());
     if (exitCode !== 0) return null;
-    if (!stdout.trim()) return "";
+    if (!stdout.trim()) return event === "compact-restore" ? null : "";
     const parsed = JSON.parse(stdout);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    if (parsed.additionalContext === undefined) return "";
+    if (parsed.additionalContext === undefined) return event === "compact-restore" ? null : "";
+    if (event === "compact-restore" && !String(parsed.additionalContext ?? "").trim()) return null;
     return typeof parsed.additionalContext === "string" ? parsed.additionalContext : null;
   } catch (error) {
     console.error("praetor compaction hook " + event + " failed: " + error);
@@ -117,10 +118,12 @@ export const PraetorClock = async ({ client, directory } = {}) => {
   // until the next compaction gets them again.
   const compacted = new Map();
   const restores = new Map();
+  const checkpoints = new Map();
+  const generationOf = (id) => compacted.get(id)?.generation ?? restores.get(id)?.generation;
   // The pending object identifies one compaction, even if a later one arrives
   // before the engine or the session lookup returns.
-  const begin = (sessionID) => {
-    const pending = { generation: Symbol(), child: childSession(client, sessionID) };
+  const begin = (sessionID, checkpoint) => {
+    const pending = { checkpoint, generation: Symbol(), child: childSession(client, sessionID) };
     compacted.set(sessionID, pending);
     restores.delete(sessionID);
     return pending;
@@ -136,30 +139,38 @@ export const PraetorClock = async ({ client, directory } = {}) => {
   return {
     "experimental.session.compacting": async (input, output) => {
       if (await childSession(client, input.sessionID)) return;
-      const text = await compaction("pre-compact", { session_id: input.sessionID, cwd: directory });
+      const checkpoint = crypto.randomUUID();
+      checkpoints.set(input.sessionID, checkpoint);
+      const text = await compaction("pre-compact", {
+        session_id: input.sessionID, cwd: directory, compaction_id: checkpoint,
+      });
       if (text) output.context.push(text);
     },
     event: async ({ event }) => {
       if (event.type !== "session.compacted") return;
       const sessionID = event.properties.sessionID;
-      const pending = begin(sessionID);
+      const pending = begin(sessionID, checkpoints.get(sessionID));
+      checkpoints.delete(sessionID);
       if (await pending.child) {
         if (compacted.get(sessionID) === pending) compacted.delete(sessionID);
         return;
       }
       if (compacted.get(sessionID) !== pending) return;
-      const payload = { session_id: sessionID, cwd: directory };
+      const payload = { session_id: sessionID, cwd: directory, compaction_id: pending.checkpoint };
       try {
         payload.compact_summary = await summaryOf(sessionID);
       } catch (error) {
         console.error("praetor compaction summary not read: " + error);
       }
+      if (generationOf(sessionID) !== pending.generation) return;
       await compaction("post-compact", payload);
     },
     "experimental.chat.messages.transform": async (_input, output) => {
       const messages = output.messages;
       const latest = messages.at(-1);
       if (!latest) return;
+      const sessionID = latest.info.sessionID;
+      const generation = generationOf(sessionID);
       const event = latest.info.role === "user" ? "prompt" : "post-tool";
       const { stdout, stderr, exitCode } = await callHook(event, {});
       if (exitCode !== 0) throw new Error("praetor clock hook failed (" + exitCode + "): " + stderr);
@@ -168,7 +179,7 @@ export const PraetorClock = async ({ client, directory } = {}) => {
         throw new Error("praetor clock hook returned no additionalContext");
       }
       appendText(latest, response.additionalContext, clockLine);
-      const sessionID = latest.info.sessionID;
+      if (generationOf(sessionID) !== generation) return;
       // On plugin restart the assistant summary is the durable evidence of a
       // compaction. Ordinary sessions incur no extra engine or SDK calls.
       if (!compacted.has(sessionID) && !restores.has(sessionID) && messages.some(
@@ -177,7 +188,9 @@ export const PraetorClock = async ({ client, directory } = {}) => {
       const pending = compacted.get(sessionID);
       if (pending) {
         if (await pending.child || compacted.get(sessionID) !== pending) return;
-        pending.request ??= compaction("compact-restore", { session_id: sessionID, cwd: directory });
+        pending.request ??= compaction("compact-restore", {
+          session_id: sessionID, cwd: directory, compaction_id: pending.checkpoint,
+        });
         const request = pending.request;
         const text = await request;
         if (compacted.get(sessionID) === pending && pending.request === request && text !== null) {

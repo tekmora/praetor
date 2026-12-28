@@ -151,8 +151,20 @@ func oversizedLedger(t *testing.T, root string, rows ...string) {
 func TestADamagedRecordReturnsTheGeminiTasks(t *testing.T) {
 	root := compactionRepository(t, plantedTask)
 	writeFile(t, recordPath(root), "{broken")
+	payload := map[string]any{"session_id": compactionSession, "cwd": root,
+		"hook_event_name": "BeforeAgent", "prompt": "first"}
+	interrupted := Run(t.Context(), Invocation{
+		Client: "gemini", Event: "compact-restore", Stdin: strings.NewReader(string(commandPayload(t, payload))),
+		Getenv: noEnvironment, WorkDir: root, Policy: policy(t),
+	})
+	if len(interrupted.Stdout) == 0 {
+		t.Fatal("missing initial recovery")
+	}
 	_, text := delivered(t, compact(t, "gemini", "compact-restore", root, config.CompactionSettings{}, nil))
 	requireText(t, "restore", text, []string{plantedTask, "record was unreadable"}, nil)
+	if notices := storedRecord(t, root).Loop.Notices; len(notices) != 0 {
+		t.Errorf("delivered recovery notice still queued: %v", notices)
+	}
 	if again := compact(t, "gemini", "compact-restore", root, config.CompactionSettings{}, nil); len(again.Stdout) != 0 {
 		t.Fatalf("restored twice: %s", again)
 	}
@@ -353,7 +365,7 @@ func TestManualCompactionAtLowFillRaisesNothing(t *testing.T) {
 	fields := map[string]any{"transcript_path": path, "trigger": "manual"}
 	for i := range 5 {
 		compact(t, "claude", "pre-compact", root, settings, fields)
-		transcript.add(fmt.Sprintf(`{"type":"system","subtype":"compact_boundary","uuid":"m%d","compactMetadata":{"trigger":"manual","preTokens":50000}}`, i),
+		transcript.add(fmt.Sprintf(`{"sessionId":"session-compaction","timestamp":"2026-12-25T10:00:00Z","type":"system","subtype":"compact_boundary","uuid":"m%d","compactMetadata":{"trigger":"manual","preTokens":50000}}`, i),
 			usageRow(false, 1, 35000, 1))
 		compact(t, "claude", "post-compact", root, settings, map[string]any{"compact_summary": "s"})
 	}

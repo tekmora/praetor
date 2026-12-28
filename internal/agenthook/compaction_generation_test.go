@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package agenthook
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/util"
+)
+
+// generationCall opens one session record for overlapping event fixtures.
+func generationCall(t *testing.T, client string) compactionCall {
+	t.Helper()
+	root := compactionRepository(t, plantedTask)
+	store, err := openCompactionStore(t.Context(), root, compactionSession, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return compactionCall{root: root, client: client, input: compactionInput{Session: compactionSession, Trigger: "manual"},
+		store: store, settings: config.CompactionSettings{}.Effective(), now: time.Now(), folder: true}
+}
+
+// TestGeminiRecoveryHasNoGap interrupts the hook immediately after maintenance.
+func TestGeminiRecoveryHasNoGap(t *testing.T) {
+	call := generationCall(t, "gemini")
+	writeFile(t, call.store.path, "{broken")
+	if _, err := call.store.maintain(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(call.store.path); err != nil || call.silentTurn(t.Context()) {
+		t.Fatalf("restore disappeared during cleanup: %v", err)
+	}
+}
+
+// TestGeminiDelayedGeneration starts a new manual compression while the previous turn reads live tasks.
+func TestGeminiDelayedGeneration(t *testing.T) {
+	c := generationCall(t, "gemini")
+	c.preCompact(t.Context(), &compactionResult{})
+	if c.silentTurn(t.Context()) {
+		t.Fatal("missing initial restore")
+	}
+	live := c.checkpoint(t.Context())
+	newer := c
+	newer.now = c.now.Add(time.Second)
+	newer.preCompact(t.Context(), &compactionResult{})
+	var result compactionResult
+	c.returnState(t.Context(), live, &result)
+	if result.afterWrite != nil {
+		if err := result.afterWrite(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !storedRecord(t, c.root).Loop.Restore {
+		t.Fatal("older restore acknowledged a later compression")
+	}
+}
+
+// TestOpenCodeDelayedSummary keeps a late summary from replacing a newer measurement.
+func TestOpenCodeDelayedSummary(t *testing.T) {
+	c := generationCall(t, "opencode")
+	c.input.CompactionID = "new"
+	c.preCompact(t.Context(), &compactionResult{})
+	c.input.Summary = "new"
+	c.postCompact(t.Context(), &compactionResult{})
+	before := storedRecord(t, c.root).Loop.Summary
+	c.input.CompactionID = "old"
+	c.input.Summary = "outdated"
+	c.settings.SummaryMaxChars = 4
+	c.postCompact(t.Context(), &compactionResult{})
+	if loop := storedRecord(t, c.root).Loop; loop.Summary != before || len(loop.Raised) != 0 {
+		t.Fatalf("old summary overwrote the new one: %+v", loop)
+	}
+}
+
+// TestClaudeIncompleteBoundary allows a later observation to finish the sample.
+func TestClaudeIncompleteBoundary(t *testing.T) {
+	c := generationCall(t, "claude")
+	c.input.Transcript = filepath.Join(t.TempDir(), compactionSession+".jsonl")
+	c.now = time.Date(2026, 12, 25, 10, 0, 1, 0, time.UTC)
+	if err := c.store.update(t.Context(), func(r *compactionRecord) bool {
+		r.Loop = compactionLoop{Compactions: 3, Measure: true, Run: 2}
+		r.Checkpoint = &compactionCheckpoint{Time: c.now.Add(-time.Second).Format(time.RFC3339)}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	marker := boundaryRow("new", 100)
+	writeFile(t, c.input.Transcript, marker[:len(marker)/2])
+	c.measureStart(t.Context(), &compactionResult{}, false)
+	if loop := storedRecord(t, c.root).Loop; !loop.Measure || loop.Run != 2 {
+		t.Errorf("incomplete boundary dropped measurement: %+v", loop)
+	}
+	writeFile(t, c.input.Transcript, marker+"\n"+usageRow(false, 9, 0, 0)+"\n")
+	c.measureStart(t.Context(), &compactionResult{}, false)
+	if loop := storedRecord(t, c.root).Loop; loop.Measure || loop.Boundary != "new" {
+		t.Errorf("later observation failed: %+v", loop)
+	}
+}
+
+// TestClaimSyncErrorReturnsUnusedTry plants an error after each successful publication.
+func TestClaimSyncErrorReturnsUnusedTry(t *testing.T) {
+	c := generationCall(t, "opencode")
+	const line = "queued alert"
+	if err := c.store.update(t.Context(), func(record *compactionRecord) bool {
+		record.Loop.Pending = []pendingLine{{Line: line}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	failSync := func(ctx context.Context, data, old []byte, exists bool) error {
+		if err := c.store.publish(ctx, data, old, exists); err != nil {
+			t.Fatal(err)
+		}
+		return os.ErrPermission
+	}
+	for range maxSendTries {
+		got, _, _, _, err := c.publishClaim(t.Context(), t.Context(), line, failSync)
+		if got != line || err == nil {
+			t.Fatal("missing failed publication")
+		}
+		if entry := storedRecord(t, c.root).Loop.Pending[0]; entry.Tries != 0 || !entry.Started.IsZero() {
+			t.Fatalf("unexecuted command used a try: %+v", entry)
+		}
+	}
+	got, _, _, _, err := c.publishClaim(t.Context(), t.Context(), line, c.store.publish)
+	if got != line || err != nil {
+		t.Fatalf("healthy publication lost retry: %v", err)
+	}
+}
+
+// TestGeminiRecoveryWithoutMaintenance models publication after the folder lock timed out.
+func TestGeminiRecoveryWithoutMaintenance(t *testing.T) {
+	c := generationCall(t, "gemini")
+	writeFile(t, c.store.path, "{broken")
+	c.folder = false // maintenance failed to obtain the lock
+	c.input.Trigger = "auto"
+	writeFile(t, filepath.Join(c.root, ".workingdir", "OPEN.md"), strings.Repeat("ledger row\n", 100000))
+	c.preCompact(t.Context(), &compactionResult{})
+	if c.silentTurn(t.Context()) {
+		t.Fatal("automatic compression hid a damaged checkpoint")
+	}
+}
+
+// TestGeminiRecoveryDirectory repairs an empty directory but must never remove user files.
+func TestGeminiRecoveryDirectory(t *testing.T) {
+	c := generationCall(t, "gemini")
+	if err := util.MkdirSecure(c.store.path, util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(c.store.path, "keep")
+	writeFile(t, child, "data")
+	if _, err := c.store.maintain(t.Context(), true); err == nil {
+		t.Fatal("nonempty directory was replaced")
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.store.maintain(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !storedRecord(t, c.root).Loop.Restore {
+		t.Fatal("damaged directory lost restore mark")
+	}
+}
+
+// TestGeminiRecoveryInterruptedDirectory replays a stop between removal and publication.
+func TestGeminiRecoveryInterruptedDirectory(t *testing.T) {
+	c := generationCall(t, "gemini")
+	if err := util.MkdirSecure(c.store.path+".recovering", util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	if c.silentTurn(t.Context()) {
+		t.Fatal("interrupted replacement looked like a new session")
+	}
+	if _, err := c.store.maintain(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !storedRecord(t, c.root).Loop.Restore {
+		t.Fatal("interrupted replacement lost restore mark")
+	}
+}
+
+// TestGeminiRecoveryFinishedDuringRead resumes the reader after the writer removed the marker.
+func TestGeminiRecoveryFinishedDuringRead(t *testing.T) {
+	c := generationCall(t, "gemini")
+	if err := util.MkdirSecure(c.store.path+".recovering", util.SecureDirPerm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(c.store.path); !os.IsNotExist(err) {
+		t.Fatal("expected a reader to observe the gap")
+	}
+	if _, err := c.store.maintain(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	data, exists, err := c.store.confirmAbsent(t.Context())
+	if err != nil || !exists {
+		t.Fatalf("missed published restore: %v", err)
+	}
+	record, err := decodeCompactionRecord(data, exists)
+	if err != nil || !record.Loop.Restore {
+		t.Fatalf("lost restore after publication: %v", err)
+	}
+}

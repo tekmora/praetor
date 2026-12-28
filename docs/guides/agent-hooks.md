@@ -382,7 +382,8 @@ Gemini CLI. An engine older than the rows answers them with a stated skip
   2026-12-25). Until then Codex skips them, and warns at startup that hooks need review.
 - **opencode** takes hooks from a plugin. `RenderOpenCodeClockPlugin`
   (`internal/clientsetup/opencode_clock.go`) renders one with the handlers; no command
-  installs it, and adoption installs none.
+  installs it, and adoption installs none. An empty restore can mean the
+  hook skipped a call. The next request retries it without reusing old tasks.
 
 Upgrade the engine used by every client and admission job before adding
 `hooks.compaction` to an [operator settings](effective-policy.md) document.
@@ -426,8 +427,14 @@ automatic `PreCompress` therefore refreshes the checkpoint without marking tasks
 restore. If no escalation command is configured, that event shows the ledger warning
 once (`TestGeminiAutoAlertReleasesItsSlot`).
 
-A manual `/compress` stores a restore mark in the session's record, and the next turn returns
-the tasks on that mark. Where the state folder takes no write (read-only, full disk), the mark
+A manual `/compress` stores a restore mark in the session's record. The next turn returns the
+tasks, notices and pending alerts. The hook marks them as delivered only after writing the
+full response. If the ledger is unreadable, a retry can still use the saved tasks. An interruption
+before that acknowledgment can repeat tasks on the following turn. The hook cannot tell
+whether the client processed the bytes after accepting them
+(`TestGeminiRestoreSurvivesInterruptedWriter`).
+
+Where the state folder takes no write (read-only, full disk), the mark
 is not stored, there is no second store, and no tasks come back. The compression itself then
 shows you a `FACT <repository>-restore-unmarked-<hash>` line that names the ledger
 (`TestGeminiNamesACompressionThatReturnsNoTasks`). The same happens while another process
@@ -445,8 +452,11 @@ The opencode plugin keeps the returned tasks in every model request until the ne
 compaction, since a request's added text is not stored. After a plugin restart, a retained
 assistant summary for that session triggers a fresh restore. Without that summary the
 plugin waits for the next compaction event. A late reply from an earlier compaction
-cannot replace the current tasks
-(`TestOpenCodePluginRunsTheCompactionHandlers`, which needs `node`).
+cannot replace the current tasks. The plugin gives each checkpoint a random identifier.
+The engine stores its hash and checks it before marking the restore as delivered.
+After a restart the plugin can still read a saved snapshot without consuming it
+(`TestOpenCodeSupersededCheckpoint` and `TestOpenCodePluginRunsTheCompactionHandlers`,
+which needs `node`).
 
 ### Checkpoint
 
@@ -488,8 +498,8 @@ The summary rules, their line break and what praetor appends to them stay within
 characters, the most Claude Code takes of one answer. Where appended text does not fit, the
 rules are cut and stderr says so (`TestPreCompactAnswerStaysInsideTheCap`).
 
-The restore reads the live ledger and Git. Clients supply no shared event identifier
-to pair a restore with a particular checkpoint. The text dates the last unused
+The restore reads the live ledger and Git. Only the opencode plugin supplies a shared
+identifier for its checkpoint and restore. The text dates the last unused
 snapshot and offers its rows only when the ledger cannot be read and the record can
 be updated. Immediate restores also require a snapshot no more than 30 minutes old.
 An automatic Gemini compression check preserves any pending manual snapshot.
@@ -520,8 +530,9 @@ unreadable record returns the tasks, since the restore mark was in it
 
 ### Budget and loop
 
-Two conditions raise a line, each once per session record; a record that is lost, replaced or
-pruned raises it again:
+Two conditions raise a line, each once per session record. A lost, replaced or pruned
+record can raise it again. The examples below use the defaults. The values in
+`hooks.compaction` replace those thresholds.
 
 - **Summary too long**: more than 16000 characters (Unicode code points). 16000 passes,
   16001 raises it (`TestSummaryBudgetBoundary`).
@@ -531,9 +542,11 @@ pruned raises it again:
   has no window to be measured against (`TestAStartPushedOutOfTheTailEndsTheRun`,
   `TestAnUnreadStartEndsTheRun`).
 
-A third line says that the task ledger is over its 1 MiB read limit. The rows are then read
-within the 8 MiB recovery bound of `state task archive`, so none drops
-(`TestLedgerOverTheReadLimitRaisesANamedLine`):
+A third line reports a task ledger over its 1 MiB read limit. The recovery reader can
+still return rows up to 8 MiB (`TestLedgerOverTheReadLimitRaisesANamedLine`).
+Above 8 MiB, both restore and `state task archive` fail to read the ledger. First make
+a private backup of `OPEN.md`, then move completed rows to a private archive by hand
+until the file fits the recovery limit. Keep open tasks in the active file.
 
 ```text
 FACT <repository>-ledger-limit-<hash>: OPEN.md is <n> bytes, over its 1048576 byte read limit; run praetorctl state task archive | session: <client>-<repository> | ledger: <path>
@@ -566,15 +579,18 @@ into the record before its command starts:
   message, otherwise by the next restore, prompt or post-tool row
   (`TestAGivenUpLineIsShownOnlyWhereTheClientShowsIt`).
 
-The command has 2 seconds, then its process group is stopped, and killed 1 second later. A try
-starts only where the event has those 3 seconds and half a second to store the outcome left,
+On Unix the command has 2 seconds before the hook asks its process group to stop.
+The hook kills that group 1 second later if necessary. On Windows the deadline kills
+the direct child immediately. Descendants can remain running.
+
+A try starts only where the event has those 3 seconds and half a second to store the outcome left,
 so a command never holds `post-compact` past 5 seconds of its 20-second limit
 (`TestAStubbornCommandIsKilledAfterTheKillDelay` for the kill delay,
 `TestACommandFitsIntoPostCompact` for the sum); otherwise the line stays for the next event
 (`TestPostCompactStartsNoCommandItCannotFinish`). A folder lock another process holds uses up
 the event's time (4.5 seconds for `post-compact`, 5 for `compact-restore`, 10 for
-`pre-compact`), and each record write after that waits half a second more. The command's
-output is discarded: the
+`pre-compact`), and all later record writes share one extra half second. The command's
+output is discarded. The
 record, stderr and the context hold the exit status and nothing it printed
 (`TestUnsentLineSurvivesAStubbornCommand`, `TestCommandThatLeavesAChild`,
 `TestCommandOutputNeverLeaves`).
@@ -598,7 +614,9 @@ held, not a window: it is measured against the last automatic compaction's count
 be measured when there was none (`TestManualCompactionAtLowFillRaisesNothing`,
 `TestAManualStartIsMeasuredAgainstTheAutomaticWindow`). Claude Code declares its transcript
 format internal. The transcript filename must match the session id plus `.jsonl`.
-A conflicting `sessionId` on a marker or usage row invalidates the sample.
+The marker and the first usage row must carry the session's `sessionId`.
+The marker timestamp must fall between the saved checkpoint and the
+measurement. Missing or conflicting evidence invalidates the sample.
 The reader takes only a fixed list of members from the last 4 MiB. Any other shape is
 recorded as `unavailable`, never as zero
 (`TestUnreadableTranscriptIsUnavailableNeverZero`). It is read at the first engine `prompt`,
