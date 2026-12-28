@@ -902,14 +902,20 @@ func TestContainerEnvForwardsModuleAndProxySettings(t *testing.T) {
 
 // TestContainerCPUBudget preserves only explicit limits accepted by the Go runtime.
 func TestContainerCPUBudget(t *testing.T) {
+	bare := containerEnv("/h", func(string) (string, bool) { return "", false })
 	for _, value := range []string{"1", "2", "2147483647", "", "0", "-1", "1.5", "2147483648"} {
 		env := containerEnv("/h", func(name string) (string, bool) {
-			return value, name == "GOMAXPROCS"
+			if name == "GOMAXPROCS" {
+				return value, true
+			}
+			return "", false
 		})
-		want := value == "1" || value == "2" || value == "2147483647"
-		got := slices.Contains(env, "GOMAXPROCS="+value)
-		if got != want {
-			t.Errorf("GOMAXPROCS=%q forwarded=%t, want %t", value, got, want)
+		want := bare
+		if value == "1" || value == "2" || value == "2147483647" {
+			want = append(slices.Clone(bare), "GOMAXPROCS="+value)
+		}
+		if !slices.Equal(env, want) {
+			t.Errorf("GOMAXPROCS=%q: got %q, want %q", value, env, want)
 		}
 	}
 }
