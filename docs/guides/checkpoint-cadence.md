@@ -50,8 +50,7 @@ same head, as GitHub judges it: within one workflow, only the run of a job with 
 duplicate names never hide a failure: two workflows sharing a job name, status contexts, and
 runs without a workflow name or start time are all judged.
 
-When moving **Release & Bot Configuration Validation** between **CI Enforcement**
-and **Pull Request Governance and Configuration**, check the workflow name beside
+When moving a required job to another workflow, check the workflow name beside
 each result. A failure or cancellation from the previous workflow stays visible
 even after the new workflow passes on the same commit. This also applies when
 rolling back. Fix any underlying failure and publish the next signed checkpoint

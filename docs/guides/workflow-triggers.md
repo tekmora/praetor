@@ -146,12 +146,12 @@ no finding:
 - **Praetor's own workflows.** `ci.yml`, `compliance.yml`, `pages.yml`, `portability.yml` and
   `security.yml` run on `ready_for_review` and begin every job a pull request starts with the
   draft step. Their schedule, dispatch and protected-branch push triggers stay.
-  `body-governance.yml` runs the required **Release & Bot Configuration Validation** check.
+  `ci.yml` runs the required **Release & Bot Configuration Validation** check.
   On a pull request it reads the current text for the event head, validates the signed
   receipt and checks documentation drift. On title or description edits to an open, ready pull
-  request, the code workflow skips its jobs under distinct names and leaves the original
+  request, the workflow skips the code jobs under distinct names and leaves the original
   checks running. A change to the target branch still starts a fresh code run.
-  Both `ci.yml` and `body-governance.yml` run on pushes to
+  `ci.yml` runs on pushes to
   `checkpoint/**`, the hosted run behind the lighter checkpoint pre-push policy
   ([remote checkpoints](git-hooks.md#remote-checkpoints)). A push carries no pull request, so the
   draft step never stops that run. Beside a checkpoint's draft pull request it reports the same

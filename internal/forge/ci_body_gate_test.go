@@ -21,43 +21,37 @@ import (
 // TestBodyGateTriggers keeps edits away from the long-running checks.
 func TestBodyGateTriggers(t *testing.T) {
 	workflows, _ := engineWorkflows(t)
-	for _, file := range []string{"ci.yml", "body-governance.yml"} {
-		spec, err := ghworkflow.Parse(workflows[file])
-		if err != nil {
-			t.Fatalf("parse %s: %v", file, err)
-		}
-		var events map[string]struct {
-			Types    []string
-			Branches []string
-		}
-		if err := spec.On.Decode(&events); err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"opened", "synchronize", "reopened", "ready_for_review", "edited"}
-		if file == "body-governance.yml" {
-			if len(spec.Jobs) != 1 {
-				t.Fatal("extra jobs on body edits")
-			}
-		}
-		if !slices.Equal(events["pull_request"].Types, want) || !slices.Equal(events["pull_request"].Branches, []string{"main", "lts-*"}) {
-			t.Errorf("%s: wrong pull request events: %+v", file, events["pull_request"])
-		}
-		if !slices.Equal(events["merge_group"].Types, []string{"checks_requested"}) ||
-			!slices.Equal(events["push"].Branches, []string{"main", "lts-*", "checkpoint/**"}) {
-			t.Errorf("%s: queue or checkpoint triggers missing", file)
-		}
+	const file = "ci.yml"
+	spec, err := ghworkflow.Parse(workflows[file])
+	if err != nil {
+		t.Fatalf("parse %s: %v", file, err)
+	}
+	var events map[string]struct {
+		Types    []string
+		Branches []string
+	}
+	if err := spec.On.Decode(&events); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"opened", "synchronize", "reopened", "ready_for_review", "edited"}
+	if !slices.Equal(events["pull_request"].Types, want) || !slices.Equal(events["pull_request"].Branches, []string{"main", "lts-*"}) {
+		t.Errorf("%s: wrong pull request events: %+v", file, events["pull_request"])
+	}
+	if !slices.Equal(events["merge_group"].Types, []string{"checks_requested"}) ||
+		!slices.Equal(events["push"].Branches, []string{"main", "lts-*", "checkpoint/**"}) {
+		t.Errorf("%s: queue or checkpoint triggers missing", file)
 	}
 }
 
 // TestBodyGateHeadBinding checks that current PR text and its exact head feed both validators.
 func TestBodyGateHeadBinding(t *testing.T) {
 	workflows, _ := engineWorkflows(t)
-	body, err := ghworkflow.Parse(workflows["body-governance.yml"])
+	body, err := ghworkflow.Parse(workflows["ci.yml"])
 	if err != nil {
 		t.Fatal(err)
 	}
 	job := body.Jobs["config-validation"]
-	if len(body.Jobs) != 1 || job.Name != "Release & Bot Configuration Validation" || job.If != "" {
+	if job.Name != "Release & Bot Configuration Validation" || job.If != "" {
 		t.Fatalf("expected the required configuration job, got %q", job.Name)
 	}
 	var commands []string
@@ -128,7 +122,7 @@ func bodyGateReader(t *testing.T) string {
 		}
 	}
 	workflows, _ := engineWorkflows(t)
-	spec, err := ghworkflow.Parse(workflows["body-governance.yml"])
+	spec, err := ghworkflow.Parse(workflows["ci.yml"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +143,9 @@ func TestBodyGateRetarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id, job := range spec.Jobs {
+		if id == "config-validation" {
+			continue
+		}
 		if !strings.HasPrefix(job.Name, ghworkflow.TextEditName) || !strings.HasSuffix(job.If, ghworkflow.TextEditSkip) {
 			t.Errorf("job %s can shadow a code check", id)
 		}
@@ -166,6 +163,9 @@ func TestBodyGatePartialGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id, job := range spec.Jobs {
+		if id == "config-validation" {
+			continue
+		}
 		if codeCheckJobs(&spec).Jobs[id].Name == job.Name {
 			t.Fatalf("unrecognized check %s", id)
 		}
