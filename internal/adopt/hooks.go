@@ -1177,6 +1177,7 @@ class CommandList:
 
     @staticmethod
     def long_file_option(name, words):
+        """Return the message file flag accepted by this gh subcommand."""
         if name != "gh" or any(bare(arg) == "--" for arg in words):
             return ""
         after = command_word(words)[1] + 1
@@ -2162,7 +2163,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
-	"6f44e1d978f0cb5feb47a239ba7876b8d48e4e9c256201278404e186c7938cf2": "explicit long message file options and quoted blank delimiters",
+	"185fa57d4a0610674b74fc44ccf16674e0d7062d3de10f052723042049630b3d": "explicit long message file options and quoted blank delimiters",
 	"be2d36c9749f175e61c335a872397d86b42d7e63dc855f6155bd113c19ed2bf3": "bounded adjacent word pairs for adopter Ruff B905",
 	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",

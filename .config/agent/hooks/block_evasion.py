@@ -689,6 +689,7 @@ class CommandList:
 
     @staticmethod
     def long_file_option(name, words):
+        """Return the message file flag accepted by this gh subcommand."""
         if name != "gh" or any(bare(arg) == "--" for arg in words):
             return ""
         after = command_word(words)[1] + 1
