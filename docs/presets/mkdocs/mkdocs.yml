@@ -37,9 +37,9 @@ theme:
         icon: material/weather-sunny
         name: Switch to light mode
   features:
+    # Heading tracking can leave the previous page's fragment in the URL after an instant page change.
     - navigation.instant
     - navigation.instant.prefetch
-    - navigation.tracking
     - navigation.tabs
     - navigation.sections
     - navigation.top
