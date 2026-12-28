@@ -208,8 +208,8 @@ func (p sharedPreset) answered(value, matcher string) bool {
 	return off
 }
 
-// disables reports whether the packageRules of the preset turn updates of value off. Only a plain rule does: matcher,
-// enabled false and at most a description. A later rule that may apply to value takes that back. The preset's own
+// disables reports whether the packageRules of the preset turn updates of value off. Plain rules require a matcher and
+// enabled false. They may also carry a description and the engine age. A later rule that may apply to value takes that back. The preset's own
 // extends is not read: Renovate resolves it first, and it takes lower precedence than the settings of the file
 // (docs.renovatebot.com/config-overview/).
 func (p sharedPreset) disables(value, matcher string) bool {

@@ -249,3 +249,21 @@ func TestRenovateEnginePreviousAgeAudit(t *testing.T) {
 	line, err := AuditRenovateEngineBumps(t.Context(), root, buildid.Identity{})
 	checkRepositoryVerdict(t, line, err, false, "renovate-engine-bumps")
 }
+
+// TestRenovateEngineSplitCoverage refreshes owned rules even when a separate selector fills every gap.
+func TestRenovateEngineSplitCoverage(t *testing.T) {
+	const extra = `{"matchPackageNames":["tekmora/praetor","tekmora/praetor/**"],"minimumReleaseAge":"7 days","enabled":false}`
+	for _, entry := range earlierEntries(t) {
+		if entry.entry != engineEntryName {
+			continue
+		}
+		t.Run(entry.name, func(t *testing.T) {
+			input := `{"packageRules":[` + entry.written + "," + extra + `]}`
+			want := `{"packageRules":[` + writtenEngineEntry + "," + extra + `]}`
+			got, changed, err := mergeRenovateEngineRule(t.Context(), []byte(input))
+			if err != nil || !changed || !clientjson.SameValue(got, []byte(want)) {
+				t.Fatalf("owned entry not refreshed or adopter selector changed: %s (%v)", got, err)
+			}
+		})
+	}
+}

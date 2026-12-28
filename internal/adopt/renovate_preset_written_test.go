@@ -103,8 +103,18 @@ func TestSharedPresetEarlierTexts(t *testing.T) {
 // release's text is rewritten as without the preset.
 func TestSharedPresetEarlierTextsRefreshed(t *testing.T) {
 	texts := earlierEntries(t)
-	head, engine := texts[0].written, texts[2].written
-	document := presetAdopter([]string{engine}, []string{head})
+	for _, entry := range texts {
+		if entry.entry == engineEntryName {
+			t.Run(entry.name, func(t *testing.T) {
+				checkPresetRefresh(t, presetAdopter([]string{entry.written}, []string{texts[0].written}))
+			})
+		}
+	}
+}
+
+// checkPresetRefresh checks both absent entries and an unavailable preset.
+func checkPresetRefresh(t *testing.T, document string) {
+	t.Helper()
 	for _, tc := range []struct {
 		name, body string
 		status     int

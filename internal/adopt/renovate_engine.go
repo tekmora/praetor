@@ -202,16 +202,16 @@ func engineRuleWithAge(names []string, age string) (jsontext.Value, error) {
 	return raw, nil
 }
 
-// refreshPreviousEngineRule limits migration to the exact previous generated entry.
+// refreshPreviousEngineRule limits migration to entries produced by earlier releases.
 func refreshPreviousEngineRule(rules []jsontext.Value, found int, refresh bool) (bool, error) {
 	if !refresh || found < 0 {
 		return false, nil
 	}
-	previous, err := engineRuleWithAge(renovateEngineNames(), "")
+	previous, err := formerEngineRules()
 	if err != nil {
 		return false, err
 	}
-	return clientjson.SameValue(rules[found], previous), nil
+	return sameAsOneOf(previous...)(rules[found]), nil
 }
 
 // withRenovateEngineRule appends or updates the packageRule entry that disables engine package updates.
@@ -246,6 +246,11 @@ func withRenovateEngineRule(rules []jsontext.Value, refresh bool) ([]jsontext.Va
 	return append(next, raw), true, nil
 }
 
+// isEngineAgeMember recognizes the engine age only on a package selector.
+func isEngineAgeMember(rule jsontext.Value, matcher, name string) bool {
+	return matcher == "matchPackageNames" && name == "minimumReleaseAge" && entryMember(rule, name) == renovateEngineMinimumAge
+}
+
 // renovateDisablingPatterns counts only an unconditional exclusion for the requested matcher.
 func renovateDisablingPatterns(rule jsontext.Value, matcher string) ([]string, bool) {
 	object, _ := decodeRenovateRule(rule)
@@ -254,7 +259,7 @@ func renovateDisablingPatterns(rule jsontext.Value, matcher string) ([]string, b
 	}
 	for i := 0; i < len(object) && i < maxRenovatePatterns; i++ {
 		name := object[i].Name
-		if matcher == "matchPackageNames" && name == "minimumReleaseAge" && entryMember(rule, name) == renovateEngineMinimumAge {
+		if isEngineAgeMember(rule, matcher, name) {
 			continue
 		}
 		if !renovateEquivalentMembers[name] && name != matcher {
