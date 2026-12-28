@@ -56,8 +56,8 @@ theme:
         icon: material/brightness-7
         name: Switch to dark mode
   features:
+    # Heading tracking can leave the previous page's fragment in the URL after an instant page change.
     - navigation.instant
-    - navigation.tracking
     - navigation.tabs
     - navigation.sections
     - navigation.indexes
