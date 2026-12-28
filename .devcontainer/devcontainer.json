@@ -25,10 +25,10 @@
         "builderImage": "docker.io/library/golang@sha256:eb61c3873c97416fff0116553fff65d67a3549f72e11d9758849a689cdd8b523",
         "baseImage": "mcr.microsoft.com/devcontainers/base@sha256:91eff046d5c12318fc98e59258982b87ba896c467427ed8b5dab5a02107a5db7",
         "golangciLintVersion": "v2.15.0",
-        "sourceSHA256": "sha256:2f7d25bdf1f411f160770010c5b54548b88accaeafd6f4aedd826ce752b80b11",
-        "archiveSHA256": "sha256:e83380d38268a8c38ae4a487e8b5dc6ba1a15de88add4993a42744dbe4cfcb63",
+        "sourceSHA256": "sha256:9a1d94994b5f944768ec987dba09d18a08b95e9e977659c9d80b14737e2371f3",
+        "archiveSHA256": "sha256:de3c2e3a305a5c27cb062a52efe986391df75cab68ef543e7946fe8aaebddf0e",
         "archiveParts": 9,
-        "dockerfileSHA256": "sha256:ff3aa34990d0bebfb2f6c0ec457d4eb1ea9465cad589d52b182b3883be85bd5f"
+        "dockerfileSHA256": "sha256:12ecdb94e2192a3605d1c4576a7f758c36cbbcd17b37659ac4ee555b9ac4e7c6"
       }
     },
     "vscode": {
