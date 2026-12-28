@@ -1093,6 +1093,29 @@ class CheckpointTests(unittest.TestCase):
             {str(owned.resolve()), str(other.resolve())},
         )
 
+    def test_retry_rejects_replaced_owner_of_hardlink(self):
+        """A hard link in a replacement worktree keeps the file identity but changes ownership."""
+        tree = self.add_linked_worktree()
+        replacement = self.add_linked_worktree("checkpoint/replacement")
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        target = tree / "shared"
+        target.write_text("shared content")
+        try:
+            (replacement / target.name).hardlink_to(target)
+        except OSError as error:
+            self.skipTest(str(error))
+        with (
+            patched("common", "_touched_paths", side_effect=common.HookError),
+            self.assertRaises(common.HookError),
+        ):
+            self.record_tool("hardlink", target)
+        git(self.root, "worktree", "move", str(tree), str(moved))
+        git(self.root, "worktree", "move", str(replacement), str(tree))
+        self.assertTrue(target.samefile(moved / target.name))
+        self.record_tool("hardlink", target)
+        self.assert_recorder_did_not_end("hardlink")
+
     def test_retry_refuses_retargeted_path(self):
         """The same path string can point to another worktree after a failure."""
         owned, other = self.add_linked_worktree(), self.add_linked_worktree(

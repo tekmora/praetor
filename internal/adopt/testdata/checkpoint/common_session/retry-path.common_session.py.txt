@@ -404,7 +404,12 @@ def _retry_marker(marks, payload, root, touched=None):
     try:
         # A retry cannot prove the identity of a deleted or retargeted path.
         resolved = Path(target).resolve(strict=True)
-        info = resolved.stat()
+        # A file can be hard-linked into another checkout at the old location.
+        # Discovery may have failed before finding its owning directory.
+        identity = []
+        for path in (resolved, *resolved.parents):
+            info = path.stat()
+            identity.append((info.st_dev, info.st_ino))
     except (OSError, RuntimeError, ValueError):
         return None
     # A tool string can also name an unrelated prefix before a space.
@@ -412,8 +417,7 @@ def _retry_marker(marks, payload, root, touched=None):
         resolved.is_relative_to(tree) for tree in touched
     ):
         return None
-    identity = (str(resolved), info.st_dev, info.st_ino)
-    proof = [str(root), name, data, identity, SESSION_INPUT_LIMIT]
+    proof = [str(root), name, data, str(resolved), identity, SESSION_INPUT_LIMIT]
     digest = hashlib.sha256(json.dumps(proof).encode()).hexdigest()
     return marks / f"{PENDING_PREFIX}retry-{digest}"
 

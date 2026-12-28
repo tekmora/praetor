@@ -117,8 +117,10 @@ and finishing the list write. Another recorder can never clear that live file.
 A failed observation can leave a retry marker. A successful retry clears it in two cases.
 
 - If discovery failed on a single absolute `path` or `file_path`, the retry must identify
-  the same tool input, checkout, resolved target, device and inode under the same listing
-  limit. The resolved target must be inside a linked worktree marked by the retry.
+  the same tool input, checkout and resolved target under the same listing limit.
+  The device and inode must match for the target and each parent directory. A hard
+  link in a replacement checkout cannot establish ownership of the original.
+  The resolved target must be inside a linked worktree marked by the retry.
   A different worktree with a matching text prefix does not qualify.
 - If discovery succeeded but marking or cleanup failed, a later observation must
   mark the entire same set of worktrees. Paths, devices and inodes must match.

@@ -406,10 +406,22 @@ func finishQuotedShellWord(value string, end int, decoded string) (shellWord, in
 // plainHereDoc accepts a single cat command with an optional stderr redirect.
 // A pipeline or another command on this line could change or add output.
 func plainHereDoc(before, after string) bool {
-	switch strings.TrimSpace(before) {
-	case "cat", "cat >&2", "cat 1>&2":
-		rest := strings.TrimSpace(after)
-		return rest == "" || rest == ">&2" || rest == "1>&2" || strings.HasPrefix(rest, "#")
+	args, cat := strings.CutPrefix(before, "cat")
+	if !cat || strings.HasPrefix(args, "1") {
+		return false
+	}
+	suffix, _, comment := strings.Cut(after, "#")
+	if comment && !strings.HasSuffix(suffix, " ") && !strings.HasSuffix(suffix, "\t") {
+		return false
+	}
+	return onlyStderrRedirect(args) && onlyStderrRedirect(suffix)
+}
+
+// onlyStderrRedirect accepts no operands beyond a literal stdout-to-stderr redirect.
+func onlyStderrRedirect(text string) bool {
+	switch strings.Trim(text, " \t") {
+	case "", ">&2", "1>&2":
+		return true
 	}
 	return false
 }

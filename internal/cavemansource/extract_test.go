@@ -1637,6 +1637,8 @@ func TestExtractShellDeclarationBounds(t *testing.T) {
 		"cat << -''\n\n-\n",
 		"cat <<''; echo 'first'\n\necho 'second'\n",
 		"echo 'first'; cat <<''\n\necho 'second'\n",
+		"cat <<'' >&2#suffix\n\n",
+		"cat <<'' >&2 ; echo other # diagnostic\n\n",
 		"cat <<'' | printf 'first'\n\n",
 		"cat <<'' <<EOF\n\nhello\nEOF\n",
 	} {
@@ -1647,6 +1649,9 @@ func TestExtractShellDeclarationBounds(t *testing.T) {
 	for _, script := range []string{
 		"# comment " + "\\" + "\ncat <<EOF\n\tword\nEOF\n",
 		": # inline " + "\\" + "\ncat <<''\n\tword\n\n",
+		"cat <<EOF >&2 # diagnostic\n\tword\nEOF\n",
+		"cat <<'' 1>&2\t# diagnostic\n\tword\n\n",
+		"cat\t>&2 <<'' # diagnostic\n\tword\n\n",
 		"cat << -END\n\tword\n-END\n",
 		"cat << '' # operator comment\n\tword\n\n",
 	} {
