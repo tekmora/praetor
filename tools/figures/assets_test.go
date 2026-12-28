@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -448,6 +450,71 @@ func TestDirectoriesMatchTheChecks(t *testing.T) {
 		if !slices.Contains(lines, want) {
 			t.Fatalf("checks.mjs does not declare %q", want)
 		}
+	}
+}
+
+// Decode only theme.features so the preset's !ENV site_url needs no environment lookup.
+func mkDocsNavigation(t *testing.T, data []byte) (instant, tracking bool) {
+	t.Helper()
+	var config struct {
+		Theme struct {
+			Features []string `yaml:"features"`
+		} `yaml:"theme"`
+	}
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		t.Fatalf("parse MkDocs configuration: %v", err)
+	}
+	features := config.Theme.Features
+	return slices.Contains(features, "navigation.instant"), slices.Contains(features, "navigation.tracking")
+}
+
+func TestMkDocsNavigation(t *testing.T) {
+	for _, rel := range []string{"mkdocs.yml", "docs/presets/mkdocs/mkdocs.yml"} {
+		t.Run(rel, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			instant, tracking := mkDocsNavigation(t, data)
+			if !instant {
+				t.Error("theme.features must include navigation.instant")
+			}
+			if tracking {
+				t.Error("theme.features must omit navigation.tracking")
+			}
+		})
+	}
+}
+
+func TestMkDocsNavigationNegativeAndBoundary(t *testing.T) {
+	const misplaced = `extra:
+  features:
+    - navigation.instant
+theme:
+  features:
+    - navigation.instant.prefetch
+`
+	if instant, _ := mkDocsNavigation(t, []byte(misplaced)); instant {
+		t.Error("navigation.instant under extra enabled instant navigation")
+	}
+
+	const anchored = `theme:
+  features:
+    - navigation.instant
+    - &tracking navigation.tracking
+`
+	if instant, tracking := mkDocsNavigation(t, []byte(anchored)); !instant || !tracking {
+		t.Errorf("anchored tracking: instant=%t tracking=%t, want both enabled", instant, tracking)
+	}
+
+	const quoted = `theme:
+  features:
+    # navigation.instant
+    - navigation.instant.prefetch
+    - "navigation.tracking"
+`
+	if instant, tracking := mkDocsNavigation(t, []byte(quoted)); instant || !tracking {
+		t.Errorf("prefetch and quoted tracking: instant=%t tracking=%t, want only tracking", instant, tracking)
 	}
 }
 

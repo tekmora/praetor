@@ -58,25 +58,6 @@ const mermaidCount = (text) => fences(text, 'mermaid').length;
 // Configuration
 // ---------------------------------------------------------------------------------------------
 
-// Neither the preset's site_url comment nor navigation.instant.prefetch enables navigation.instant.
-function navigationFeatures(config) {
-  const entry = /^ +-[ \t]+['"]?(navigation\.[\w.]+)['"]?[ \t]*(?:#.*)?$/gm;
-  return Array.from(config.matchAll(entry), (match) => match[1]);
-}
-
-for (const path of ['mkdocs.yml', 'docs/presets/mkdocs/mkdocs.yml']) {
-  test(`${path} enables instant navigation without automatic heading tracking`, () => {
-    const features = navigationFeatures(readFileSync(join(ROOT, path), 'utf8'));
-    assert.ok(features.includes('navigation.instant'));
-    assert.ok(!features.includes('navigation.tracking'));
-  });
-}
-
-test('the navigation check detects tracking and distinguishes prefetch from instant navigation', () => {
-  const config = 'theme:\n  features:\n    # navigation.instant\n    - navigation.instant.prefetch\n    - "navigation.tracking"\n';
-  assert.deepEqual(navigationFeatures(config), ['navigation.instant.prefetch', 'navigation.tracking']);
-});
-
 test('the root site and the MkDocs preset enable figures only; neither declares the mermaid fence', () => {
   const site = readFileSync(join(ROOT, 'mkdocs.yml'), 'utf8');
   const preset = readFileSync(join(ROOT, 'docs/presets/mkdocs/mkdocs.yml'), 'utf8');
