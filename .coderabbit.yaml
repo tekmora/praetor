@@ -5,6 +5,7 @@ reviews:
     drafts: true
     base_branches:
       - .*
+  high_level_summary_in_walkthrough: true
   path_instructions:
     - path: "**"
       instructions: |-

@@ -32,6 +32,7 @@ func assertCodeRabbitCIEvidence(t *testing.T, text string) {
 	t.Helper()
 	var got struct {
 		Reviews struct {
+			Walkthrough  *bool `yaml:"high_level_summary_in_walkthrough"`
 			Instructions []struct {
 				Path         string `yaml:"path"`
 				Instructions string `yaml:"instructions"`
@@ -40,6 +41,9 @@ func assertCodeRabbitCIEvidence(t *testing.T, text string) {
 	}
 	if err := util.DecodeYAMLDocument([]byte(text), &got, util.YAMLDocumentOptions{}); err != nil {
 		t.Fatal(err)
+	}
+	if got.Reviews.Walkthrough == nil || !*got.Reviews.Walkthrough {
+		t.Error("summary still edits the PR description")
 	}
 	for _, entry := range got.Reviews.Instructions {
 		if entry.Path != "**" {
@@ -88,7 +92,7 @@ func TestCodeRabbitCIEvidenceManaged(t *testing.T) {
 
 // TestCodeRabbitCIEvidenceKeepsUserGlobal checks existing global guidance remains byte-identical.
 func TestCodeRabbitCIEvidenceKeepsUserGlobal(t *testing.T) {
-	const initial = "reviews:\n  auto_review: {drafts: true, base_branches: [.*]}\n  path_instructions:\n    - path: '**' # user-owned global\n      instructions: 'Use our custom CI policy.' # keep wording\n"
+	const initial = "reviews:\n  high_level_summary_in_walkthrough: false # explicit\n  auto_review: {drafts: true, base_branches: [.*]}\n  path_instructions:\n    - path: '**' # user-owned global\n      instructions: 'Use our custom CI policy.' # keep wording\n"
 	got, err := mergeCodeRabbit(t.Context(), []byte(initial))
 	if err != nil || string(got) != initial {
 		t.Fatalf("user global instruction changed: %s, %v", got, err)
@@ -135,7 +139,7 @@ func TestCodeRabbitCIEvidenceInstructionLimit(t *testing.T) {
 
 // codeRabbitUserPolicy supplies already-managed defaults around user-owned global guidance.
 func codeRabbitUserPolicy(field string) string {
-	return "reviews:\n  auto_review: {drafts: true, base_branches: [.*]}\n  path_instructions:\n    - path: '**'\n      " + field + "\n"
+	return "reviews:\n  high_level_summary_in_walkthrough: true\n  auto_review: {drafts: true, base_branches: [.*]}\n  path_instructions:\n    - path: '**'\n      " + field + "\n"
 }
 
 // TestCodeRabbitCIEvidenceRefusesMalformed checks that unsafe policy never gets replaced.
@@ -259,7 +263,7 @@ func assertCodeRabbitSettings(t *testing.T, repo, initial, got string) {
 	}
 	want := strings.Replace(initial, "drafts: false", "drafts: true", 1)
 	want = strings.Replace(want, "['release/.*']", "['release/.*', .*]", 1)
-	instructions := codeRabbitConfig[strings.Index(codeRabbitConfig, "  path_instructions:"):]
+	instructions := codeRabbitConfig[strings.Index(codeRabbitConfig, "  high_level_summary_in_walkthrough:"):]
 	want = strings.Replace(want, "\nchat:", "\n"+instructions+"chat:", 1)
 	if got != want {
 		t.Fatalf("unrelated text changed:\n%s\nwant:\n%s", got, want)

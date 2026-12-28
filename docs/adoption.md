@@ -816,7 +816,7 @@ writes any (`TestAdoptionScaffoldTable_MatchesTheStepChain` in
 | `formatter-ignore` | `.prettierignore` entries for the files adoption writes and compares, where Prettier runs ([formatter protection](#formatter-protection)) |
 | `renovate-ignore` | the managed-file and engine-update suppression rules, plus the workflow engine pin custom manager, in an existing Renovate configuration; none is created |
 | `actionlint-labels` | `.github/actionlint.yaml` runner labels |
-| `coderabbit` | `.coderabbit.yaml`: `reviews.auto_review.drafts`, `reviews.auto_review.base_branches` and a catch-all `reviews.path_instructions` entry |
+| `coderabbit` | `.coderabbit.yaml`: `reviews.auto_review.drafts`, `reviews.auto_review.base_branches`, `reviews.high_level_summary_in_walkthrough` and a catch-all `reviews.path_instructions` entry |
 | `contributing` | `CONTRIBUTING.md` |
 | `pull-request-template` | `.github/pull_request_template.md` |
 | `security-policy` | `SECURITY.md` |
@@ -835,7 +835,7 @@ writes any (`TestAdoptionScaffoldTable_MatchesTheStepChain` in
 The `asdecided` step and its export and pin-check commands are described in
 [Decision recall](guides/decision-recall.md).
 
-The `coderabbit` step manages three keys in `.coderabbit.yaml`: it sets
+The `coderabbit` step manages four keys in `.coderabbit.yaml`. It sets
 `reviews.auto_review.drafts: true` and adds `.*` to `reviews.auto_review.base_branches`
 so draft pull requests and stacked branches come into the scope of automatic review. Both
 keys widen that scope only: adoption leaves `reviews.auto_review.enabled` as the file sets it,
@@ -846,7 +846,14 @@ apply to draft and stacked pull requests (CodeRabbit configuration schema v2,
 <https://coderabbit.ai/integrations/schema.v2.json>). An absent file gets a
 YAML language server comment pointing to the CodeRabbit v2 schema. An existing file keeps its
 other keys, comments and base-branch patterns; an unchanged rerun leaves its bytes intact.
-The third key, `reviews.path_instructions`, gets one entry with the path `**`. Its
+
+Unless the repository already sets `reviews.high_level_summary_in_walkthrough`,
+adoption sets it to `true`. CodeRabbit then posts its [summary in the walkthrough
+comment](https://docs.coderabbit.ai/pr-reviews/summaries) so a summary refresh
+does not trigger CI for a pull request description edit. An explicit `false`
+keeps the summary in the description (`TestCodeRabbitSummaryPlacement`).
+
+The `reviews.path_instructions` list gets one entry with the path `**`. Its
 instructions tell CodeRabbit that a green run of the CI job whose step runs `make verify-all`
 on the pull request head answers a request to run that target only when that step ran and
 passed (a run that skipped the step is no evidence), and that the turn-end rules in
