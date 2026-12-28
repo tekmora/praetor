@@ -1,0 +1,2 @@
+type: fixed
+title: 'The agent command guard, the batch-scope bridge and the checkpoint adapter accept a passing job under every Lefthook 2 release. Lefthook 2.3.0 began to indent job output by two spaces, so each allowed tool call was refused and no checkpoint or state result was found'

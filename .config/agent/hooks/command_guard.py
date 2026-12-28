@@ -22,6 +22,7 @@ from common import (
 MAX_INPUT = 1024 * 1024
 MAX_DIAGNOSTIC = 4096
 PASSED = b"PRAETOR_COMMAND_POLICY_OK"
+BLANKS = b" \t"
 # Every client registers this guard with a 15 s timeout (.claude/settings.json,
 # .gemini/settings.json, .codex/hooks.json) and lets the call through once it passes (see
 # HookBudget). The checkout lookup and the shared job share GUARD_BUDGET; a step that overruns
@@ -41,6 +42,18 @@ def payload_cwd(payload: bytes):
     except (RecursionError, UnicodeDecodeError, ValueError):
         return None
     return value.get("cwd") if isinstance(value, dict) else None
+
+
+def marker_rows(output: bytes, marker: bytes) -> list[bytes]:
+    """Return what follows ``marker`` on each line of job output that starts with it.
+
+    Every adapter finds its marker here. The blanks around a line are set aside, nothing else:
+    lefthook 2.3.0 began to indent each line of job output by two spaces
+    (``internal/logger/indent_writer.go``), earlier 2.x releases print it as the job wrote it.
+    Only a line feed ends a line: a file name in the output may hold a bare carriage return.
+    """
+    lines = (line.removesuffix(b"\r").strip(BLANKS) for line in output.split(b"\n"))
+    return [line[len(marker):] for line in lines if line.startswith(marker)]
 
 
 def overrun() -> int:
@@ -63,7 +76,7 @@ def check_job(payload: bytes, job: str, marker: bytes) -> int:
 
 
 def run_job(payload: bytes, job: str, marker: bytes, budget: HookBudget) -> int:
-    """Run the shared job in the session's checkout; exit 2 unless it printed ``marker``."""
+    """Run the shared job in the session's checkout; exit 2 unless a line of it is ``marker``."""
     try:
         require_tool("lefthook")
     except HookError as error:
@@ -79,7 +92,7 @@ def run_job(payload: bytes, job: str, marker: bytes, budget: HookBudget) -> int:
             )
             output.seek(0)
             diagnostic = output.read(MAX_DIAGNOSTIC)
-            if result.returncode or marker not in diagnostic.splitlines():
+            if result.returncode or b"" not in marker_rows(diagnostic, marker):
                 sys.stderr.write("Praetor: shared hook policy rejected this tool call.\n"
                                  + diagnostic.decode(errors="replace"))
                 return 2

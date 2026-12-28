@@ -3,7 +3,9 @@
 Missing tools fail closed with their names and restore advice. The native hook adapters report `lefthook not found on PATH` and suggest `go -C <repo>/tools/lefthook install github.com/evilmartians/lefthook/v2`, followed by `lefthook version` for read-back. The security gate reports missing `govulncheck` or `gosec` with an install through `tools/go` where `tools/go/go.mod` declares the tool, to be run in the directory the gate ran in, and otherwise with `go install <package>@<version>` at the version Praetor pins, which works in any folder (`flavor.GovulnInstallGuide`, `flavor.GosecInstallGuide`, `TestScannerInstallHints_Positive_RunInAnEmptyFolder`). These commands select the repository's versions or the engine's pins; `scripts/test_checkpoint_hooks.py` and `TestRequireScannerRestore_3D` in `internal/gating/gating_test.go` cover the diagnostics.
 
 Install Lefthook 2.1.14 or newer, then run `make hooks` and `make hooks-check`.
-The configuration is tested with 2.1.14. Python 3.10 or newer, GNU Make, Git, a POSIX `sh`
+The configuration is tested with 2.1.14. Lefthook 2.3.0 and newer indent job output by two
+spaces; the native agent adapters find their markers in either layout (`JobMarkers` in
+`.config/lefthook/scripts/test_hooks.py`). Python 3.10 or newer, GNU Make, Git, a POSIX `sh`
 and the repository Go version are required. The hooks find the interpreter and `make`
 themselves, from fixed names, and prove each before they run it
 ([the interpreter the hooks run](#the-interpreter-the-hooks-run),
@@ -1081,10 +1083,17 @@ with Lefthook 2.1.12 on the same inputs, before and after the policy:
 
 None of these runs prints an escape sequence after the change. The markers the native adapters
 read (`PRAETOR_COMMAND_POLICY_OK`, `PRAETOR_CHECKPOINT_SCOPE_OK`,
-`PRAETOR_CHECKPOINT_RESULT=`, `PRAETOR_STATE_RESULT=`) are job output, so they are
-printed exactly as before. `test_hook_output_is_job_output_and_failures_only` in
+`PRAETOR_CHECKPOINT_RESULT=`, `PRAETOR_STATE_RESULT=`) are job output, so the output
+policy leaves them in place. `test_hook_output_is_job_output_and_failures_only` in
 `.config/lefthook/scripts/test_hooks.py` pins both halves: a pass prints only its
 marker, and a blocked command still prints its reason and the failed job's name.
+
+Lefthook 2.3.0 and newer indent every line of job output by two spaces
+([`indent_writer.go`](https://github.com/evilmartians/lefthook/blob/v2.3.0/internal/logger/indent_writer.go)).
+The adapters therefore set aside the blanks around a line, and nothing else, before they
+compare it (`marker_rows` in `.config/agent/hooks/command_guard.py`). A marker inside other
+text, the marker of another job and a marker from a job that failed are refused
+(`JobMarkers` in the same test file).
 
 The diagnostics these scripts print are agent text, so `.config/lefthook/scripts`
 and `.config/agent/hooks` are `register.sources` inputs in `.standards.yaml`. A

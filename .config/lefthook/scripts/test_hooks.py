@@ -304,6 +304,16 @@ PRAETORCTL = "bin/praetorctl" + (".exe" if os.name == "nt" else "")
 # `commandWindows` override, and the test runs it through cmd.exe as Codex does (#209).
 
 
+def load_adapter(name):
+    """Load one native adapter from .config/agent/hooks under a name of its own."""
+    folder = ROOT / ".config/agent/hooks"
+    spec = importlib.util.spec_from_file_location("tested_" + name, folder / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.object(sys, "path", [str(folder), *sys.path]):
+        spec.loader.exec_module(module)
+    return module
+
+
 def codex_command(action):
     """The process Codex's hook runner starts for one registered action on this host.
 
@@ -4821,12 +4831,8 @@ class ScopeAndGuard(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
 
     def load_codex_adapter(self):
-        path = GUARD.with_name("codex_pre_tool.py")
-        spec = importlib.util.spec_from_file_location("tested_codex_pre_tool", path)
-        module = importlib.util.module_from_spec(spec)
-        with mock.patch.object(sys, "path", [str(GUARD.parent), *sys.path]):
-            spec.loader.exec_module(module)
-        return module
+        """Load the Codex entry point, which imports the guard it forwards to."""
+        return load_adapter("codex_pre_tool")
 
     def test_codex_adapter_fails_closed_when_guard_is_unavailable(self):
         adapter = self.load_codex_adapter()
@@ -7462,6 +7468,135 @@ class HookStop(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2 * grace + 1)
             self.assertTrue((Path(temp) / "ready").exists())
             self.assertEqual(stop.call_args.args[0].returncode, -signal.SIGKILL)
+
+
+# Job output of a passing job as lefthook printed it under .config/lefthook/praetor.yml, measured
+# with 2.2.2 and 2.3.3. 2.3.0 began to indent it by two spaces.
+JOB_LAYOUTS = {
+    "2.2.2": lambda lines: "".join(f"{line}\n" for line in lines) + "\n",
+    "2.3.3": lambda lines: "\n" + "".join(f"  {line}\n" for line in lines) + "  \n",
+}
+# The line each reader's own job prints when it passes.
+JOB_MARKS = {
+    "command policy": "PRAETOR_COMMAND_POLICY_OK",
+    "batch scope": "PRAETOR_CHECKPOINT_SCOPE_OK",
+    "state": 'PRAETOR_STATE_RESULT={"schema_version":1,"verified":true}',
+    "checkpoint": 'PRAETOR_CHECKPOINT_RESULT={"schema_version":1,"enabled":false,"due":false,"actions":[]}',
+}
+
+
+class JobMarkers(unittest.TestCase):
+    """Every native adapter finds its marker in the job output of any lefthook 2 release."""
+
+    def stand_in(self):
+        """Put a lefthook on PATH that prints the file `out` beside it and exits with `rc`."""
+        temp = tempfile.TemporaryDirectory(prefix="praetor-marker-")
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        stub = folder / "lefthook"
+        stub.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                        "here = Path(__file__).resolve().parent\n"
+                        "sys.stdout.buffer.write((here / 'out').read_bytes())\n"
+                        "sys.exit(int((here / 'rc').read_text()))\n", newline="\n")
+        stub.chmod(0o755)
+        patched = mock.patch.dict(os.environ, {"PATH": str(folder)})
+        patched.start()
+        self.addCleanup(patched.stop)
+        return folder
+
+    def readers(self):
+        """Return, per reader, a call that says whether the adapter accepted its job's output."""
+        scope, state = load_adapter("checkpoint_scope"), load_adapter("checkpoint")
+        guard = sys.modules[scope.check_job.__module__]
+
+        def batch_scope():
+            """Run the bridge's own entry point, which names the scope job and its marker."""
+            with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}"))):
+                return scope.main() == 0
+
+        def reported(call):
+            """Turn the checkpoint adapter's refusal, an exception, into False."""
+            try:
+                call()
+            except (HookError, ValueError):
+                return False
+            return True
+
+        return {
+            "command policy": lambda: guard.check(b"{}") == 0,
+            "batch scope": batch_scope,
+            "state": lambda: reported(lambda: state.verify_state(ROOT)),
+            "checkpoint": lambda: reported(lambda: state.checkpoint("tool", ROOT)),
+        }
+
+    def accepted(self, folder, read, output, status=0):
+        """Run one reader against a job that prints ``output`` and exits ``status``."""
+        (folder / "out").write_bytes(output if isinstance(output, bytes) else output.encode())
+        (folder / "rc").write_text(str(status))
+        with contextlib.redirect_stderr(io.StringIO()):
+            return read()
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable stub; Windows has no shebang execution")
+    def test_every_reader_accepts_its_marker_in_both_layouts(self):
+        """Positive: a passing job's marker is found with and without the indentation."""
+        folder, readers = self.stand_in(), self.readers()
+        for release, layout in JOB_LAYOUTS.items():
+            for name, read in readers.items():
+                with self.subTest(release=release, reader=name):
+                    self.assertTrue(self.accepted(folder, read, layout([JOB_MARKS[name]])))
+                    self.assertTrue(self.accepted(folder, read, layout(["noise", JOB_MARKS[name]])))
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable stub; Windows has no shebang execution")
+    def test_every_reader_refuses_a_foreign_marker_text_and_exit_status(self):
+        """Negative: other text, another job's marker or a failed job never pass."""
+        folder, readers = self.stand_in(), self.readers()
+        for release, layout in JOB_LAYOUTS.items():
+            for name, read in readers.items():
+                own = JOB_MARKS[name]
+                refused = {
+                    "no output": ("", 0),
+                    "no marker": (layout(["skipped job exited zero"]), 0),
+                    "text before the marker": (layout(["echo " + own]), 0),
+                    "text after the marker": (layout([own + " (skipped)"]), 0),
+                    "marker of other jobs": (layout([line for key, line in JOB_MARKS.items() if key != name]), 0),
+                    "failed job": (layout([own]), 1),
+                }
+                for case, (output, status) in refused.items():
+                    with self.subTest(release=release, reader=name, case=case):
+                        self.assertFalse(self.accepted(folder, read, output, status))
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable stub; Windows has no shebang execution")
+    def test_only_blanks_around_a_marker_are_set_aside(self):
+        """Boundary: spaces and tabs are set aside, every other character is text."""
+        folder, readers = self.stand_in(), self.readers()
+        for name, read in readers.items():
+            own = JOB_MARKS[name]
+            with self.subTest(reader=name):
+                self.assertTrue(self.accepted(folder, read, f" \t {own} \t\r\n"))
+                for other in ("\f", "\v", "\u00a0", "> ", "\x1b[0m", "a\r  ", "\r"):
+                    self.assertFalse(self.accepted(folder, read, other + own + "\n"), repr(other))
+                self.assertFalse(self.accepted(folder, read, own + "\r b\n"))
+        for name in ("state", "checkpoint"):
+            with self.subTest(reader=name, case="two results"):
+                twice = f"{JOB_MARKS[name]}\n  {JOB_MARKS[name]}\n"
+                self.assertFalse(self.accepted(folder, readers[name], twice))
+            marker, result = JOB_MARKS[name].split("{", 1)
+            for encoding in ("utf-8-sig", "utf-16", "utf-32"):
+                with self.subTest(reader=name, case=encoding):
+                    odd = marker.encode() + ("{" + result).encode(encoding) + b"\n"
+                    self.assertFalse(self.accepted(folder, readers[name], odd))
+            with self.subTest(reader=name, case="other bytes beside the result"):
+                self.assertFalse(self.accepted(folder, readers[name], b"\xff\n" + JOB_MARKS[name].encode() + b"\n"))
+
+    def test_marker_rows_returns_what_follows_the_marker(self):
+        """The one reader, without a process, so it is judged on every platform."""
+        rows = sys.modules[load_adapter("checkpoint_scope").check_job.__module__].marker_rows
+        self.assertEqual(rows(b"  M=1 \nM=2\r\n\tM\n", b"M="), [b"1", b"2"])
+        self.assertEqual(rows(b"  M \n", b"M"), [b""])
+        self.assertEqual(rows(b"x M\n  Mx\n", b"M"), [b"x"])
+        self.assertEqual(rows(b"x M=1\n\fM=2\n", b"M="), [])
+        self.assertEqual(rows(b"a\r  M \rb\n\rM\n", b"M"), [])
+        self.assertEqual(rows(b"", b"M"), [])
 
 
 if __name__ == "__main__":
