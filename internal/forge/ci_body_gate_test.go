@@ -224,6 +224,9 @@ func TestBodyGateMixedCoverage(t *testing.T) {
 	harness.Name = strings.TrimPrefix(harness.Name, ghworkflow.TextEditName)
 	harness.If = strings.TrimSuffix(harness.If, ghworkflow.TextEditSkip)
 	spec.Jobs["harness"] = harness
+	if !provenDraftStepAggregate(codeCheckJobs(&spec), "verify") {
+		t.Error("text edits on ready pulls cannot change the draft proof")
+	}
 	jobs, err := provenContextJobs(&spec, "tekmora/praetor", calledWorkflows{}, nil)
 	if err != nil || len(jobs["harness"]) == 0 || len(jobs["verify"]) == 0 {
 		t.Fatalf("mixed guards dropped an independent check: %v, %v", jobs, err)

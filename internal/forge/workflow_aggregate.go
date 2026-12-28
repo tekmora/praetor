@@ -61,6 +61,11 @@ func aggregateNeeds(spec *workflowSpec, ids []string, contextsOf func(string, wo
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
 		job := spec.Jobs[ids[i]]
 		proven := provenAggregateNeeds(spec, &job)
+		// Only ready pulls skip text edits. The draft proof needs every
+		// dependency, including those that run on every edit.
+		if job.SkipsTextEdit {
+			proven = slices.DeleteFunc(proven, func(id string) bool { return !spec.Jobs[id].SkipsTextEdit })
+		}
 		if len(proven) == 0 {
 			continue
 		}
@@ -100,9 +105,6 @@ func provenAggregateNeeds(spec *workflowSpec, job *workflowJob) []string {
 	}
 	var covered []string
 	for i := 0; i < len(needs) && i < maxJobsPerFile; i++ {
-		if job.SkipsTextEdit && !spec.Jobs[needs[i]].SkipsTextEdit {
-			continue // the dependency still runs on edits the aggregate skips
-		}
 		if coversNeed(spec, steps, needs, needs[i], guard) {
 			covered = append(covered, needs[i])
 		}
