@@ -677,14 +677,25 @@ func shellLongFileOption(name string, words []string) string {
 	if !ok || !found {
 		return ""
 	}
-	if group == "release" && (action == "create" || action == "edit") {
-		return "--notes-file"
-	}
-	if group == "pr" && (action == "merge" || action == "review") {
-		return "--body-file"
-	}
-	if (group == "pr" || group == "issue") && (action == "create" || action == "edit" || action == "comment") {
-		return "--body-file"
+	return shellMessageFileFlag(group, action)
+}
+
+// shellMessageFileFlag returns the long option offered by this GitHub CLI action.
+func shellMessageFileFlag(group, action string) string {
+	switch group {
+	case "release":
+		if action == "create" || action == "edit" {
+			return "--notes-file"
+		}
+	case "pr":
+		if action == "merge" || action == "review" {
+			return "--body-file"
+		}
+		fallthrough
+	case "issue":
+		if slices.Contains([]string{"create", "edit", "comment"}, action) {
+			return "--body-file"
+		}
 	}
 	return ""
 }

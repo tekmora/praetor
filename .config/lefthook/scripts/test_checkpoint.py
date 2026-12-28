@@ -857,6 +857,7 @@ class CheckpointTests(unittest.TestCase):
         )
 
     def test_retry_refuses_prefix_only_worktree(self):
+        """A sibling's name must not establish ownership through a prefix match."""
         tree = self.add_linked_worktree()
         sibling = tree.with_name(tree.name + " notes")
         sibling.mkdir()
