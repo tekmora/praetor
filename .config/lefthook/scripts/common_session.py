@@ -11,6 +11,7 @@ from pathlib import Path
 
 from common_gitenv import clean_env
 from common_process import run_bounded
+from common_tools import HookError
 
 # One `git rev-parse` per checkout identity: two absolute paths, answered from local metadata.
 # Both calls run inside a native hook's budget (see HookBudget), so each is capped low and
@@ -342,7 +343,7 @@ def _touched_paths(payload, root, budget):
     worktrees = listed_worktrees(root, budget)
     touched = set()
     # The limit bounds what a stop judges, not what a call records. The listing is complete up
-    # to its byte bound, and a call that gave up at the limit left a gap no later call can close.
+    # to its byte bound, and a call that gave up at the limit left a gap in its observation.
     for entry in (*worktrees, *worktrees.unread):
         budget.timeout(SESSION_GIT_TIMEOUT)
         try:
@@ -385,6 +386,58 @@ def _list_marked_worktrees(sessions_dir, record_file, touched):
             time.sleep(LIST_PAUSE)
 
 
+def _retry_marker(marks, payload, root):
+    """Fingerprint a single absolute path. Never persist tool text, nor retry an opaque command."""
+    name, data = _extract_tool_info(payload)
+    if not isinstance(data, dict) or len(data) != 1 or name == "EnterWorktree":
+        return None
+    target = data.get("path", data.get("file_path"))
+    if not isinstance(target, str) or not Path(target).is_absolute():
+        return None
+    try:
+        # A retry cannot prove the identity of a deleted or retargeted path.
+        resolved = Path(target).resolve(strict=True)
+        info = resolved.stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    identity = (str(resolved), info.st_dev, info.st_ino)
+    proof = [str(root), name, data, identity, SESSION_INPUT_LIMIT]
+    digest = hashlib.sha256(json.dumps(proof).encode()).hexdigest()
+    return marks / f"{PENDING_PREFIX}retry-{digest}"
+
+
+def _record_markers(record_file, pending, payload, root, budget):
+    """Only a recorder that has stopped writing can yield its pending marker to an exact retry."""
+    retry = _retry_marker(pending.parent, payload, root)
+    try:
+        touched = _touched_paths(payload, root, budget)
+    except (HookError, OSError, RuntimeError, KeyboardInterrupt):
+        if retry is not None and retry == _retry_marker(pending.parent, payload, root):
+            # Leave the original marker on an I/O failure. Each writer owns a unique live
+            # marker; two failures for the same immutable input can share one retry marker.
+            with contextlib.suppress(OSError):
+                pending.replace(retry)
+        raise
+    # Once discovery succeeded, a complete replay of the same ownership set is enough,
+    # even if the command itself was opaque. Do not retain the command or its output.
+    digest = hashlib.sha256(json.dumps(sorted(touched)).encode()).hexdigest()
+    failed = pending.parent / f"{PENDING_PREFIX}marks-{digest}"
+    try:
+        _mark_worktrees(record_file.parent, record_file, touched)
+    except (HookError, OSError, RuntimeError, KeyboardInterrupt):
+        with contextlib.suppress(OSError):
+            pending.replace(failed)
+        raise
+    failed.unlink(missing_ok=True)
+    if (
+        retry is not None
+        and touched
+        and retry == _retry_marker(pending.parent, payload, root)
+    ):
+        retry.unlink(missing_ok=True)
+    return touched
+
+
 def record_tool_worktrees(payload, root, budget):
     """Record touched paths. An observation that does not end leaves the history unknown."""
     session_id = extract_session_id(payload)
@@ -397,14 +450,13 @@ def record_tool_worktrees(payload, root, budget):
     marks = _marks_of(record_file)
     marks.mkdir(parents=True, exist_ok=True)
     # A killed recorder cannot run an exception handler. Each one names itself before listing,
-    # and removes only its own name, once every worktree it found has its marker and it writes no
+    # and removes its own live name once every worktree it found has its marker and it writes no
     # list any more. Two recorders can overwrite each other's list, so a stop takes the list for
     # complete only while nobody writes it. A list that could not be written leaves no gap: it is
     # a copy of the markers.
     handle, pending = tempfile.mkstemp(prefix=PENDING_PREFIX, dir=marks)
     os.close(handle)
-    touched = _touched_paths(payload, root, budget)
-    _mark_worktrees(sessions_dir, record_file, touched)
+    touched = _record_markers(record_file, Path(pending), payload, root, budget)
     try:
         _list_marked_worktrees(sessions_dir, record_file, touched)
     finally:

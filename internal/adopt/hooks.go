@@ -738,7 +738,7 @@ REDIRECTORS = frozenset("alias coproc exec function hash".split())
 # A document inside a substitution is data only where the substitution is one whole operand of such
 # an option of git or gh. $_ would hand that operand to the next command.
 MESSAGE_OPTION = re.compile(r"-[A-Za-z]*m|--(?:message|body|notes|title)=?")
-FILE_OPTION = re.compile(r"-[A-Za-z]*F")
+FILE_OPTION = re.compile(r"-[A-Za-z]*F|--(?:body-file|notes-file)=?")
 LAST_ARGUMENT = re.compile(r"\$\{?_(?:[^A-Za-z0-9_]|$)")
 # What eval can define or redirect; a variable or substitution hides which.
 DEFINES = re.compile(r"\([ \t]*\)|\balias\b|\bfunction\b|\bexec\b|[$\x60]")
@@ -1030,7 +1030,7 @@ class SimpleCommand:
         # keyword says that a reserved word can still follow: no assignment or redirection yet.
         self.words, self.nested, self.keyword = [], nested, True
         # The substitution the command stands in, and whether it is git or gh that takes messages.
-        self.place = self.sends = None
+        self.place = self.sends = self.file_option = None
 
 
 class CommandList:
@@ -1172,6 +1172,7 @@ class CommandList:
             quote = first - 1
             before, option = self.command[start:quote], MESSAGE_OPTION
         simple = self.all[self.current]
+        attached = bool(before)
         before = before or "".join(simple.words[-1:])
         if not whole or option.fullmatch(before) is None:
             return False
@@ -1179,7 +1180,26 @@ class CommandList:
             words = unwrapped(simple.words)
             name = program(words).lstrip("\\")
             simple.sends = name in ("git", "gh") and reads_data(words)
+            if simple.sends:
+                simple.file_option = self.long_file_option(name, words)
+        if simple.sends and option is FILE_OPTION and before.startswith("--"):
+            option_name = before.removesuffix("=")
+            return (
+                before.endswith("=") == attached and simple.file_option == option_name
+            )
         return simple.sends
+
+    @staticmethod
+    def long_file_option(name, words):
+        """Name the message file option of an explicit receiver."""
+        after = command_word(words)[1] + 1
+        args = words[after:]
+        if name == "gh" and len(args) >= 2:
+            if args[0] in ("pr", "issue") and args[1] in ("create", "edit", "comment"):
+                return "--body-file"
+            if args[0] == "release" and args[1] in ("create", "edit"):
+                return "--notes-file"
+        return ""
 
     def keep(self, text):
         """Add a word from the program on; reserved words in front of it open or close."""
@@ -1261,7 +1281,7 @@ class CommandSpans:
     # The whole delimiter word: bare, escaped at its start, or quoted as one. An opening parenthesis
     # or a process substitution behind it still belongs to the word.
     here_word = re.compile(
-        r"(\\?[-A-Za-z0-9_.]+|'[^\n$\x60'\"\\]+'|\"[^\n$\x60'\"\\]+\")"
+        r"(\\?[-A-Za-z0-9_.]+|'[^\n$\x60'\"\\]*'|\"[^\n$\x60'\"\\]*\")"
         r"(?=[ \t\n;&|)]|[<>](?!\(|\\\r?(?:\n|\Z))|$)"
     )
     # A substitution, a parameter with a plain operand, plain arithmetic, or a sign alone.
@@ -2167,6 +2187,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
+	"11da63cce3f2712399092040b08fa65188aaba66cd6f017bacdebc95a0e8b899": "explicit long message file options and quoted blank delimiters",
 	"be2d36c9749f175e61c335a872397d86b42d7e63dc855f6155bd113c19ed2bf3": "bounded adjacent word pairs for adopter Ruff B905",
 	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",

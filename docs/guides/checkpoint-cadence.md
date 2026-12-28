@@ -111,14 +111,22 @@ touched. Tool calls of one session can overlap, so
 each owned worktree also has a marker file of its own in
 `<sha256(session_id)[:16]>.d/` beside the list, and the evaluator reads both. The list
 stays for checkouts of an earlier release. Each recorder puts a `pending-` file there
-before it lists worktrees and removes only its own one, once every worktree it found
-has its marker and its write of the list has ended, whether or not that write worked. So
-a stop never takes a list for complete while a recorder can still replace it with an
-older one. It compares every listed worktree, also beyond the 1,024 that a stop
-judges. A listing over 1 MiB, a spent time budget or a killed recorder leaves the file in
-place, and no later call can tell which worktrees the missed one touched: the session stays
-judged by recent activity. To get session scope back, start a new client session, which has
-a new ID and record, or name the unrelated work in `.workingdir/OPEN.md`. The list is
+before it lists worktrees. It removes its own live file only after marking the worktrees
+and finishing the list write. Another recorder can never clear that live file.
+
+A failed observation can leave a retry marker. A successful retry clears it in two cases.
+
+- If discovery failed on a single absolute `path` or `file_path`, the retry must identify
+  the same tool input, checkout, resolved target, device and inode under the same listing
+  limit. The target must still identify a linked worktree.
+- If discovery succeeded but marking failed, a later observation must mark the entire
+  same set of worktrees.
+
+Only digests go into retry names. The recorder never saves command text. A killed
+recorder that could not record a retry, an opaque command that failed during discovery,
+or an unmatched retry keeps ownership unknown. A stop then checks recent activity.
+Start a new client session for a fresh record or name unrelated work in
+`.workingdir/OPEN.md`. The list is
 written after the markers, so a list that cannot be written fails the recorder and leaves
 the ownership known.
 

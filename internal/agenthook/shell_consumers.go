@@ -74,7 +74,7 @@ var (
 	// A document inside a substitution is data only where the substitution is one whole operand of such an option of git or gh.
 	// $_ would hand that operand to the next command.
 	shellMessageOption = regexp.MustCompile(`^(?:-[A-Za-z]*m|--(?:message|body|notes|title)=?)$`)
-	shellFileOption    = regexp.MustCompile(`^(?:-[A-Za-z]*F)$`)
+	shellFileOption    = regexp.MustCompile(`^(?:-[A-Za-z]*F|--(?:body-file|notes-file)=?)$`)
 	shellLastArgument  = regexp.MustCompile(`\$\{?_(?:[^A-Za-z0-9_]|$)`)
 	// shellDefines is what eval can define or redirect; a variable or substitution hides which.
 	shellDefines = regexp.MustCompile(`\([ \t]*\)|\balias\b|\bfunction\b|\bexec\b|[$\x60]`)
@@ -428,6 +428,7 @@ type shellSimple struct {
 	// place is the substitution the command stands in; asked and sends hold whether git or gh takes messages here.
 	place        *shellPlace
 	asked, sends bool
+	fileOption   string
 }
 
 // shellPlace is a substitution: where it starts and ends, and whether a message option takes it as an operand.
@@ -651,10 +652,32 @@ func (l *commandList) takesMessage(place *shellPlace) bool {
 		return false
 	}
 	simple := &l.all[l.current]
-	if before == "" && len(simple.words) > 0 {
+	attached := before != ""
+	if !attached && len(simple.words) > 0 {
 		before = simple.words[len(simple.words)-1]
 	}
-	return option.MatchString(before) && simple.sendsMessages()
+	if !option.MatchString(before) || !simple.sendsMessages() {
+		return false
+	}
+	if option == shellFileOption && strings.HasPrefix(before, "--") {
+		return strings.HasSuffix(before, "=") == attached && simple.fileOption == strings.TrimSuffix(before, "=")
+	}
+	return true
+}
+
+// shellLongFileOption names the message file option of an explicit receiver.
+func shellLongFileOption(name string, words []string) string {
+	_, at := shellCommandWord(words)
+	args := words[at+1:]
+	if name == "gh" && len(args) >= 2 {
+		if (args[0] == "pr" || args[0] == "issue") && (args[1] == "create" || args[1] == "edit" || args[1] == "comment") {
+			return "--body-file"
+		}
+		if args[0] == "release" && (args[1] == "create" || args[1] == "edit") {
+			return "--notes-file"
+		}
+	}
+	return ""
 }
 
 // sendsMessages tells once per command whether it is git or gh behind a subcommand that reads data: unwrapping reads all words.
@@ -663,6 +686,9 @@ func (s *shellSimple) sendsMessages() bool {
 		words := shellUnwrapped(s.words)
 		name := strings.TrimLeft(shellProgramName(words), `\`)
 		s.asked, s.sends = true, (name == "git" || name == "gh") && shellReadsData(words)
+		if s.sends {
+			s.fileOption = shellLongFileOption(name, words)
+		}
 	}
 	return s.sends
 }

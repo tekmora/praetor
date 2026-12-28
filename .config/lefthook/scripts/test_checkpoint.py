@@ -834,6 +834,88 @@ class CheckpointTests(unittest.TestCase):
                 place.mkdir()
         self.assertEqual(common.session_worktrees(record), set())
 
+    def test_retry_failed_observation(self):
+        """Recover only the failed input, preserving live and unrelated observations."""
+        owned, other = self.add_linked_worktree(), self.add_linked_worktree(
+            "checkpoint/retry"
+        )
+        record = self.session_record("retry")
+        for path in (owned, other):
+            with (
+                patched("common", "_touched_paths", side_effect=TimeoutError),
+                self.assertRaises(TimeoutError),
+            ):
+                self.record_tool("retry", path)
+        self.record_tool("retry", self.root)
+        self.assertIsNone(common.session_worktrees(record))
+        self.record_tool("retry", owned)
+        self.assert_recorder_did_not_end("retry")
+        self.record_tool("retry", other)
+        self.assertEqual(
+            common.session_worktrees(record),
+            {str(owned.resolve()), str(other.resolve())},
+        )
+
+    def test_retry_does_not_finish_live_observation(self):
+        """The same input can run concurrently in two recorders."""
+        record, listing = self.session_record("same"), common_session._touched_paths
+        seen = []
+
+        def overlap(payload, root, budget):
+            if not seen:
+                seen.append("started")
+                self.record_tool("same", self.root)
+                seen.append(common.session_worktrees(record))
+            return listing(payload, root, budget)
+
+        with patched("common", "_touched_paths", side_effect=overlap):
+            self.record_tool("same", self.root)
+        self.assertEqual(seen, ["started", None])
+        self.assertEqual(common.session_worktrees(record), set())
+
+    def test_retry_covers_only_the_failed_mark_set(self):
+        """A failure after discovery must preserve every path, even for an opaque tool."""
+        owned, other = self.add_linked_worktree(), self.add_linked_worktree(
+            "checkpoint/retry"
+        )
+        payload = {
+            "session_id": "retry-marks",
+            "tool_input": {"files": [str(owned), str(other)]},
+        }
+        record = self.session_record("retry-marks")
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("retry-marks", owned)
+        self.assert_recorder_did_not_end("retry-marks")
+        common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assertEqual(
+            common.session_worktrees(record),
+            {str(owned.resolve()), str(other.resolve())},
+        )
+
+    def test_retry_refuses_retargeted_path(self):
+        """The same path string can point to another worktree after a failure."""
+        owned, other = self.add_linked_worktree(), self.add_linked_worktree(
+            "checkpoint/retry"
+        )
+        link = self.root / "current"
+        try:
+            link.symlink_to(owned, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(str(error))
+        with (
+            patched("common", "_touched_paths", side_effect=common.HookError),
+            self.assertRaises(common.HookError),
+        ):
+            self.record_tool("retry-link", link)
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)
+        self.record_tool("retry-link", link)
+        self.assert_recorder_did_not_end("retry-link")
+
     def test_interrupted_tool_leaves_unread_marker(self):
         """An interrupted recording cannot masquerade as an untouched session."""
         payload = {"session_id": "interrupted", "tool_input": {"path": str(self.root)}}
