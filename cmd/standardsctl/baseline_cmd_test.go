@@ -10,6 +10,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/gating"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -509,6 +510,8 @@ func TestBaselineRecord_ReadmePresentationSurvivesWithZeroHISS(t *testing.T) {
 	mustContain(t, out, "1 active infractions within the 1 recorded")
 }
 
+// TestBaselineRecord_PerClassMonotonicAndInvalidManifest prevents README repairs from offsetting new
+// HISS findings.
 func TestBaselineRecord_PerClassMonotonicAndInvalidManifest(t *testing.T) {
 	t.Run("README fix does not cancel new HISS debt", func(t *testing.T) {
 		f := newAuditFixture(t)
@@ -517,7 +520,7 @@ func TestBaselineRecord_PerClassMonotonicAndInvalidManifest(t *testing.T) {
 		if _, err := runBaselineCmd(t, f, "--record", "--allow-increase", "--reason=initial readme debt"); err != nil {
 			t.Fatalf("record initial readme debt: %v", err)
 		}
-		writeFixtureFile(t, f.dir, "README.md", "# Widgets\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n")
+		writeFixtureFile(t, f.dir, "README.md", testsupport.ReadmeHeader)
 		f.addViolation(t)
 		if _, err := runBaselineCmd(t, f, "--record"); !errors.Is(err, baseline.ErrDebtIncrease) {
 			t.Fatalf("expected ErrDebtIncrease when README fix cancels new HISS violation, got: %v", err)

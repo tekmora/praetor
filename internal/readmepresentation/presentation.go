@@ -88,15 +88,7 @@ func CheckContentWithInfo(rootDir, relPath, content string) ([]Finding, []Findin
 	}
 	var findings []Finding
 	var infos []Finding
-	headerStart, headerEnd := findHeaderBounds(lines)
-	checkHeroBanner(lines, headerStart, headerEnd, relPath, &findings)
-	_, blockEnd := checkBadgeBlock(lines, headerStart, headerEnd, relPath, &findings)
-	checkTagline(lines, blockEnd, relPath, &findings)
-
-	headerLimit := headerEnd
-	if blockEnd > headerLimit {
-		headerLimit = blockEnd
-	}
+	headerLimit := checkFirstScreenLayout(lines, relPath, &findings)
 	scanBodyLines(rootDir, relPath, lines, headerLimit, &findings, &infos)
 	return findings, infos, nil
 }

@@ -153,7 +153,7 @@ func TestReconcileNegativeRejectsRelativeLinksAndUnknownForges(t *testing.T) {
 
 // Boundary: without a known forge the badge is an unlinked image, so no state renders a
 // repository-relative link or a guessed forge URL, with the documentation contract too (its
-// workflow badge is the only link); plain Reconcile refreshes the previous block in place,
+// workflow badge is the only link); plain Reconcile moves the refreshed block to the end,
 // keeping the text around it, with no --force equivalent: the whole marker region is
 // Praetor's. A README without a block, or with broken markers, has no linked host.
 func TestReconcileBoundaryUnlinkedBadgeAndPreviousBlockRefresh(t *testing.T) {
@@ -177,7 +177,7 @@ func TestReconcileBoundaryUnlinkedBadgeAndPreviousBlockRefresh(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("previous block not refreshed: changed=%v err=%v", changed, err)
 	}
-	if want := strings.Replace(out, End+"\n", End+"\n\nHuman tail.\n", 1); refreshed != want {
+	if want := strings.Replace(out, Start, "Human tail.\n\n"+Start, 1); refreshed != want {
 		t.Fatalf("refresh differs from a fresh rendering:\n%s\nwant:\n%s", refreshed, want)
 	}
 	if err := Verify(refreshed, state); err != nil {

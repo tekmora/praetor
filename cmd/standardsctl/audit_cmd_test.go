@@ -127,19 +127,9 @@ func auditReadmeFixture(badge, agentsDefinition string) string {
 <!-- praetor:readme-governance:start -->
 ` + badge + `
 
-Praetor manages this repository's declared governance policy. This managed
-block records adoption state; it is not a verification certificate.
+Praetor manages this repository's checks. Run ` + "`make verify-all`" + ` locally.
 
-**Verification**: ` + "`make verify-all`" + ` runs the repository's configured
-verification cascade.
-
-**HISS Audit**: ` + "`praetorctl audit`" + ` enforces policy, generated-surface
-integrity, and the debt ratchet.
-
-**Context Sync**: ` + "`praetorctl compile-context --verify`" + ` verifies every
-generated agent context against ` + "`AGENTS.md`" + `.
-
-**Debt Baseline**: ` + "`.standards-baseline.json`" + ` anchors the debt ratchet at
+The baseline in ` + "`.standards-baseline.json`" + ` lists
 0 recorded infractions; audit forbids growth.
 
 [praetor-hiss-badge]: https://img.shields.io/badge/Standards-HISS%20Adopted-blue
@@ -635,6 +625,8 @@ func TestAudit_Positive_PreCommitFrameworkRunner(t *testing.T) {
 	mustErrContain(t, err, "does not run 'praetorctl audit'")
 }
 
+// TestAudit_ReadmePresentationSeparateBaselineWiring separates the README report and baseline from
+// the HISS audit.
 func TestAudit_ReadmePresentationSeparateBaselineWiring(t *testing.T) {
 	f := newAuditFixture(t)
 	writeFixtureFile(t, f.dir, ".standards.yaml", fixtureManifest("acme", "widgets", false)+"adoption:\n  decline: [readme]\n")
@@ -684,7 +676,7 @@ func TestAudit_ReadmePresentationSeparateBaselineWiring(t *testing.T) {
 	mustContain(t, out, "[WARN] HISS-13 debt ratchet", "accepted readme debt")
 
 	// 5. Fixing README leaves a stale README baseline entry that fails --max-stale-baseline-entries=0 (D2).
-	writeFixtureFile(t, f.dir, "README.md", "# Widgets\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n")
+	writeFixtureFile(t, f.dir, "README.md", testsupport.ReadmeHeader)
 	_, err = f.audit(t, "--max-stale-baseline-entries=0")
 	mustErrContain(t, err, "--max-stale-baseline-entries=0 allows at most 0")
 }

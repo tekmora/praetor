@@ -433,8 +433,8 @@ func reconcileADR(ctx context.Context, s *adoptSession) error {
 	return err
 }
 
-// reconcileReadme refreshes the only README region Praetor owns. A baseline records debt;
-// it never certifies that the repository's full verification cascade passed.
+// reconcileReadme passes the original README to the shared footer renderer in both
+// adoption modes so it can validate the markers and preserve the file's line endings.
 func reconcileReadme(ctx context.Context, s *adoptSession) error {
 	documentationEnabled, err := documentationEnabledForSession(s)
 	if err != nil {
@@ -458,13 +458,8 @@ func reconcileReadme(ctx context.Context, s *adoptSession) error {
 	if state.RangeIgnore, err = s.readmeRangeIgnore(ctx, string(data)); err != nil {
 		return err
 	}
-	raw := string(data)
-	input := raw
-	if s.opts.Force {
-		input = readmegovernance.StripBlock(raw)
-	}
-	content, _, err := readmegovernance.Reconcile(input, state)
-	if err != nil || content == raw {
+	content, changed, err := readmegovernance.Reconcile(string(data), state)
+	if err != nil || !changed {
 		return err
 	}
 	if err := s.write(full, []byte(content), filePerm); err != nil {

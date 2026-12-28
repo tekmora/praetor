@@ -4,49 +4,17 @@
 
 # ⚖️ Praetor
 
-  <strong>Enterprise Fleet Governance, Repository-as-Code & Universal AI Agent Engineering Engine</strong>
+Praetor keeps repository checks, documentation and coding agent instructions in sync across your projects.
 
-  *An open governance engine for any repository fleet: your repositories, your fork, your policy.*
-
-  [![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://golang.org)
-  [![HISS Governance](https://img.shields.io/badge/Standard-HISS_Governance-06B6D4?style=for-the-badge&logo=nasa)](https://tekmora.github.io/praetor/standards/hiss-spec/)
-  [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP_Server-10B981?style=for-the-badge)](https://modelcontextprotocol.io)
-  [![Dual-Surface Docs](https://img.shields.io/badge/llms.txt-Enabled-06B6D4?style=for-the-badge)](https://tekmora.github.io/praetor/llms.txt)
+  [![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
+  [![Checks](https://img.shields.io/github/actions/workflow/status/tekmora/praetor/ci.yml?style=for-the-badge&label=checks)](https://github.com/tekmora/praetor/actions/workflows/ci.yml)
   [![License: EUPL 1.2](https://img.shields.io/badge/License-EUPL_1.2-blue.svg?style=for-the-badge)](LICENSES/EUPL-1.2.txt)
-  [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
-  <!-- praetor:funding-badges:start -->
-  <!-- praetor:funding-badges:end -->
 
   <br />
 
   <img src="docs/assets/praetor-mkdocs-icons.png" alt="Praetor Core Capabilities: Invariants, Transpilation, MCP Protocol, llms.txt Surface" width="70%" />
 
 </div>
-
-<!-- praetor:readme-governance:start -->
-[![Documentation Governance][praetor-docs-badge]][praetor-docs-runs]
-
-Praetor manages this repository's declared governance policy. This managed
-block records adoption state; it is not a verification certificate.
-
-**Verification**: `make verify-all` runs the repository's configured
-verification cascade.
-
-**HISS Audit**: `praetorctl audit` enforces policy, generated-surface
-integrity, and the debt ratchet.
-
-**Context Sync**: `praetorctl compile-context --verify` verifies every
-generated agent context against `AGENTS.md`.
-
-**Documentation**: `make docs-lint` enforces locked Markdown style and the
-private scratch-link policy.
-
-**Debt Baseline**: `.standards-baseline.json` anchors the debt ratchet at
-2 recorded infractions; audit forbids growth.
-
-[praetor-docs-badge]: https://github.com/tekmora/praetor/actions/workflows/praetor-docs.yml/badge.svg
-[praetor-docs-runs]: https://github.com/tekmora/praetor/actions/workflows/praetor-docs.yml
-<!-- praetor:readme-governance:end -->
 
 ---
 
@@ -242,3 +210,25 @@ licenses and upstream notices; both carry it beside `LICENSE` and [`LICENSES/`](
 For open-source projects, standards, and specifications this repository builds upon, see the [Credits & Acknowledgements](docs/credits.md) page.
 
 Developed in the open at [github.com/tekmora/praetor](https://github.com/tekmora/praetor).
+
+## Project status
+
+[![HISS Governance](https://img.shields.io/badge/Standard-HISS_Governance-06B6D4?style=for-the-badge&logo=nasa)](https://tekmora.github.io/praetor/standards/hiss-spec/)
+[![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP_Server-10B981?style=for-the-badge)](https://modelcontextprotocol.io)
+[![Dual-Surface Docs](https://img.shields.io/badge/llms.txt-Enabled-06B6D4?style=for-the-badge)](https://tekmora.github.io/praetor/llms.txt)
+[![Discord](https://img.shields.io/badge/Discord-join-8b5cf6.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
+<!-- praetor:funding-badges:start -->
+<!-- praetor:funding-badges:end -->
+
+<!-- praetor:readme-governance:start -->
+[![Documentation Governance][praetor-docs-badge]][praetor-docs-runs]
+
+Praetor manages this repository's checks. Run `make verify-all` locally.
+Run `make docs-lint` to check the documentation.
+
+The baseline in `.standards-baseline.json` lists
+2 recorded infractions; audit forbids growth.
+
+[praetor-docs-badge]: https://github.com/tekmora/praetor/actions/workflows/praetor-docs.yml/badge.svg
+[praetor-docs-runs]: https://github.com/tekmora/praetor/actions/workflows/praetor-docs.yml
+<!-- praetor:readme-governance:end -->

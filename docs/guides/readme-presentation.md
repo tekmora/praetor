@@ -16,11 +16,42 @@ sprawl, oversized hero banners, unthemed diagrams, and disordered sections.
 | Rule ID | Subject | Requirement |
 | :--- | :--- | :--- |
 | `README-00` | Presence | `README.md` must be present at the repository root; absent file is refused. |
-| `README-01` | Badge block | All `style=for-the-badge` badges sit in one contiguous block under the title or banner; none further down. Group comments `<!-- N name -->` must follow fixed rank order: (1) release/version, (2) CI/build, (3) security/scorecard, (4) standards, (5) licence, (6) support. Missing groups are permitted; reordering is refused. |
-| `README-02` | Tagline | The first non-empty text line after the badge block must be a single bold line (`**...**`, `__...__`, `<b>...</b>`, or `<strong>...</strong>`). |
+| `README-01` | Badges | Place exactly three `style=for-the-badge` images together after the opening sentence, in order of version or release, checks or build, and licence. Put additional badges in a labelled status or support section near the end. |
+| `README-02` | Introduction | Give the project an H1 title and describe it in one plain sentence before the badges. A banner is optional. |
 | `README-03` | Hero banner | Header banner image `height` attribute must be at most 120; `width="100%"` (or 100% width style) is refused. |
 | `README-04` | Diagrams & figures | Every Mermaid code block must begin with a `%%{init:` directive configuring `'theme': 'base'` and `themeVariables`. Any local `.svg` figure below the header must have a `viewBox` width of at most 830 units; the hero banner is exempt. |
 | `README-05` | Sections & governance | Duplicate `H2` headings are refused. The managed governance block (`<!-- praetor:readme-governance:start -->`) must remain in the final section. Present sections must follow keyword class order: get-started, architecture, guides, contribute, support, roadmap, upstream, governance. |
+
+## First screen
+
+Start with a Markdown `#` or HTML `<h1>` project title, even when you include
+a banner. Write a single sentence ending in `.`, `!` or `?`. It can wrap across
+source lines. Remove any bold tagline after the badges when migrating.
+
+```markdown
+# Widgets
+
+Widgets builds command-line tools from a project manifest.
+
+![Release](https://img.shields.io/badge/release-v1-blue?style=for-the-badge)
+![Checks](https://img.shields.io/badge/checks-passing-green?style=for-the-badge)
+![Licence](https://img.shields.io/badge/licence-MIT-blue?style=for-the-badge)
+```
+
+The checker counts Markdown images and HTML `<img>` elements individually,
+including linked images and several badges on one line. Use descriptive alt
+text such as `Version`, `CI` and `License`. Fenced examples and commented-out
+images do not count.
+
+Use an H2 such as `## Project status`, `## Support` or
+`## Standards and governance` after the main content
+for additional `style=for-the-badge` images. Roadmap, upstream, licence and
+governance sections may follow. A short Name section may also follow. The next H2 ends the section.
+
+Optional group comments such as `<!-- 2 CI/build -->` keep their order
+within each block. The ranks are (1) release/version, (2) CI/build,
+(3) security/scorecard, (4) standards, (5) licence and (6) support. You can
+skip ranks. A comment cannot stand in for a badge.
 
 ## Section keyword order
 

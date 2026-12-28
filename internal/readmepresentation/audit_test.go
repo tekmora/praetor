@@ -181,9 +181,11 @@ func TestAudit_Boundary_DirectoryUnreadableAndOversizedReportVsEnforce(t *testin
 	})
 }
 
+// TestAudit_Boundary_RatchetDistinguishesMessagesAndIgnoresLineShifts distinguishes a moved finding
+// from a changed rule message.
 func TestAudit_Boundary_RatchetDistinguishesMessagesAndIgnoresLineShifts(t *testing.T) {
 	dir := t.TempDir()
-	base := "# proj\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n\n"
+	base := testsupport.ReadmeHeader
 	writeTestReadme(t, dir, base+"## Foo\n\n## Foo\n")
 	rec := recordTestReadmeBaseline(t, dir)
 
@@ -200,9 +202,11 @@ func TestAudit_Boundary_RatchetDistinguishesMessagesAndIgnoresLineShifts(t *test
 	}
 }
 
+// TestAudit_Positive_GovernanceBlockAtTopEmitsInfoAndZeroCounted keeps misplaced governance
+// informational during enforcement.
 func TestAudit_Positive_GovernanceBlockAtTopEmitsInfoAndZeroCounted(t *testing.T) {
 	dir := t.TempDir()
-	content := "# proj\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n\n" +
+	content := testsupport.ReadmeHeader +
 		"<!-- praetor:readme-governance:start -->\ngoverned\n<!-- praetor:readme-governance:end -->\n\n## 🚀 Get started\n"
 	writeTestReadme(t, dir, content)
 	line, err := Audit(t.Context(), Options{Root: dir, Enforce: true})
@@ -224,9 +228,11 @@ func checkSingleFindingToBaseline(t *testing.T, root, doc string) ([]Finding, ba
 	return findings, ToBaseline(findings)[0]
 }
 
+// TestAudit_Negative_SameReadmeUnderTwoRootsEqualAnchors checks that baseline anchors are portable
+// across checkout paths.
 func TestAudit_Negative_SameReadmeUnderTwoRootsEqualAnchors(t *testing.T) {
 	rootA, rootB := t.TempDir(), t.TempDir()
-	doc := "# proj\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n\n![Missing](docs/assets/missing.svg)\n"
+	doc := testsupport.ReadmeHeader + "![Missing](docs/assets/missing.svg)\n"
 	findingsA, infA := checkSingleFindingToBaseline(t, rootA, doc)
 	_, infB := checkSingleFindingToBaseline(t, rootB, doc)
 	if infA != infB || strings.Contains(infA.Message, rootA) {

@@ -12,6 +12,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/adopt"
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/readmepresentation"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
 func TestReview8AbsentReadmeVerify(t *testing.T) {
@@ -181,9 +182,10 @@ func TestReview8DebtLinesOnce(t *testing.T) {
 	}
 }
 
+// TestReview8AbsentEnforcedCleanReadme checks how verification reports an absent README baseline.
 func TestReview8AbsentEnforcedCleanReadme(t *testing.T) {
 	f := newAuditFixture(t)
-	writeFixtureFile(t, f.dir, "README.md", "# Widgets\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n")
+	writeFixtureFile(t, f.dir, "README.md", testsupport.ReadmeHeader)
 	writeFixtureFile(t, f.dir, ".standards.yaml", readFixtureFile(t, f.dir, ".standards.yaml")+"\nadoption:\n  decline: [dev-container, readme]\ngate:\n  readme_presentation: true\n")
 	out, err := runBaselineCmd(t, f, "--verify")
 	if err != nil {

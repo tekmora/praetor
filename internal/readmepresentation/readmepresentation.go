@@ -17,7 +17,7 @@ const (
 	RuleIDAbsent = readmerules.RuleIDAbsent
 	// RuleIDBadgeBlock identifies badge block placement and group ordering violations.
 	RuleIDBadgeBlock = readmerules.RuleIDBadgeBlock
-	// RuleIDTagline identifies tagline placement and formatting violations.
+	// RuleIDTagline identifies a missing title or invalid opening sentence.
 	RuleIDTagline = readmerules.RuleIDTagline
 	// RuleIDHero identifies hero banner sizing and styling violations.
 	RuleIDHero = readmerules.RuleIDHero

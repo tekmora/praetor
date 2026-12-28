@@ -8,11 +8,11 @@ import (
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/testsupport"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // documentationItem is the documentation gate's paragraph in the rendered block.
-const documentationItem = "**Documentation**: `make docs-lint` enforces locked Markdown style and the\n" +
-	"private scratch-link policy.\n"
+const documentationItem = "Run `make docs-lint` to check the documentation.\n"
 
 // linkReferenceDefinition matches a line MD013 exempts even in strict mode.
 var linkReferenceDefinition = regexp.MustCompile(`^\[[^\]]+\]: \S+$`)
@@ -123,18 +123,21 @@ func TestRenderedBlockPassesMD013Boundary(t *testing.T) {
 	}
 }
 
+// TestReconcilePositiveRendersTruthfulRecordedDebt checks the count and contributor guidance.
 func TestReconcilePositiveRendersTruthfulRecordedDebt(t *testing.T) {
 	out, changed, err := Reconcile("# Demo\n\nHuman text.\n", State{BaselineKnown: true, LegacyDebtCount: 2})
 	if err != nil || !changed {
 		t.Fatalf("reconcile: changed=%v err=%v", changed, err)
 	}
-	for _, want := range []string{Start, End, "2%20baselined", "2 recorded infractions", "Human text."} {
+	for _, want := range []string{Start, End, "2%20baselined", "2 recorded infractions", "Human text.", "`make verify-all`"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("rendered README missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "Compliant") || strings.Contains(out, "conforms") {
-		t.Fatalf("adoption state was rendered as certification:\n%s", out)
+	for _, unwanted := range []string{"Compliant", "conforms", "certificate", "verification cascade", "praetor-docs-", "docs-lint"} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("unexpected %q in the documentation-disabled footer:\n%s", unwanted, out)
+		}
 	}
 	again, changed, err := Reconcile(out, State{BaselineKnown: true, LegacyDebtCount: 2})
 	if err != nil || changed || again != out {
@@ -363,6 +366,98 @@ func assertOnlyCRLF(t *testing.T, content string) {
 	t.Helper()
 	if strings.Count(content, "\n") != strings.Count(content, "\r\n") {
 		t.Fatalf("README contains mixed line endings: %q", content)
+	}
+}
+
+// TestReconcilePlacesOneFooter checks exact placement and stability across old and new layouts.
+func TestReconcilePlacesOneFooter(t *testing.T) {
+	const heading = "# Demo\n\n"
+	const body = "Intro.  \nNext line.\n\n\n## Usage\n\n    demo\n\n<!-- Keep this notice. -->\n"
+	state := State{BaselineKnown: true, RangeIgnore: true}
+	footer, _, err := Reconcile("", state)
+	if err != nil || !strings.HasPrefix(footer, Start+"\n") || !strings.HasSuffix(footer, End+"\n") {
+		t.Fatalf("standalone footer = %q, err = %v", footer, err)
+	}
+	want := heading + body + "\n" + footer
+	for name, input := range map[string]string{
+		"first adoption": heading + body,
+		"before title":   previousBlock + "\n\n" + heading + body,
+		"after title":    heading + previousBlock + "\n\n" + body,
+		"middle":         heading + "Intro.  \n" + previousBlock + "\n" + strings.TrimPrefix(body, "Intro.  \n"),
+		"stale footer":   heading + body + "\n" + previousBlock,
+		"current footer": want,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, changed, err := Reconcile(input, state)
+			if err != nil || changed != (input != want) || got != want {
+				t.Fatalf("changed=%v err=%v\ngot  %q\nwant %q", changed, err, got, want)
+			}
+			if err := Verify(got, state); err != nil {
+				t.Fatalf("verify footer: %v", err)
+			}
+		})
+	}
+}
+
+// TestVerifyMisplacedBlock checks that placement alone makes a current block stale.
+func TestVerifyMisplacedBlock(t *testing.T) {
+	state := State{BaselineKnown: true}
+	footer, _, err := Reconcile("", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const badge = "[![HISS policy](https://img.shields.io/badge/Custom-HISS-blue)](policy.md)"
+	const tail = "Intro.\n\n" + badge + "\n"
+	input := "# Demo\n\n" + footer + "\nIntro.\n"
+	if err := Verify(input, state); !errors.Is(err, ErrStale) {
+		t.Fatalf("misplaced current block: %v", err)
+	}
+	crlf := strings.ReplaceAll(input+"\n"+badge+"\n", "\n", "\r\n")
+	got, changed, err := Reconcile(crlf, state)
+	if err != nil || !changed {
+		t.Fatalf("move block: changed=%v err=%v", changed, err)
+	}
+	assertOnlyCRLF(t, got)
+	wantPrefix := strings.ReplaceAll("# Demo\n\n"+tail+"\n"+Start+"\n", "\n", "\r\n")
+	if !strings.HasPrefix(got, wantPrefix) || !strings.HasSuffix(got, End+"\r\n") || strings.Contains(got, hissBadgeRef) {
+		t.Fatalf("relocation lost the custom badge or duplicated it: %q", got)
+	}
+	if err := Verify(got, state); err != nil {
+		t.Fatalf("verify relocated CRLF block: %v", err)
+	}
+}
+
+// TestReconcileRejectsBadMarkers checks both entry points before any content can move.
+func TestReconcileRejectsBadMarkers(t *testing.T) {
+	for _, input := range []string{Start, End, End + "\n" + Start, previousBlock + "\n" + previousBlock} {
+		got, changed, err := Reconcile(input, State{})
+		if err == nil || changed || got != "" || !strings.Contains(err.Error(), "README governance markers") {
+			t.Fatalf("bad markers yielded %q, changed=%v err=%v", got, changed, err)
+		}
+		if err := Verify(input, State{}); err == nil || !strings.Contains(err.Error(), "README governance markers") {
+			t.Fatalf("verify bad markers: %v", err)
+		}
+	}
+}
+
+// TestReconcileFooterDiscovery preserves quoted markers and rejects a footer that
+// the next reconciliation could not find outside a fence or within the line budget.
+func TestReconcileFooterDiscovery(t *testing.T) {
+	const example = "# Demo\n\n~~~markdown\n" + Start + "\n" + End + "\n~~~\n"
+	got, _, err := Reconcile(previousBlock+"\n\n"+example, State{})
+	if err != nil || !strings.HasPrefix(got, example+"\n"+Start+"\n") || !strings.HasSuffix(got, End+"\n") {
+		t.Fatalf("quoted markers changed: %q, err=%v", got, err)
+	}
+	for _, tc := range []struct {
+		input string
+		want  error
+	}{
+		{previousBlock + "\n\n~~~markdown\n", ErrMissing},
+		{strings.Repeat("line\n", util.MaxMarkedBlockLines-1), util.ErrMarkedBlockBudget},
+	} {
+		if out, changed, err := Reconcile(tc.input, State{}); !errors.Is(err, tc.want) || changed || out != "" {
+			t.Fatalf("undiscoverable footer: changed=%v err=%v, want %v", changed, err, tc.want)
+		}
 	}
 }
 

@@ -22,12 +22,11 @@ const (
 	// File is the repository-relative README that carries the managed block.
 	File = "README.md"
 
-	// The documentation paragraph's first line and the debt baseline lines are shared by
+	// The documentation command and the debt baseline lines are shared by
 	// renderBlock and blockState, so the reader cannot drift from the renderer it reads back.
-	documentationLine  = "**Documentation**: `make docs-lint` enforces locked Markdown style and the"
-	debtBaselineLead   = "**Debt Baseline**: `.standards-baseline.json` "
-	debtPendingLine    = debtBaselineLead + "is not recorded;"
-	debtRecordedLine   = debtBaselineLead + "anchors the debt ratchet at"
+	documentationLine  = "Run `make docs-lint` to check the documentation."
+	debtPendingLine    = "The project has no recorded baseline yet."
+	debtRecordedLine   = "The baseline in `.standards-baseline.json` lists"
 	debtRecordedSuffix = "; audit forbids growth."
 
 	// rangeIgnoreStart and rangeIgnoreEnd are Prettier's Markdown range ignore. Without it
@@ -106,8 +105,8 @@ type State struct {
 	RangeIgnore bool
 }
 
-// Reconcile returns content with one current managed block. Human-authored content and
-// custom HISS badges remain outside the block and are preserved.
+// Reconcile moves or adds one current footer after the adopter's content. Only badges
+// outside the old block can suppress the managed HISS badge.
 func Reconcile(content string, state State) (string, bool, error) {
 	if err := validateState(state); err != nil {
 		return "", false, err
@@ -121,22 +120,19 @@ func Reconcile(content string, state State) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("README governance markers: %w", err)
 	}
-	var cleaned string
 	if first >= 0 {
-		cleaned = cleanOutsideManagedBlock(content, first, last)
-	} else {
-		cleaned = stripLegacyGenerated(content)
+		content = withoutManagedBlock(content, first, last)
 	}
-	block := renderBlock(state, hasCustomBadgeOutsideBlock(cleaned))
-	if first >= 0 {
-		out, _, replaceErr := util.ReplaceMarkedBlock(cleaned, Start, End, block, util.MaxMarkedBlockLines)
-		if replaceErr != nil {
-			return "", false, fmt.Errorf("replace README governance block: %w", replaceErr)
-		}
-		out = util.RestoreLineEndings(out, crlf)
-		return out, out != original, nil
+	cleaned := stripLegacyGenerated(content)
+	out := insertManagedBlock(cleaned, renderBlock(state, customBadge.MatchString(cleaned)))
+	// The footer must still be discoverable within the scan budget and outside code fences.
+	start, _, err := util.FindMarkedBlock(out, Start, End)
+	if err != nil {
+		return "", false, fmt.Errorf("render README governance markers: %w", err)
 	}
-	out := insertManagedBlock(cleaned, block)
+	if start < 0 {
+		return "", false, fmt.Errorf("README governance markers inside an unclosed code fence: %w", ErrMissing)
+	}
 	out = util.RestoreLineEndings(out, crlf)
 	return out, out != original, nil
 }
@@ -164,12 +160,15 @@ func Verify(content string, state State) error {
 	return nil
 }
 
-func cleanOutsideManagedBlock(content string, first, last int) string {
+// withoutManagedBlock removes a validated span from LF text. Drop one following blank
+// separator at the top or between two separators, preserving all other lines verbatim.
+func withoutManagedBlock(content string, first, last int) string {
 	lines := strings.Split(content, "\n")
-	prefix := stripLegacyGenerated(strings.Join(lines[:first], "\n"))
-	suffix := stripLegacyGenerated(strings.Join(lines[last+1:], "\n"))
-	parts := []string{prefix, Start, strings.Join(lines[first+1:last], "\n"), End, suffix}
-	return strings.Join(parts, "\n")
+	tail := lines[last+1:]
+	if len(tail) > 1 && tail[0] == "" && (first == 0 || lines[first-1] == "") {
+		tail = tail[1:]
+	}
+	return strings.Join(append(lines[:first], tail...), "\n")
 }
 
 func stripLegacyGenerated(content string) string {
@@ -178,18 +177,6 @@ func stripLegacyGenerated(content string) string {
 		content = strings.ReplaceAll(content, strings.Trim(legacy, "\n"), "")
 	}
 	return content
-}
-
-func hasCustomBadgeOutsideBlock(content string) bool {
-	first, last, err := util.FindMarkedBlock(content, Start, End)
-	if err != nil {
-		return false
-	}
-	if first >= 0 {
-		lines := strings.Split(content, "\n")
-		content = strings.Join(append(append([]string{}, lines[:first]...), lines[last+1:]...), "\n")
-	}
-	return customBadge.MatchString(content)
 }
 
 // Reference labels of the block's badge links. Markdown reference labels are document-wide,
@@ -208,9 +195,8 @@ const (
 // renderBlock renders the managed block so every line passes markdownlint's MD013 at its
 // default 80 columns, tables and strict mode included, for any repository identity: the
 // badges are reference-style images whose URLs sit in link reference definitions, which MD013
-// always exempts, and the prose is wrapped by hand. Each gate is a paragraph of its own, not
-// a list item: MD004 takes a document's list marker style from its first list, and a block
-// near the top would otherwise impose its marker on every list the README keeps.
+// always exempts, and the prose is wrapped by hand. Plain paragraphs avoid conflicts
+// with the README's list marker style under MD004.
 func renderBlock(state State, customHISSBadge bool) string {
 	body := renderBody(state, customHISSBadge)
 	if state.RangeIgnore {
@@ -219,7 +205,7 @@ func renderBlock(state State, customHISSBadge bool) string {
 	return strings.Join(append(append([]string{Start}, body...), End), "\n")
 }
 
-// renderBody renders the lines of the block between its markers.
+// renderBody pairs the project's badges with local checks and the recorded baseline.
 func renderBody(state State, customHISSBadge bool) []string {
 	var lines, definitions []string
 	if !customHISSBadge {
@@ -235,23 +221,11 @@ func renderBody(state State, customHISSBadge bool) []string {
 	if len(lines) > 0 {
 		lines = append(lines, "")
 	}
-	lines = append(lines,
-		"Praetor manages this repository's declared governance policy. This managed",
-		"block records adoption state; it is not a verification certificate.",
-		"",
-		"**Verification**: `make verify-all` runs the repository's configured",
-		"verification cascade.",
-		"",
-		"**HISS Audit**: `praetorctl audit` enforces policy, generated-surface",
-		"integrity, and the debt ratchet.",
-		"",
-		"**Context Sync**: `praetorctl compile-context --verify` verifies every",
-		"generated agent context against `AGENTS.md`.",
-		"",
-	)
+	lines = append(lines, "Praetor manages this repository's checks. Run `make verify-all` locally.")
 	if state.DocumentationEnabled {
-		lines = append(lines, documentationLine, "private scratch-link policy.", "")
+		lines = append(lines, documentationLine)
 	}
+	lines = append(lines, "")
 	lines = append(lines, baselineParagraph(state)...)
 	if len(definitions) > 0 {
 		lines = append(append(lines, ""), definitions...)
@@ -385,7 +359,7 @@ func hissBadgeURL(state State) string {
 // count fits in 80 columns.
 func baselineParagraph(state State) []string {
 	if !state.BaselineKnown {
-		return []string{debtPendingLine, "verification is pending."}
+		return []string{debtPendingLine}
 	}
 	count := fmt.Sprintf("%d recorded infractions", state.LegacyDebtCount)
 	if state.LegacyDebtCount == 1 {
@@ -394,17 +368,20 @@ func baselineParagraph(state State) []string {
 	return []string{debtRecordedLine, count + debtRecordedSuffix}
 }
 
+// insertManagedBlock adds only the line breaks needed to separate the footer from LF text.
 func insertManagedBlock(content, block string) string {
-	trimmed := strings.TrimRight(content, "\r\n")
-	if trimmed == "" {
-		return block + "\n"
+	separator := "\n\n"
+	switch {
+	case content == "" || strings.HasSuffix(content, "\n\n"):
+		separator = ""
+	case strings.HasSuffix(content, "\n"):
+		separator = "\n"
 	}
-	return trimmed + "\n\n" + block + "\n"
+	return content + separator + block + "\n"
 }
 
-// StripBlock removes an existing managed governance block from content so a subsequent
-// Reconcile inserts the block at the canonical end-of-file position. Content without a
-// valid managed block is returned unchanged so Reconcile surfaces any marker error.
+// StripBlock removes the managed block and its adjacent blank separator. Content
+// without a valid managed block is returned unchanged.
 func StripBlock(content string) string {
 	normalized, crlf, err := util.NormalizeLineEndingsStrict(content)
 	if err != nil {
@@ -414,19 +391,9 @@ func StripBlock(content string) string {
 	if err != nil || first < 0 {
 		return content
 	}
-	lines := strings.Split(normalized, "\n")
-	head := strings.TrimRight(strings.Join(lines[:first], "\n"), "\n")
-	tail := strings.Trim(strings.Join(lines[last+1:], "\n"), "\n")
-	var out string
-	switch {
-	case head == "" && tail == "":
-		out = ""
-	case head == "":
-		out = tail + "\n"
-	case tail == "":
-		out = head + "\n"
-	default:
-		out = head + "\n\n" + tail + "\n"
+	out := withoutManagedBlock(normalized, first, last)
+	if strings.HasSuffix(normalized, End+"\n") && strings.HasSuffix(out, "\n\n") {
+		out = strings.TrimSuffix(out, "\n")
 	}
 	return util.RestoreLineEndings(out, crlf)
 }

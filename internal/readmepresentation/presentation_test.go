@@ -12,8 +12,109 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
+
+// TestPresentationFirstScreen checks first-screen README presentation cases against expected rule
+// identifiers and line numbers.
+func TestPresentationFirstScreen(t *testing.T) {
+	const (
+		intro   = "# Widgets\nWidgets builds tools.\n"
+		version = "[![Version](https://img.shields.io/badge/v-1-blue?style=for-the-badge)](releases)"
+		checks  = `<a href="ci"><img alt="Build" src="ci.svg?x=1&amp;style=for-the-badge"></a>`
+		licence = `<img src='l.svg?style=for-the-badge' alt='License'>`
+		extra   = "![Security](https://img.shields.io/badge/security-ok-blue?style=for-the-badge)"
+		badges  = version + " " + checks + " " + licence
+		body    = intro + badges + "\n## Usage\nRun it.\n"
+	)
+	for _, tc := range []struct {
+		name, doc, rule string
+		line            int
+	}{
+		{"unreleased badge", intro + strings.Replace(badges, "v-1-blue", "v-1_(unreleased)-blue", 1), "", 0},
+		{"unterminated badge", intro + strings.Replace(badges, "v-1-blue", "v-1_(unreleased-blue", 1), RuleIDBadgeBlock, 3},
+		{"three on one line", intro + badges, "", 0},
+		{"reference image", intro + "[![Version][v]][home]" + checks + licence + "\n[v]: v?style=for-the-badge\n[home]: /", "", 0},
+		{"linked html", intro + version + checks + "<a href=\"/LICENSE\">" + licence + "</a>", "", 0},
+		{"banner below title", "# Tools\n<img src='banner.png' height='120'>\nBuild tools.\n" + badges, "", 0},
+		{"linked banner", "[![Banner](header.png)](home)\n" + intro + badges, "", 0},
+		{"html", "<header>\n<h1>Tools</h1>\n<p>Build tools.</p>\n<p>" + badges + "</p>\n</header>", "", 0},
+		{"soft wrap", "# Tools\nBuild tools\nfor everyone.\n" + badges, "", 0},
+		{"multiline img", intro + strings.Replace(badges, "<img alt", "<img\n alt", 1), "", 0},
+		{"fenced header", "~~~md\n# Sample\n" + extra + "\n~~~\n" + intro + badges, "", 0},
+		{"comments", intro + "<!-- " + extra + " -->" + badges + "<!--\n" + extra + "\n-->", "", 0},
+		{"fourth inline", intro + badges + extra, RuleIDBadgeBlock, 3},
+		{"fourth next line", intro + badges + "\n" + extra, RuleIDBadgeBlock, 4},
+		{"missing licence", intro + version + checks, RuleIDBadgeBlock, 3},
+		{"wrong type", intro + version + extra + licence, RuleIDBadgeBlock, 3},
+		{"misleading link", intro + version + "[" + extra + "](checks)" + licence, RuleIDBadgeBlock, 3},
+		{"commented third", intro + version + checks + "<!-- " + licence + " -->", RuleIDBadgeBlock, 3},
+		{"fenced definition", intro + version + checks + "![Licence][l]\n~~~\n[l]: l?style=for-the-badge\n~~~", RuleIDBadgeBlock, 3},
+		{"duplicate", intro + version + version + licence, RuleIDBadgeBlock, 3},
+		{"swapped", intro + checks + version + licence, RuleIDBadgeBlock, 3},
+		{"wrong style", intro + strings.Replace(badges, "for-the-badge", "flat", 1), RuleIDBadgeBlock, 3},
+		{"style in fragment", intro + strings.Replace(badges, "?style", "#?style", 1), RuleIDBadgeBlock, 3},
+		{"link target only", intro + version + checks + "[Licence](x?style=for-the-badge)", RuleIDBadgeBlock, 3},
+		{"fenced third", intro + version + checks + "\n~~~\n" + licence + "\n~~~", RuleIDBadgeBlock, 3},
+		{"split block", intro + version + "\nMore text.\n" + checks + licence, RuleIDBadgeBlock, 3},
+		{"body figure before extra", intro + badges + "\n![Wide](docs/assets/wide-figure.svg)\n" + extra, RuleIDDiagrams, 4},
+		{"no title", "Widgets builds tools.\n" + badges, RuleIDTagline, 1},
+		{"banner alone", "![Widgets](banner.png)\nBuild tools.\n" + badges, RuleIDTagline, 1},
+		{"no prose", "# Widgets\n" + badges, RuleIDTagline, 2},
+		{"hidden prose", "# Widgets\n<!-- Build tools. -->\n" + badges, RuleIDTagline, 3},
+		{"prose after", "# Widgets\n" + badges + "\nBuild tools.", RuleIDTagline, 2},
+		{"old header", "# Widgets\n" + badges + "\n**Build tools.**", RuleIDTagline, 2},
+		{"formatted", "# Widgets\n<strong>Build tools.</strong>\n" + badges, RuleIDTagline, 2},
+		{"two sentences", "# Widgets\nBuild tools. Ship them.\n" + badges, RuleIDTagline, 2},
+		{"fragment", "# Widgets\nTool builder\n" + badges, RuleIDTagline, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkFirstScreen(t, tc.doc, tc.rule, tc.line) })
+	}
+	checkFooterBadges(t, body, extra)
+}
+
+// checkFooterBadges distinguishes closing sections from badges above substantive content.
+func checkFooterBadges(t *testing.T, body, extra string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, doc, rule string
+		line            int
+	}{
+		{"standards footer", body + "## Standards & Governance\n" + extra, "", 0},
+		{"standards before usage", body + "## Standards and governance\n" + extra + "\n## Usage\nMore.", RuleIDBadgeBlock, 7},
+		{"extra badge past footer", body + "<!-- praetor:readme-governance:start -->\n<!-- praetor:readme-governance:end -->\n## Status\n" + extra, RuleIDBadgeBlock, 9},
+		{"status before name and licence", body + "## Status\n" + extra + "\n## Name\nWidgets.\n## Licence\n", "", 0},
+		{"status before namespaced API", body + "## Status\n" + extra + "\n## Name resolution\n", RuleIDBadgeBlock, 7},
+		{"status before licence", body + "## Project status\n" + extra + "\n## Licence\n", "", 0},
+		{"support", body + "## 💖 Support Widgets\n" + extra, "", 0},
+		{"mid page", body + extra, RuleIDBadgeBlock, 6},
+		{"early status", body + "## Status\n" + extra + "\n## Examples\n", RuleIDBadgeBlock, 7},
+		{"end of status", body + "## Status\n## Licence\n" + extra, RuleIDBadgeBlock, 8},
+		{"lower group order", body + "## Status\n<!-- 4 standards -->\n<!-- 3 security -->\n" + extra, RuleIDBadgeBlock, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkFirstScreen(t, tc.doc, tc.rule, tc.line) })
+	}
+}
+
+// checkFirstScreen runs CheckContent on a README document and fails unless findings are empty for a
+// blank rule or a finding matches the expected rule and line.
+func checkFirstScreen(t *testing.T, doc, rule string, line int) {
+	t.Helper()
+	got, err := CheckContent("testdata", FileName, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rule == "" && len(got) == 0 {
+		return
+	}
+	for _, f := range got {
+		if f.RuleID == rule && f.Line == line {
+			return
+		}
+	}
+	t.Fatalf("want %q at line %d, got %v", rule, line, got)
+}
 
 func TestPresentation_Positive_ExemplarPasses(t *testing.T) {
 	testDir := filepath.Join("testdata")
@@ -71,7 +172,7 @@ var plantedTestCases = []plantedCase{
 	{
 		name: "wrong group order",
 		mutate: func(content string) string {
-			return strings.Replace(content, "<!-- 2 CI/build -->", "<!-- 4 standards -->", 1)
+			return strings.Replace(content, "<!-- 2 CI/build -->", "<!-- 1 release -->", 1)
 		},
 		wantRuleID: RuleIDBadgeBlock,
 	},
@@ -120,11 +221,11 @@ var plantedTestCases = []plantedCase{
 		wantRuleID: RuleIDSections,
 	},
 	{
-		name: "non bold tagline",
+		name: "bold tagline",
 		mutate: func(content string) string {
 			return strings.Replace(content,
-				"**Perceptual video quality assessment — GPU-accelerated, SIMD-tuned, numerically exact**",
-				"Plain unbolded tagline message here", 1)
+				"VMAFx measures video quality with GPU and SIMD acceleration.",
+				"**VMAFx measures video quality.**", 1)
 		},
 		wantRuleID: RuleIDTagline,
 	},
@@ -252,6 +353,9 @@ func TestPresentation_Boundary_SvgWidthLimits(t *testing.T) {
 	})
 }
 
+// TestPresentation_Positive_EdgeCasesPass checks that presentation audit accepts badges inside fences
+// and comments, headings inside comments and indented code, whole-word heading phrases, body images
+// after an h1 header, nested wrappers, and mermaid blocks with blank lines or YAML front matter.
 func TestPresentation_Positive_EdgeCasesPass(t *testing.T) {
 	testDir := filepath.Join("testdata")
 	exemplar := readTestExemplar(t, testDir)
@@ -262,8 +366,9 @@ func TestPresentation_Positive_EdgeCasesPass(t *testing.T) {
 			"<!--\n## Support\n-->\n\n    ## Support\n\n## 🚀 Get started", 1),
 		"whole-word heading phrases": strings.Replace(exemplar, "## 🚀 Get started",
 			"## 🚀 Get started\n\n## Supported platforms\n\n## Release notes\n\n## Standards compliance", 1),
-		"h1 header ignores body img":              "# proj\n\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n\n**Tagline**\n\n## 🚀 Get started\n\n<img src=\"a.png\" width=\"100%\" height=\"600\">\n",
-		"nested div and p wrappers":               "<div align=\"center\">\n<div><img src=\"a.png\" data-height=\"999\" height=\"120\"></div>\n<p align=\"center\">\n<!-- 2026 refresh -->\n<!-- circleci -->\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n</p>\n</div>\n\n---\n\n<p align=\"center\"><b>Tagline</b></p>\n",
+		"h1 header ignores body img": testsupport.ReadmeHeader + "## 🚀 Get started\n\n<img src=\"a.png\" width=\"100%\" height=\"600\">\n",
+		"nested div and p wrappers": "<div align=\"center\">\n<div><img src=\"a.png\" data-height=\"999\" height=\"120\"></div>\n" +
+			"<!-- 2026 refresh -->\n<!-- circleci -->\n<p>\n" + testsupport.ReadmeHeader + "</p>\n</div>\n",
 		"mermaid blank line and yaml frontmatter": exemplar + "\n```mermaid\n\n%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#111'}}}%%\ngraph LR\nA-->B\n```\n```mermaid\n---\nconfig:\n  theme: base\n  themeVariables:\n    primaryColor: \"#111\"\n---\ngraph LR\nA-->B\n```\n",
 		"svg with title and remote svg skipped": strings.Replace(exemplar, "## 🚀 Get started",
 			"## 🚀 Get started\n\n![Valid](docs/assets/valid-figure.svg \"title\")\n![Remote](https://example.com/x.svg)\n![CDN](//cdn.example.com/x.svg)\n", 1),
@@ -284,16 +389,16 @@ func TestPresentation_Positive_EdgeCasesPass(t *testing.T) {
 
 var plantedEdgeDefectCases = []plantedCase{
 	{"multiline hero img", func(_ string) string {
-		return "<div align=\"center\">\n<img\n  src=\"a.png\"\n  height=\"600\"\n>\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n</div>\n\n**Tag**\n"
+		return "<div align=\"center\">\n<img\n  src=\"a.png\"\n  height=\"600\"\n>\n" + testsupport.ReadmeHeader + "</div>\n"
 	}, RuleIDHero},
 	{"second img on same line", func(_ string) string {
-		return "<div align=\"center\">\n<img src=\"a.png\" height=\"80\"> <img src=\"b.png\" height=\"600\">\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n</div>\n\n**Tag**\n"
+		return "<div align=\"center\">\n<img src=\"a.png\" height=\"80\"> <img src=\"b.png\" height=\"600\">\n" + testsupport.ReadmeHeader + "</div>\n"
 	}, RuleIDHero},
 	{"style height 121px", func(c string) string {
 		return strings.Replace(c, `height="120"`, `style="height:121px"`, 1)
 	}, RuleIDHero},
 	{"named badge groups out of order", func(_ string) string {
-		return "<div align=\"center\">\n<!-- security -->\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n<!-- release -->\n[![b](https://img.shields.io/badge/c-d-blue?style=for-the-badge)](https://x)\n</div>\n\n**Tag**\n"
+		return strings.Replace(testsupport.ReadmeHeader, "[![Release]", "<!-- security -->\n<!-- release -->\n[![Release]", 1)
 	}, RuleIDBadgeBlock},
 	{"mermaid dark theme with database word", func(c string) string {
 		return c + "\n```mermaid\n%%{init: {'theme': 'dark', 'themeVariables': {'note': 'database'}}}%%\ngraph LR\nA-->B\n```\n"
@@ -325,8 +430,8 @@ var plantedEdgeDefectCases = []plantedCase{
 	{"parent traversal svg link", func(c string) string {
 		return c + "\n![Escape](../outside.svg)\n"
 	}, RuleIDDiagrams},
-	{"tagline beyond 50 lines", func(_ string) string {
-		return "# proj\n\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n" + strings.Repeat("\n", 55) + "**Too far**\n"
+	{"late tagline cannot replace the opening sentence", func(_ string) string {
+		return strings.Replace(testsupport.ReadmeHeader, "Widgets builds small tools.", "", 1) + strings.Repeat("\n", 55) + "**Too far**\n"
 	}, RuleIDTagline},
 }
 
@@ -346,14 +451,16 @@ func TestPresentation_Negative_PlantedEdgeDefectsRefused(t *testing.T) {
 	}
 }
 
+// TestPresentation_Boundary_LineCapAndControlCharScrub checks that a 5000-line README passes, a
+// 5001-line README reports README-05, and finding messages scrub escape characters.
 func TestPresentation_Boundary_LineCapAndControlCharScrub(t *testing.T) {
 	testDir := filepath.Join("testdata")
-	base := "# proj\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n"
-	lines5000 := base + strings.Repeat("line\n", 5000-4)
-	if findings, err := CheckContent(testDir, "README.md", lines5000); err != nil || hasRuleID(findings, RuleIDSections) {
+	base := testsupport.ReadmeHeader
+	lines5000 := base + strings.Repeat("line\n", 4999-strings.Count(base, "\n"))
+	if findings, err := CheckContent(testDir, "README.md", lines5000); err != nil || len(findings) != 0 {
 		t.Fatalf("5000 lines should pass, got findings=%v err=%v", findings, err)
 	}
-	lines5001 := base + strings.Repeat("line\n", 5001-3)
+	lines5001 := lines5000 + "line\n"
 	if findings, err := CheckContent(testDir, "README.md", lines5001); err != nil || !hasRuleID(findings, RuleIDSections) {
 		t.Fatalf("5001 lines should report README-05, got findings=%v err=%v", findings, err)
 	}
@@ -489,6 +596,9 @@ func TestPresentation_ThirdReviewFindings_D3D4D5D7(t *testing.T) {
 	}
 }
 
+// TestPresentation_D4D7_SvgPathsAndFragments checks that README image checks resolve escaped SVG
+// filenames, ignore images inside inline and indented code, and prefer src over data-src on HTML
+// images.
 func TestPresentation_D4D7_SvgPathsAndFragments(t *testing.T) {
 	testDir := filepath.Join("testdata")
 	exemplar := readTestExemplar(t, testDir)
@@ -497,7 +607,7 @@ func TestPresentation_D4D7_SvgPathsAndFragments(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "my fig.svg"), []byte(validSvg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	doc := "# Proj\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n\n" +
+	doc := testsupport.ReadmeHeader +
 		"![Escaped](my%20fig.svg)\n" +
 		"Use `![x](missing.svg)` and `<img src=\"missing.svg\">` in inline code.\n\n" +
 		"    ![indented](missing.svg)\n" +

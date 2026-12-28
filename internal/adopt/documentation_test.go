@@ -54,7 +54,7 @@ func TestAdoptionDocumentationGatePositive(t *testing.T) {
 		"[![Documentation Governance][praetor-docs-badge]][praetor-docs-runs]\n",
 		"[praetor-docs-badge]: " + workflowURL + "/badge.svg\n",
 		"[praetor-docs-runs]: " + workflowURL + "\n",
-		"**Documentation**: `make docs-lint` enforces locked Markdown style and the\n",
+		"Run `make docs-lint` to check the documentation.\n",
 	} {
 		if strings.Count(readme, want) != 1 {
 			t.Fatalf("adopted README must contain one exact documentation contract %q:\n%s", want, readme)
