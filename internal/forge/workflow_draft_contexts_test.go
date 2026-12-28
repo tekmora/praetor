@@ -92,6 +92,7 @@ func draftContextFaults(t *testing.T, data []byte, identity string) map[string]e
 	if err != nil {
 		t.Fatal(err)
 	}
+	spec = *codeCheckJobs(&spec)
 	trigger, declared := declaredTrigger(&spec.On, pullRequestEvent)
 	if !declared || !triggersOnEveryPullRequest(&spec.On) {
 		return nil

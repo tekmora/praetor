@@ -77,6 +77,15 @@ const (
 	// HostedGateConcurrencyGroup reads the nested pull request number shared by pull_request,
 	// pull_request_review and pull_request_review_comment payloads; other events use the run id.
 	HostedGateConcurrencyGroup = hostedGateConcurrencyGroupPR + " " + hostedGateConcurrencyGroupRun
+	// TextEdit selects only a body or title edit that did not also retarget the pull request.
+	TextEdit = "github.event.action == 'edited' && !github.event.pull_request.draft && !github.event.changes.base && " +
+		"(github.event.changes.body || github.event.changes.title)"
+	// TextEditConcurrencyGroup isolates skipped jobs from the code run for the same head.
+	TextEditConcurrencyGroup = "${{ github.workflow }}-${{ " + TextEdit + " && 'text-' || '' }}${{ github.event.pull_request.number || github.run_id }}"
+	// TextEditName and TextEditSkip always travel together. A skipped job must not
+	// produce a successful result under the required name.
+	TextEditName = "${{ " + TextEdit + " && 'Metadata only - ' || '' }}"
+	TextEditSkip = " && !(" + TextEdit + ")"
 	// HostedGateConcurrencyCancel cancels an in-progress run only on pull request events.
 	HostedGateConcurrencyCancel = "${{ github.event_name == 'pull_request' }}"
 	// CheckoutActionPrefix starts the uses: value of every actions/checkout step.

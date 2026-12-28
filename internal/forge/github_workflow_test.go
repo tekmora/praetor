@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 )
 
 // Protection must select actual check-run display names, not YAML job IDs. Read
@@ -24,13 +24,11 @@ func TestDefaultRequiredStatusChecksMatchWorkflowJobs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var workflow struct {
-			Jobs map[string]struct{ Name string } `yaml:"jobs"`
+		workflow, parseErr := ghworkflow.Parse(data)
+		if parseErr != nil {
+			t.Fatal(parseErr)
 		}
-		if err := yaml.Unmarshal(data, &workflow); err != nil {
-			t.Fatal(err)
-		}
-		name := workflow.Jobs[job.id].Name
+		name := codeCheckJobs(&workflow).Jobs[job.id].Name
 		if name == "" {
 			t.Fatalf("required job %s missing or unnamed in %s", job.id, path)
 		}

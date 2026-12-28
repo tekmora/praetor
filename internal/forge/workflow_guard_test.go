@@ -312,7 +312,7 @@ func renovateSkipConditions(t *testing.T, workflows map[string][]byte) map[strin
 		if _, declared := eventTrigger(&spec.On, pullRequestEvent); !declared {
 			continue
 		}
-		for id, job := range spec.Jobs {
+		for id, job := range codeCheckJobs(&spec).Jobs {
 			condition := strings.TrimSpace(job.If)
 			if strings.Contains(condition, "renovate/") && !strings.Contains(condition, renovateBranchSkip) {
 				t.Errorf("%s/%s skips the renovate/ prefix without the Renovate author: %q", name, id, condition)

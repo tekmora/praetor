@@ -1,0 +1,3 @@
+type: fixed
+title: 'Replacing a pull request receipt rechecks its current text and configuration without restarting code checks on the same commit.'
+breaking: false
