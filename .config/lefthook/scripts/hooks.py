@@ -18,6 +18,7 @@ from checks import (
     file_checks,
     go_packages,
     gofmt_check,
+    race_packages_arg,
     source_checks,
 )
 from common import (
@@ -276,7 +277,8 @@ def check_push_target(remote, destination, head, base, mode, directory):
     check_commit_message_range(base, head, remote=remote)
     check_signature_range(base, head, remote=remote)
     check_whitespace_range(base, head)
-    if not names:
+    # A new commit needs its own receipt even if its tree matches the base.
+    if not names and (mode == "checkpoint" or head == base):
         return
     check_pushed_snapshot(head, base, mode, names, directory)
     if mode == "checkpoint":
@@ -850,7 +852,7 @@ def verified_pushed_receipt(directory, head, packages):
             tree = git("--no-replace-objects", "rev-parse", head + "^{tree}").decode().strip()
             run([praetorctl_path(), "forge", "verify-receipt", f"--path={directory}",
                  f"--receipt={receipt}", f"--head={head}", f"--tree={tree}",
-                 "--race-packages=" + (",".join(packages) or "none")],
+                 race_packages_arg(packages)],
                 cwd=directory, env=clean_env(), timeout=60)
             verified = True
     except (HookError, OSError) as error:

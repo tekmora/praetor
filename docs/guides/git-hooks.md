@@ -1159,17 +1159,17 @@ Go scope includes changed packages, test-only reverse dependencies, testdata and
 embedded inputs of any extension. Module/build/security configuration selects all
 packages. Deleted files beneath a package with embed patterns conservatively
 select that package and its dependents. Go's package metadata is inspected before
-skipping documentation, so embedded Markdown is still tested. Ordinary docs and
-state edits skip Go race/security gates. A root `README.md` edit still runs the
+skipping documentation, so embedded Markdown is still tested. Documentation
+edits that affect no Go packages skip Go race tests. A root `README.md` edit still runs the
 governance and flavor audits, so a stale or malformed managed governance block
 cannot pass through the lightweight documentation path. Governance and flavor
 audits also run for source and policy/configuration edits. When the touched-file CSV
 exceeds the single-argument limit, the snapshot governance audit passes `--base` alone
 so `praetorctl audit` resolves changed files from Git directly, avoiding argument-length
 limits (engine-hooks-audit-touched-e2big-fix-20261026). The live private ledger is checked outside
-the exported snapshot; it never becomes published snapshot content. Source and
-governance pushes also retain the full `gate run` pipeline and pinned-key
-`gate verify`. The hook passes its existing Go selection explicitly as
+the exported snapshot; it never becomes published snapshot content. Strict engine
+pushes without a verified receipt for the pushed commit run `gate run` and
+pinned-key `gate verify`. The hook passes its existing Go selection explicitly as
 `--race-packages=<comma-separated import paths>` to `gate run`, or
 `--race-packages=none` when empty. The race stage and signed `race_packages` header
 record that selection; the empty Go stage is `not_applicable` with the reason
@@ -1310,8 +1310,9 @@ make verify-all
 make sandbox-verify REF=HEAD
 ```
 
-The `*-changed` targets compare committed `HEAD` against `BASE` and use exactly
-the same scope and process runner as pre-push. `make verify-all` retains the full
+The `*-changed` targets compare committed `HEAD` against `BASE` and use the same
+Go package selection as pre-push. A documentation-only `make check-changed` skips
+the receipt gate when no governance audit applies. `make verify-all` retains the full
 repository checks. Independent checks run with at most three workers; command
 failures are collected and propagated.
 
@@ -1335,10 +1336,10 @@ an exact commit, creates a private home/cache, runs as the invoking UID, passes
 copies uncommitted changes or silently ignores snapshot failures. Enable the
 additional full sandbox gate on each pushed ref with `PRAETOR_HOOK_SANDBOX=1`.
 It is opt-in because the existing development image may lack required tools;
-`make sandbox-verify` fails clearly when the image or a gate is unavailable. A
-successful documentation-only push does not generate a receipt. A source or
-governance push requires the verified receipt, but does not imply the optional
-Docker sandbox ran. Existing audit failures, missing scanners or missing signing
+`make sandbox-verify` fails clearly when the image or a gate is unavailable.
+Strict engine pushes require a verified receipt even for documentation-only
+changes. The receipt does not imply the optional Docker sandbox ran.
+Existing audit failures, missing scanners or missing signing
 configuration remain blocking failures; the sandbox gate does not bypass them.
 
 The command guard accepts actual PreToolUse JSON or command arguments; Git calls
