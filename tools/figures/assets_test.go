@@ -468,6 +468,7 @@ func mkDocsNavigation(t *testing.T, data []byte) (instant, tracking bool) {
 	return slices.Contains(features, "navigation.instant"), slices.Contains(features, "navigation.tracking")
 }
 
+// TestMkDocsNavigation keeps instant routing enabled without carrying stale fragments in either site.
 func TestMkDocsNavigation(t *testing.T) {
 	for _, rel := range []string{"mkdocs.yml", "docs/presets/mkdocs/mkdocs.yml"} {
 		t.Run(rel, func(t *testing.T) {
@@ -486,6 +487,7 @@ func TestMkDocsNavigation(t *testing.T) {
 	}
 }
 
+// TestMkDocsNavigationNegativeAndBoundary distinguishes exact theme features from lookalikes and unrelated keys.
 func TestMkDocsNavigationNegativeAndBoundary(t *testing.T) {
 	const misplaced = `extra:
   features:
