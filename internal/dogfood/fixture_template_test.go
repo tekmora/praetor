@@ -17,11 +17,11 @@ import (
 	"github.com/cordanaLLM/praetor/internal/config"
 )
 
-// TestMain removes the package's shared fixture templates once every test has run.
+// TestMain removes the package's shared fixtures once every test has run.
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if err := removeFixtureTemplates(); err != nil {
-		fmt.Fprintf(os.Stderr, "remove shared dogfood fixture templates: %v\n", err)
+	if err := removeSharedFixtures(); err != nil {
+		fmt.Fprintf(os.Stderr, "remove shared dogfood fixtures: %v\n", err)
 		if code == 0 {
 			code = 1
 		}
@@ -29,76 +29,68 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// policyTemplate is one verified public-loop run that the package builds once and never
+// sharedFolder makes the folder that holds what the package builds once for all of its tests.
+var sharedFolder = sync.OnceValues(func() (string, error) { return os.MkdirTemp("", "praetor-dogfood-shared-") })
+
+func removeSharedFixtures() error {
+	root, err := sharedFolder()
+	return errors.Join(err, os.RemoveAll(root))
+}
+
+// loopTemplate is one verified public-loop run that the package builds once and never
 // hands out: callers receive copies of its evidence directory and of its report.
-type policyTemplate struct {
+type loopTemplate struct {
 	evidence string
 	report   *PublicLoopReport
 }
 
-// policyTemplates caches templates by fixture arguments. The mutex is held for the whole
-// build, so a second caller waits for the first run instead of starting its own; a build
-// that fails stores nothing and fails its own test.
-var policyTemplates = struct {
+// loopTemplates caches templates by the content of the upstream they adopted. The mutex is held
+// for the whole build, so a second caller waits for the first run instead of starting its own; a
+// build that fails stores nothing and fails its own test.
+var loopTemplates = struct {
 	sync.Mutex
-	root  string
-	byKey map[string]*policyTemplate
-}{byKey: map[string]*policyTemplate{}}
+	byUpstream map[string]*loopTemplate
+}{byUpstream: map[string]*loopTemplate{}}
 
-// sharedPolicyTemplate returns the template for one adoptedPolicyFixture argument pair,
-// building it with runAdoptedPolicyLoop on first use. The build installs the git shim
-// with t.Setenv, so its callers stay serial.
-func sharedPolicyTemplate(t *testing.T, limit, lines int) *policyTemplate {
+// sharedLoopTemplate returns the template for an upstream that holds files, building it with
+// runAdoptedLoop on first use. The build installs the git shim with t.Setenv, so its callers
+// stay serial.
+func sharedLoopTemplate(t *testing.T, files map[string]string) *loopTemplate {
 	t.Helper()
-	policyTemplates.Lock()
-	defer policyTemplates.Unlock()
-	key := fmt.Sprintf("policy-%d-%d", limit, lines)
-	if template, ok := policyTemplates.byKey[key]; ok {
+	loopTemplates.Lock()
+	defer loopTemplates.Unlock()
+	key := publicTree(files).digest()[:12] // short: Windows bounds the length of a path below it
+	if template, ok := loopTemplates.byUpstream[key]; ok {
 		return template
 	}
-	if policyTemplates.root == "" {
-		root, err := os.MkdirTemp("", "praetor-dogfood-templates-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		policyTemplates.root = root
+	root, err := sharedFolder()
+	if err != nil {
+		t.Fatal(err)
 	}
-	evidence := filepath.Join(policyTemplates.root, key, "evidence")
-	template := &policyTemplate{evidence: evidence, report: runAdoptedPolicyLoop(t, limit, lines, evidence)}
-	policyTemplates.byKey[key] = template
+	evidence := filepath.Join(root, key, "evidence")
+	template := &loopTemplate{evidence: evidence, report: runAdoptedLoop(t, files, evidence)}
+	loopTemplates.byUpstream[key] = template
 	return template
 }
 
-// runAdoptedPolicyLoop applies Praetor to the policy fixture of adoptedPolicyFixture through
-// RunPublicLoop, its evidence under artifactDir, and returns the verified report.
-func runAdoptedPolicyLoop(t *testing.T, limit, lines int, artifactDir string) *PublicLoopReport {
+// runAdoptedLoop applies Praetor to an upstream that holds files through RunPublicLoop, its
+// evidence under artifactDir, and returns the verified report.
+func runAdoptedLoop(t *testing.T, files map[string]string, artifactDir string) *PublicLoopReport {
 	t.Helper()
-	manifest := fmt.Sprintf("version: 1\nrepository:\n  owner: example\n  name: fixture\nprofiles: [framework]\noverrides:\n  complexity:\n    max_func_loc: %d\n", limit)
-	opts, _ := publicLoopFixture(t, map[string]string{
-		"fixture.go": publicPolicyFunction(lines), ".standards.yaml": manifest,
-	})
+	opts, _ := publicLoopFixture(t, files)
 	opts.Apply = true
 	opts.ArtifactDir = artifactDir
 	report, err := RunPublicLoop(t.Context(), opts)
 	if err != nil || !report.Verified {
-		t.Fatalf("policy adoption failed: %v (%+v)", err, report)
+		t.Fatalf("adoption failed: %v (%+v)", err, report)
 	}
 	return report
 }
 
-func removeFixtureTemplates() error {
-	policyTemplates.Lock()
-	defer policyTemplates.Unlock()
-	if policyTemplates.root == "" {
-		return nil
-	}
-	return os.RemoveAll(policyTemplates.root)
-}
-
-// copyPolicyTemplate gives one test its own copy of the template's evidence directory,
+// copyLoopTemplate gives one test its own copy of the template's evidence directory,
 // checkout included, and a report whose paths name that copy. The report is copied through
 // its JSON form; the policy members JSON leaves out are restored from the template.
-func copyPolicyTemplate(t *testing.T, template *policyTemplate) *PublicLoopReport {
+func copyLoopTemplate(t *testing.T, template *loopTemplate) *PublicLoopReport {
 	t.Helper()
 	evidence := filepath.Join(t.TempDir(), "evidence")
 	copyFixtureTree(t, template.evidence, evidence)
@@ -242,6 +234,7 @@ func TestAdoptedPolicyFixtureCopiesAreIndependent(t *testing.T) {
 			t.Fatalf("copied checkout digest %s, verified tree %s", got, want)
 		}
 	}
+	requireApart(t, a.Checkout, b.Checkout)
 	if firstAnchor.Policy != a.Plan.EffectivePolicy || firstAnchor.Policy.Manifest == nil || a.Plan.EffectivePolicy == b.Plan.EffectivePolicy {
 		t.Fatal("anchor must alias its own copy's planned policy, manifest restored, never another copy's")
 	}
@@ -254,6 +247,37 @@ func TestAdoptedPolicyFixtureCopiesAreIndependent(t *testing.T) {
 		t.Fatal("a change to one report copy reached another")
 	}
 	assertHiddenPolicyCopied(t, a.Plan.EffectivePolicy, b.Plan.EffectivePolicy)
+}
+
+// requireApart refuses a file of first, its git objects included, that shares its storage with the same file of second: a test
+// that damages an object would damage it for every other copy.
+func requireApart(t *testing.T, first, second string) {
+	t.Helper()
+	objects := 0
+	err := filepath.WalkDir(first, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || !entry.Type().IsRegular() {
+			return walkErr
+		}
+		rel, err := filepath.Rel(first, path)
+		if err != nil {
+			return err
+		}
+		one, errOne := os.Stat(path)
+		other, errOther := os.Stat(filepath.Join(second, rel))
+		if err := errors.Join(errOne, errOther); err != nil {
+			return err
+		}
+		if os.SameFile(one, other) {
+			t.Errorf("two copies share the storage of %s", rel)
+		}
+		if strings.HasPrefix(filepath.ToSlash(rel), ".git/objects/") {
+			objects++
+		}
+		return nil
+	})
+	if err != nil || objects == 0 {
+		t.Fatalf("compare two copies: %v, %d git objects", err, objects)
+	}
 }
 
 // assertHiddenPolicyCopied holds two copies' manifests and catalog artifacts equal in content
