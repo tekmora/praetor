@@ -208,8 +208,8 @@ func (p sharedPreset) answered(value, matcher string) bool {
 	return off
 }
 
-// disables reports whether the packageRules of the preset turn updates of value off. Only a plain rule does: matcher,
-// enabled false and at most a description. A later rule that may apply to value takes that back. The preset's own
+// disables reports whether the packageRules of the preset turn updates of value off. Plain rules require a matcher and
+// enabled false. They may also carry a description and the engine age. A later rule that may apply to value takes that back. The preset's own
 // extends is not read: Renovate resolves it first, and it takes lower precedence than the settings of the file
 // (docs.renovatebot.com/config-overview/).
 func (p sharedPreset) disables(value, matcher string) bool {
@@ -291,7 +291,7 @@ func (p sharedPreset) entries(data []byte, paths []string, branch string) ([3]ow
 		files, err = renderRenovateRule(declared)
 	}
 	engine, engineErr := renderRenovateEngineRule()
-	formerEngine, formerEngineErr := formerEngineRule()
+	formerEngine, formerEngineErr := formerEngineRules()
 	pin, pinErr := renderRenovatePinManager(branch)
 	formerPins, formerPinsErr := formerEnginePins(branch, forge.FallbackDefaultBranch)
 	out, foreign := ruledOut(rules)
@@ -299,7 +299,7 @@ func (p sharedPreset) entries(data []byte, paths []string, branch string) ([3]ow
 		{member: "packageRules", name: filesEntryName, description: renovateRuleDescription, want: files,
 			earlier: isWrittenFilesRule, has: p.has(declared, "matchFileNames"), foreign: foreign, out: out},
 		{member: "packageRules", name: engineEntryName, description: renovateEngineDescription, want: engine,
-			earlier: sameAsOneOf(formerEngine), has: p.has(renovateEngineNames(), "matchPackageNames"), foreign: foreign, out: out},
+			earlier: sameAsOneOf(formerEngine...), has: p.has(renovateEngineNames(), "matchPackageNames"), foreign: foreign, out: out},
 		{member: "customManagers", name: pinEntryName, description: renovatePinDescription, want: pin,
 			earlier: sameAsOneOf(formerPins...),
 			has:     branch == forge.FallbackDefaultBranch && slices.ContainsFunc(p.managers, sameAsOneOf(pin))},

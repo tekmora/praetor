@@ -1,0 +1,3 @@
+type: fixed
+title: Include a seven-day minimum release age on the disabled Renovate engine rule so Semgrep accepts generated configurations.
+issue: '#2337'

@@ -150,6 +150,12 @@ func mergeEnginePin(ctx context.Context, s *adoptSession, data []byte) ([]byte, 
 
 // mergeRenovateEngineRule ensures Renovate configuration disables automatic bumps for Praetor engine packages.
 func mergeRenovateEngineRule(ctx context.Context, data []byte) ([]byte, bool, error) {
+	return planRenovateEngineRule(ctx, data, true)
+}
+
+// Adoption refreshes the previous generated rule. Audit only checks that
+// the selector still disables every engine package.
+func planRenovateEngineRule(ctx context.Context, data []byte, refresh bool) ([]byte, bool, error) {
 	text, crlf, err := normalizeRenovateDocument(data)
 	if err != nil {
 		return nil, false, err
@@ -165,7 +171,7 @@ func mergeRenovateEngineRule(ctx context.Context, data []byte) ([]byte, bool, er
 	if err != nil {
 		return nil, false, err
 	}
-	next, changed, err := withRenovateEngineRule(rules)
+	next, changed, err := withRenovateEngineRule(rules, refresh)
 	if err != nil || !changed {
 		return nil, changed, err
 	}
@@ -176,17 +182,40 @@ func mergeRenovateEngineRule(ctx context.Context, data []byte) ([]byte, bool, er
 	return []byte(util.RestoreLineEndings(string(encoded), crlf)), true, nil
 }
 
-// renderRenovateEngineRule is the packageRules entry that turns updates of the engine packages off.
+// Semgrep's renovate-missing-minimum-release-age also checks disabled
+// package selectors. Keep the guard local to the disabled engine rule.
+const renovateEngineMinimumAge = "7 days"
+
+// renderRenovateEngineRule builds the disabled selector for all current engine names.
 func renderRenovateEngineRule() (jsontext.Value, error) {
-	raw, err := json.Marshal(renovateRule{Description: renovateEngineDescription, MatchPackageNames: renovateEngineNames()}, json.Deterministic(true))
+	return engineRuleWithAge(renovateEngineNames(), renovateEngineMinimumAge)
+}
+
+// engineRuleWithAge renders both the current format and its age-free predecessor.
+func engineRuleWithAge(names []string, age string) (jsontext.Value, error) {
+	raw, err := json.Marshal(renovateRule{
+		Description: renovateEngineDescription, MatchPackageNames: names, MinimumReleaseAge: age,
+	}, json.Deterministic(true))
 	if err != nil {
 		return nil, fmt.Errorf("render engine Renovate rule: %w", err)
 	}
 	return raw, nil
 }
 
+// refreshPreviousEngineRule limits migration to entries produced by earlier releases.
+func refreshPreviousEngineRule(rules []jsontext.Value, found int, refresh bool) (bool, error) {
+	if !refresh || found < 0 {
+		return false, nil
+	}
+	previous, err := formerEngineRules()
+	if err != nil {
+		return false, err
+	}
+	return sameAsOneOf(previous...)(rules[found]), nil
+}
+
 // withRenovateEngineRule appends or updates the packageRule entry that disables engine package updates.
-func withRenovateEngineRule(rules []jsontext.Value) ([]jsontext.Value, bool, error) {
+func withRenovateEngineRule(rules []jsontext.Value, refresh bool) ([]jsontext.Value, bool, error) {
 	found, err := findRenovateRule(rules, renovateEngineDescription, "packageRules")
 	if err != nil {
 		return nil, false, err
@@ -197,7 +226,10 @@ func withRenovateEngineRule(rules []jsontext.Value) ([]jsontext.Value, bool, err
 		return nil, false, renovateUnsafe("a later packageRules entry may re-enable engine packages after the owned engine rule")
 	}
 	if covered {
-		return rules, false, nil
+		upgrade, err := refreshPreviousEngineRule(rules, found, refresh)
+		if err != nil || !upgrade {
+			return rules, false, err
+		}
 	}
 	raw, err := renderRenovateEngineRule()
 	if err != nil {
@@ -214,6 +246,12 @@ func withRenovateEngineRule(rules []jsontext.Value) ([]jsontext.Value, bool, err
 	return append(next, raw), true, nil
 }
 
+// isEngineAgeMember recognizes the engine age only on a package selector.
+func isEngineAgeMember(rule jsontext.Value, matcher, name string) bool {
+	return matcher == "matchPackageNames" && name == "minimumReleaseAge" && entryMember(rule, name) == renovateEngineMinimumAge
+}
+
+// renovateDisablingPatterns counts only an unconditional exclusion for the requested matcher.
 func renovateDisablingPatterns(rule jsontext.Value, matcher string) ([]string, bool) {
 	object, _ := decodeRenovateRule(rule)
 	if object == nil {
@@ -221,6 +259,9 @@ func renovateDisablingPatterns(rule jsontext.Value, matcher string) ([]string, b
 	}
 	for i := 0; i < len(object) && i < maxRenovatePatterns; i++ {
 		name := object[i].Name
+		if isEngineAgeMember(rule, matcher, name) {
+			continue
+		}
 		if !renovateEquivalentMembers[name] && name != matcher {
 			return nil, false
 		}

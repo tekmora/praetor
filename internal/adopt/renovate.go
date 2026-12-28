@@ -130,6 +130,7 @@ type renovateRule struct {
 	Description       string   `json:"description"`
 	MatchFileNames    []string `json:"matchFileNames,omitempty"`
 	MatchPackageNames []string `json:"matchPackageNames,omitempty"`
+	MinimumReleaseAge string   `json:"minimumReleaseAge,omitempty"`
 	Enabled           bool     `json:"enabled"`
 }
 
