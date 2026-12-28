@@ -475,6 +475,9 @@ jobs:
       # go test's 10-minute default per package: on windows-latest internal/operationalsync
       # alone took 557 s, most of it a nested go test over a repository copy, so the default
       # was one slow runner away from a panic that names no failing test.
+      # The adoption suite and both CLI halves spend minutes hashing test inputs after
+      # a pass. Run those selections once without storing test results. Keep result
+      # caching for the main package list and the build cache for every selection.
       # go test -json keeps each test's elapsed time, which the plain output drops, so a package that
       # runs close to the 30-minute bound on one platform can be profiled from the uploaded file
       # (internal/adopt on Windows). Each go test run writes its stream to a file and the step prints
@@ -539,20 +542,7 @@ jobs:
           else
             echo "run-1 skipped: no selected packages outside adopt and CLI"
           fi
-          if [ "$ADOPT" = true ]; then
-            go test -json -timeout 30m "${adopt##-*}" > "$RUNNER_TEMP/run-2.json" 2>&1 || status=$?
-            show "$RUNNER_TEMP/run-2.json"
-          else
-            echo "run-2 skipped: adopt is not selected"
-          fi
-          if [ "$CLI" = true ]; then
-            go test -json -timeout 30m -run "$cli_half" "${cli##-*}" > "$RUNNER_TEMP/run-3.json" 2>&1 || status=$?
-            show "$RUNNER_TEMP/run-3.json"
-            go test -json -timeout 30m -skip "$cli_half" "${cli##-*}" > "$RUNNER_TEMP/run-4.json" 2>&1 || status=$?
-            show "$RUNNER_TEMP/run-4.json"
-          else
-            echo "run-3/run-4 skipped: CLI is not selected"
-          fi
+          source .github/scripts/portability_isolated.sh "$adopt" "$cli" "$cli_half"
           exit "$status"
         env:
           ADOPT: ${{ steps.scope.outputs.adopt }}
@@ -1010,20 +1000,7 @@ jobs:
             echo "run-1 skipped: no selected packages outside adopt and CLI for shard $SHARD"
           fi
           if [ "$SHARD" = 1 ]; then
-            if [ "$ADOPT" = true ]; then
-              go test -json -timeout 30m "${adopt##-*}" > "$RUNNER_TEMP/run-2.json" 2>&1 || status=$?
-              show "$RUNNER_TEMP/run-2.json"
-            else
-              echo "run-2 skipped: adopt is not selected"
-            fi
-            if [ "$CLI" = true ]; then
-              go test -json -timeout 30m -run "$cli_half" "${cli##-*}" > "$RUNNER_TEMP/run-3.json" 2>&1 || status=$?
-              show "$RUNNER_TEMP/run-3.json"
-              go test -json -timeout 30m -skip "$cli_half" "${cli##-*}" > "$RUNNER_TEMP/run-4.json" 2>&1 || status=$?
-              show "$RUNNER_TEMP/run-4.json"
-            else
-              echo "run-3/run-4 skipped: CLI is not selected"
-            fi
+            source .github/scripts/portability_isolated.sh "$adopt" "$cli" "$cli_half"
           fi
           exit "$status"
         env:
