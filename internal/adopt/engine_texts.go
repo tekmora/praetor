@@ -224,7 +224,7 @@ func (e *engineFiles) addScaffold(body flavor.PlannedTemplate, exceptions []rule
 	return e.write(body.Path, excepted)
 }
 
-// addSecretsGate records the secrets gate program, of which no earlier text is recorded.
+// addSecretsGate records the current program and its refreshable earlier texts.
 func (e *engineFiles) addSecretsGate() error {
 	for _, rel := range secretsGatePaths() {
 		data, err := secretsassets.Read(strings.TrimPrefix(rel, secretsassets.Directory+"/"))
@@ -234,6 +234,7 @@ func (e *engineFiles) addSecretsGate() error {
 		if err := e.write(rel, string(data)); err != nil {
 			return err
 		}
+		e.path(rel).earlier = append(e.path(rel).earlier, priorSecretsGateDigests[rel])
 		e.path(rel).remedy = readoptRemedy()
 	}
 	return nil

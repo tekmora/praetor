@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- Adoption updates the holder name on unedited skills, the REUSE lock and
+  Markdown, API and secrets checks while preserving local edits (#2356).
+
 - Preflight composed agent context before writing canonical instructions, so
   projection-budget failures preserve existing canonical and vendor files.
 - Skill audits retain bounded per-root outcomes and fail invalid or incomplete

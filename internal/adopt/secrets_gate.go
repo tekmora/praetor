@@ -141,6 +141,16 @@ func (s *adoptSession) recordSecretsBaseline(ctx context.Context, opts secretsca
 	return nil
 }
 
+// Only the byte-exact programs shipped before #2356 may refresh without force.
+var priorSecretsGateDigests = map[string]map[string]string{
+	secretsassets.Directory + "/" + secretsassets.GateFile: {
+		"272e291b3fd96c4a81d3517ddc53058bac26271e9b0aca31a636c6352c25faa0": "before scanning HEAD (7002f4647055)",
+		"263e8402c5a1175e28ecc487636be02abfef3c06b2126d57826de3cd5eb113df": "earlier holder spelling",
+	},
+	secretsassets.Directory + "/" + secretsassets.PlaceholderFile: {"fa540b32ff49f2c6faebd731d8d4351474ece4ddf9442b5d073022a5edd4ab5f": "earlier holder spelling"},
+	secretsassets.Directory + "/" + secretsassets.RulesGenFile:    {"0d2994613070c2766a7a3acfb3a8a6a1cf9942a345c27c25af13589fb0950870": "earlier holder spelling"},
+}
+
 func (s *adoptSession) scaffoldSecretsGateAssets(ctx context.Context) error {
 	for _, rel := range secretsGatePaths() {
 		data, err := secretsassets.Read(strings.TrimPrefix(rel, secretsassets.Directory+"/"))
@@ -149,8 +159,10 @@ func (s *adoptSession) scaffoldSecretsGateAssets(ctx context.Context) error {
 		}
 		if _, err := s.scaffoldFile(ctx, scaffold{
 			rel: rel, perm: filePerm, content: data, auditLocked: true,
-			created:  "Scaffolded locked secrets gate program",
-			verified: "Existing secrets gate program preserved; audit verifies canonical text",
+			prior:     priorSecretsGateDigests[rel],
+			refreshed: "Refreshed the locked secrets gate program",
+			created:   "Scaffolded locked secrets gate program",
+			verified:  "Existing secrets gate program preserved; audit verifies canonical text",
 		}); err != nil {
 			return fmt.Errorf("reconcile %s: %w", rel, err)
 		}

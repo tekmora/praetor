@@ -12,7 +12,10 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// formerLicenceSHA is the former pin of the shared licence gate: a reviewed commit, which the embedded definition serves.
+// adopterLicenceSHA is the reviewed licence revision used by Amussis.
+const adopterLicenceSHA = "bd6b5c75541a85fec9785a37ee5ca6192ae45a03"
+
+// formerLicenceSHA is the former pin of the shared licence gate.
 const formerLicenceSHA = "5a2700ef8898bc377f0f9d13d5c95abf54f0fa4c"
 
 // atFormerCommit returns files with their calls of an unreviewed commit moved to the former pin.
@@ -39,6 +42,8 @@ func TestReviewedWorkflowCommit(t *testing.T) {
 	}{
 		{PluranoHoristesLicenceAction, PluranoHoristesLicenceWorkflowSHA, true},
 		{PluranoHoristesLicenceAction, formerLicenceSHA, true},
+		{PluranoHoristesLicenceAction, adopterLicenceSHA, true},
+		{PluranoHoristesSecretScanAction, adopterLicenceSHA, false},
 		{PluranoHoristesLicenceAction, rawForgeSHA, false},
 		{PluranoHoristesLicenceAction, PluranoHoristesSecretScanWorkflowSHA, false},
 		{PluranoHoristesSecretScanAction, formerLicenceSHA, false},

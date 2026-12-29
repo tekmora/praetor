@@ -107,7 +107,7 @@ reader never consults the CLI login (`TestRulesAuditRemoteReadsWithItsFlags`,
 
 The definition serves every commit the engine lists as reviewed
 (`reviewedWorkflowCommits` in `internal/forge/workflow_reviewed.go`): each pin, and
-the former licence pin `5a2700ef`. A commit is listed after someone has read the file
+the licence revisions `5a2700ef` and `bd6b5c75`. A commit is listed after someone has read the file
 at it and found its inputs and job names in the definition. A listed commit needs no
 forge read, so an audit without a token, an offline audit, the merge queue check and
 the commands that write a ruleset treat it as they treat the pin
