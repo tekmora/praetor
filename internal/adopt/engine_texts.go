@@ -235,7 +235,6 @@ func (e *engineFiles) addSecretsGate() error {
 			return err
 		}
 		e.path(rel).earlier = append(e.path(rel).earlier, priorSecretsGateDigests[rel])
-		e.path(rel).remedy = readoptRemedy()
 	}
 	return nil
 }
