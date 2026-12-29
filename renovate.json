@@ -302,6 +302,11 @@
       "matchPackageNames": ["https://github.com/plurano/horistes"],
       "minimumReleaseAge": null,
       "groupName": "shared horistes workflow pins"
+    },
+    {
+      "description": "The shared web version set of the console gets a pull request of its own: the console's checks judge the 19 packages it moves together, and an update of another part of the repository that stays red does not hold it up.",
+      "matchPackageNames": ["@sveltesentio/versions"],
+      "groupName": "shared web versions"
     }
   ]
 }
