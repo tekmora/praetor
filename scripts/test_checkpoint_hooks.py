@@ -1296,7 +1296,7 @@ class NativeLefthook(unittest.TestCase):
             pid = int((scratch / "pid").read_text())
             other = self.linked_worktree(self.root / f".claude/worktrees/{name}", f"checkpoint/{name}")
             for index, parent in enumerate((self.root, other)):
-                gate = self.linked_worktree(parent / f".standards/worktrees/gate-{pid}-1", f"checkpoint/live-{name}-{index}")
+                gate = self.linked_worktree(parent / f".standards/worktrees/gate-{pid}-{time.time_ns()}", f"checkpoint/live-{name}-{index}")
                 (gate / "README.md").write_text("live gate dirty\n")
             result = self.engine_checkpoint("stop", "live-session")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

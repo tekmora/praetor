@@ -1744,6 +1744,8 @@ class CheckpointTests(unittest.TestCase):
             (["/usr/bin/praetorctl", "gate", "run"], True),
             (["/tmp/go-build1/b001/exe/standardsctl", "gate", "run"], True),
             (["praetorctl.exe", "gate"], True),
+            (["STANDARDSCTL.EXE", "gate", "run"], os.name == "nt"),
+            (["Praetorctl", "gate"], os.name == "nt"),
             (["praetorctl"], False),
             (["praetorctl", "state", "gate"], False),
             (["praetorctl-old", "gate"], False),
@@ -1752,6 +1754,36 @@ class CheckpointTests(unittest.TestCase):
         ):
             with self.subTest(argv=argv), patched("checkpoint", reader, return_value=argv):
                 self.assertIs(checkpoint_tree._live_gate_pid(1), live)
+
+    @unittest.skipUnless(os.name == "nt" or Path("/proc/self/stat").is_file(), "needs /proc or Windows")
+    def test_gate_scratch_older_than_its_process_is_not_skipped(self):
+        """A gate that got the number of an ended one does not own what that one left behind."""
+        folder = self.root / ".standards/worktrees"
+        now, hour, pid = time.time_ns(), 3600 * 10**9, os.getpid()
+        with patched("checkpoint", "_live_gate_pid", return_value=True):
+            for created, owned in ((now, True), (now + hour, True), (now - 24 * hour, False), (1, False)):
+                with self.subTest(created=created):
+                    path = folder / f"gate-{pid}-{created}"
+                    self.assertIs(checkpoint_tree._is_gate_scratch(path, {self.root}), owned)
+            unread = folder / f"gate-2147483647-{now}"
+            self.assertFalse(checkpoint_tree._is_gate_scratch(unread, {self.root}))
+
+    def test_process_start_is_read_within_the_slack(self):
+        """A child started now carries this moment; the bound holds on either side of the slack."""
+        reader = "_read_windows_process" if os.name == "nt" else "_proc_start_ns"
+        slack = checkpoint_tree.GATE_START_SLACK_NS
+        for start, ran in ((100, True), (100 + slack, True), (101 + slack, False), (0, False)):
+            with self.subTest(start=start), patched("checkpoint", reader, return_value=start):
+                self.assertIs(checkpoint_tree._started_by(1, 100), ran)
+        if os.name != "nt" and not Path("/proc/self/stat").is_file():
+            return
+        before = time.time_ns()
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+            try:
+                self.assertTrue(checkpoint_tree._started_by(child.pid, time.time_ns()))
+                self.assertFalse(checkpoint_tree._started_by(child.pid, before - 2 * slack))
+            finally:
+                child.communicate(b"\n", timeout=30)
 
     @unittest.skipUnless(os.name == "nt", "reads a command line from Windows")
     def test_windows_command_line_is_read_and_bounded(self):
@@ -3747,6 +3779,7 @@ class MinimalPythonBundle(unittest.TestCase):
             spec.loader.exec_module(tree)
         self.assertIsNone(tree.ctypes)
         self.assertEqual(tree._windows_argv(os.getpid()), [])
+        self.assertIsNone(tree._read_windows_process(os.getpid(), tree._windows_start_ns))
 
     def test_ordered_map_keeps_order_and_bounds_threads(self):
         seen = []

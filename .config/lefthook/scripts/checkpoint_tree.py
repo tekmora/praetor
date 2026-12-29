@@ -217,17 +217,21 @@ def _worktree_base_ahead(path, cfg, budget):
     return ahead
 
 
-GATE_SCRATCH_RE = re.compile(r"gate-([1-9][0-9]{0,9})-[0-9]{1,20}")
+GATE_SCRATCH_RE = re.compile(r"gate-([1-9][0-9]{0,9})-([0-9]{1,20})")
 MAX_GATE_CMDLINE = 16 * 1024
 # The command's two names: a gate started with `go run ./cmd/standardsctl` has the second.
 GATE_PROGRAMS = ("praetorctl", "standardsctl")
 # OpenProcess access right and NtQueryInformationProcess class for reading a command line.
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_COMMAND_LINE = 60
+# 1970 in the 100 ns steps since 1601 that Windows counts.
+WINDOWS_UNIX_EPOCH = 116444736000000000
+# How far the clock behind a process's start may lie from the one that named its worktree.
+GATE_START_SLACK_NS = 2 * 10**9
 
 
-def _gate_scratch_pid(resolved, worktree_paths=None):
-    """Recognize a gate path beneath a listed checkout, or without paths beneath any folder."""
+def _gate_scratch_owner(resolved, worktree_paths=None):
+    """Read pid and creation time from a gate path beneath a listed checkout, or beneath any."""
     for candidate in (resolved, *resolved.parents)[:256]:
         match = GATE_SCRATCH_RE.fullmatch(candidate.name)
         if match is None:
@@ -238,8 +242,14 @@ def _gate_scratch_pid(resolved, worktree_paths=None):
             and parent.parent.name == ".standards"
             and (worktree_paths is None or parent.parent.parent in worktree_paths)
         ):
-            return int(match[1])
+            return int(match[1]), int(match[2])
     return None
+
+
+def _gate_scratch_pid(resolved, worktree_paths=None):
+    """Recognize a gate path and name the process that made it."""
+    owner = _gate_scratch_owner(resolved, worktree_paths)
+    return owner and owner[0]
 
 
 def _proc_argv(pid):
@@ -254,13 +264,36 @@ def _proc_argv(pid):
     return [os.fsdecode(word) for word in raw.rstrip(b"\0").split(b"\0")]
 
 
-def _windows_command_line(pid):
-    """Read a process's command line from Windows, which has no /proc; empty when unreadable."""
+def _proc_start_ns(pid):
+    """Read when a process started, in Unix nanoseconds, from /proc; 0 when unreadable."""
+    try:
+        with Path(f"/proc/{pid}/stat").open("rb") as stream:
+            # The name in parentheses may hold spaces; the start is the 20th field after it.
+            ticks = int(stream.read(MAX_GATE_CMDLINE).rpartition(b")")[2].split()[19])
+        boot = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        return boot + ticks * 10**9 // os.sysconf("SC_CLK_TCK")
+    except (AttributeError, IndexError, OSError, ValueError):
+        return 0
+
+
+def _read_windows_process(pid, read):
+    """Give read a handle to a process Windows lets this user query; None without one."""
     if ctypes is None:
-        return ""
+        return None
     kernel32 = ctypes.WinDLL("kernel32")
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        return read(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_command_line(handle):
+    """Read a process's command line from Windows, which has no /proc; empty when unreadable."""
     query = ctypes.WinDLL("ntdll").NtQueryInformationProcess
     query.argtypes = (
         ctypes.c_void_p,
@@ -269,24 +302,29 @@ def _windows_command_line(pid):
         ctypes.c_ulong,
         ctypes.c_void_p,
     )
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
+    # A UNICODE_STRING, whose first field is the text's length in bytes, then the text.
+    header = 2 * ctypes.sizeof(ctypes.c_void_p)
+    answer = ctypes.create_string_buffer(header + MAX_GATE_CMDLINE)
+    if query(handle, PROCESS_COMMAND_LINE, answer, len(answer), None) != 0:
         return ""
-    try:
-        # A UNICODE_STRING, whose first field is the text's length in bytes, then the text.
-        header = 2 * ctypes.sizeof(ctypes.c_void_p)
-        answer = ctypes.create_string_buffer(header + MAX_GATE_CMDLINE)
-        if query(handle, PROCESS_COMMAND_LINE, answer, len(answer), None) != 0:
-            return ""
-    finally:
-        kernel32.CloseHandle(handle)
     end = header + int.from_bytes(answer.raw[:2], "little")
     return answer.raw[header:end].decode("utf-16-le", "replace")
 
 
+def _windows_start_ns(handle):
+    """Read when a process started, in Unix nanoseconds, from Windows; 0 when unreadable."""
+    times = ctypes.WinDLL("kernel32").GetProcessTimes
+    times.argtypes = (ctypes.c_void_p,) * 5
+    # Start, exit, kernel and user time, 64 bits each.
+    values = [ctypes.c_ulonglong() for _ in range(4)]
+    if not times(handle, *(ctypes.byref(value) for value in values)):
+        return 0
+    return (values[0].value - WINDOWS_UNIX_EPOCH) * 100
+
+
 def _windows_argv(pid):
     """Split a process's command line as Windows itself does."""
-    line = _windows_command_line(pid)
+    line = _read_windows_process(pid, _windows_command_line)
     if not line:
         return []
     split = ctypes.WinDLL("shell32").CommandLineToArgvW
@@ -307,17 +345,31 @@ def _windows_argv(pid):
 def _live_gate_pid(pid):
     """Require bounded command identity; a reused or unreadable PID fails closed."""
     argv = _windows_argv(pid) if os.name == "nt" else _proc_argv(pid)
-    return (
-        len(argv) >= 2
-        and Path(argv[0]).name.removesuffix(".exe") in GATE_PROGRAMS
-        and argv[1] == "gate"
-    )
+    if len(argv) < 2 or argv[1] != "gate":
+        return False
+    program = Path(argv[0]).name
+    if os.name == "nt":  # which finds a program whatever the case of its name
+        program = program.lower()
+    return program.removesuffix(".exe") in GATE_PROGRAMS
+
+
+def _started_by(pid, moment):
+    """Report whether a process already ran at a moment; an unknown start proves nothing."""
+    if os.name == "nt":
+        start = _read_windows_process(pid, _windows_start_ns) or 0
+    else:
+        start = _proc_start_ns(pid)
+    return 0 < start <= moment + GATE_START_SLACK_NS
 
 
 def _is_gate_scratch(resolved, worktree_paths):
     """Only a scratch checkout whose owning praetorctl gate is live can be skipped."""
-    pid = _gate_scratch_pid(resolved, worktree_paths)
-    return pid is not None and _live_gate_pid(pid)
+    owner = _gate_scratch_owner(resolved, worktree_paths)
+    if owner is None:
+        return False
+    pid, created = owner
+    # A later gate can get the number of the one that left the worktree behind.
+    return _live_gate_pid(pid) and _started_by(pid, created)
 
 
 def _existing_worktree(entry):

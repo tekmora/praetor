@@ -102,9 +102,9 @@ the link with `ln -sfn "$PRAETOR_TOOL_DIR/bin/semgrep" "$HOME/.local/bin/semgrep
 On stop, `checkpoint.py` also judges the linked worktrees changed in the last 24 hours that the
 stopping session touched (recorded per session from its tool calls; without a session id, every
 recent worktree, and the finding says ownership is unknown). Gate scratch
-(`.standards/worktrees/gate-<pid>-<n>` under any checkout of the repository) is skipped only
+(`.standards/worktrees/gate-<pid>-<time>` under any checkout of the repository) is skipped only
 while that pid is a live `praetorctl gate` or `standardsctl gate` process, read from
-`/proc/<pid>/cmdline` or, on Windows, from the system; a reused or unreadable pid fails closed. Abandoned gate scratch counts whichever session made it, and the
+`/proc/<pid>/cmdline` or, on Windows, from the system, and started before `<time>`; a reused or unreadable pid fails closed. Abandoned gate scratch counts whichever session made it, and the
 finding names the dead gate pid. Unfinished work in a judged worktree that
 `.workingdir/OPEN.md` does not name keeps the stop due, and a branch whose change already landed
 in the remote base counts as finished, as does one a merged pull request carried: its exact HEAD,
