@@ -590,8 +590,8 @@ into the record before its command starts:
   (`TestAGivenUpLineIsShownOnlyWhereTheClientShowsIt`).
 
 On Unix the command has 2 seconds before the hook asks its process group to stop.
-The hook kills that group 1 second later if necessary. On Windows the deadline kills
-the direct child immediately. Descendants can remain running.
+The hook kills that group 1 second later if necessary. On Windows the deadline ends
+the command and every process it started at once, through a job object.
 
 A try starts only where the event has those 3 seconds and half a second to store the outcome left,
 so a command never holds `post-compact` past 5 seconds of its 20-second limit

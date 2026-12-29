@@ -1,7 +1,8 @@
 //go:build unix
 
-// Process groups and POSIX signals exist only on Unix. command_bytes_other.go keeps
-// exec.CommandContext's direct-child handling elsewhere and says what differs.
+// Process groups and POSIX signals exist only on Unix. command_bytes_windows.go ends a job object
+// instead, and command_bytes_default.go keeps exec.CommandContext's direct-child handling
+// elsewhere.
 
 package util
 
