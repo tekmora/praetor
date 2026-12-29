@@ -1,0 +1,2 @@
+type: fixed
+title: 'State: a staged or unstaged diff of more than 8 MiB no longer stops state sync'

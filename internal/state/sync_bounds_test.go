@@ -1,7 +1,9 @@
 package state
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -276,4 +278,80 @@ func TestRunSyncProbeByteBound_3D(t *testing.T) {
 	_, err = runSyncProbe(t.Context(), root, probe, 0)
 	requireErrorContains(t, err,
 		fmt.Sprintf("cannot bind the Git index listing: it exceeds %d bytes after 1 records", probe.limit), syncReportIndex)
+}
+
+// TestStateSyncLargeDiff_3D: a text diff over the 8 MiB text cap syncs on either side of the index, an
+// untouched tree verifies, and one changed byte at the very end stales the marker.
+func TestStateSyncLargeDiff_3D(t *testing.T) {
+	line := strings.Repeat("x", 1023) + "\n"
+	large := strings.Repeat(line, contextopt.MaxTotalBytes/len(line)+1)
+	for _, staged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staged=%t", staged), func(t *testing.T) {
+			root := syncFixture(t)
+			write := func(content string) {
+				t.Helper()
+				writeIntegrityFile(t, filepath.Join(root, "tracked.txt"), content)
+				if staged {
+					stateFixtureGit(t, root, "add", "tracked.txt")
+				}
+			}
+			write(large + "end a\n")
+			if _, err := SyncState(t.Context(), root, "large diff"); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyStateSync(t.Context(), root); err != nil {
+				t.Fatalf("untouched tree: %v", err)
+			}
+			write(large + "end b\n")
+			if err := VerifyStateSync(t.Context(), root); err == nil {
+				t.Fatal("a changed last byte left the state current")
+			}
+		})
+	}
+}
+
+// TestPatchBinding_3D: the text is bound up to and at the limit, one byte more gives the digest, and the
+// split of the writes changes neither form.
+func TestPatchBinding_3D(t *testing.T) {
+	bind := func(limit int, parts ...string) string {
+		t.Helper()
+		patch := newPatchBinding(limit)
+		for _, part := range parts {
+			if n, err := patch.Write([]byte(part)); err != nil || n != len(part) {
+				t.Fatalf("write %q: %d, %v", part, n, err)
+			}
+		}
+		return patch.String()
+	}
+	if got := bind(4); got != "" {
+		t.Fatalf("empty patch = %q", got)
+	}
+	if got := bind(4, "ab", "cd"); got != "abcd" {
+		t.Fatalf("patch at its limit = %q", got)
+	}
+	over := bind(4, "ab", "cde")
+	if want := fmt.Sprintf("patch sha256:%x bytes:5", sha256.Sum256([]byte("abcde"))); over != want {
+		t.Fatalf("patch over its limit = %q, want %q", over, want)
+	}
+	if bind(4, "abcde") != over || bind(4, "a", "b", "c", "d", "e") != over {
+		t.Fatal("the split of the writes changed the digest")
+	}
+	if bind(4, "abcdf") == over {
+		t.Fatal("another last byte kept the digest")
+	}
+}
+
+// TestStateSyncLargeDiffDeadline: the deadline still ends a patch without a size limit, and git's failure
+// is reported beside it.
+func TestStateSyncLargeDiffDeadline(t *testing.T) {
+	root := syncFixture(t)
+	probe := stateGitProbes("available")[3]
+	probe.args = []string{"diff", "--no-such-option"}
+	_, err := runSyncProbe(t.Context(), root, probe, 0)
+	requireErrorContains(t, err, "bind state Git staged diff", "no-such-option")
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := runSyncProbe(ctx, root, stateGitProbes("available")[3], 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired deadline: %v", err)
+	}
 }

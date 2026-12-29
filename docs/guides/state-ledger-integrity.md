@@ -432,6 +432,9 @@ The binding is the SHA-256 of one JSON array that `stateBinding` in
 Git reports both full object IDs for a binary change. The binding therefore detects
 a same-size replacement without buffering a binary patch. If a binary change was
 already present at upgrade, run `praetorctl state sync .` once to refresh the marker.
+A diff of more than 8 MiB is hashed while git writes it, so its size does not stop the
+sync and a change of any byte of it still stales the marker
+(`TestStateSyncLargeDiff_3D` in `internal/state/sync_bounds_test.go`).
 
 The marker is the SHA-256 of that binding, a NUL byte and the `STATE.md` bytes before the
 marker (`stateLogHash`). The same inputs always give the same marker. Each untracked
@@ -464,6 +467,7 @@ The sync is bounded by bytes and time, not by the size of the repository:
 | Bound | Value | Reason |
 | :--- | :--- | :--- |
 | index listing | 16 MiB (`syncIndexBytes`) | the largest cap a bounded command accepts (`util.MaxCommandOutputBytes`), which `util.RefuseGitStatusFilters` also uses for its listings of the same tracked paths |
+| staged and unstaged diff | time only | a merge can stage a patch of any size; up to 8 MiB (`contextopt.MaxTotalBytes`) its text is bound, above that its SHA-256 and size (`patchBinding`) |
 | every other Git output | 8 MiB each (`contextopt.MaxTotalBytes`) | these grow with uncommitted changes, not with the repository |
 | HEAD and index-listing probes | 5 seconds (`util.GitProbeTimeout`) | establish the tracked-entry count before scaling tree walks |
 | tree-wide status, staged diff, unstaged diff and untracked-listing probes | 5 seconds + 1 second per complete 1,000 index entries, capped at 60 seconds | `scaledSyncProbeTimeout` gives slow hosts time proportional to the validated index; an earlier caller deadline always wins |

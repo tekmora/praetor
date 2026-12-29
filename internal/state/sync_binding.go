@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -185,11 +186,14 @@ func bindSidecar(ctx context.Context, root, name string) ([]string, error) {
 
 // syncGitProbe is one Git observation the state binding hashes: the name its errors use, the
 // byte cap on its output, whether the output is a NUL-terminated listing whose records an
-// overflow can count, what an operator does when the output outgrows the cap, and its argv.
+// overflow can count, whether it is a patch that is hashed as it arrives (then limit is the size
+// up to which its text itself is bound), what an operator does when the output outgrows the cap,
+// and its argv.
 type syncGitProbe struct {
 	label   string
 	limit   int
 	listing bool
+	patch   bool
 	remedy  string
 	args    []string
 }
@@ -214,9 +218,9 @@ func stateGitProbes(gitState string) []syncGitProbe {
 			args: []string{"ls-files", "-v", "--stage", "-z", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 		{label: "status", limit: contextopt.MaxTotalBytes, listing: true, remedy: syncShrinkChanges,
 			args: []string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
-		{label: "staged diff", limit: contextopt.MaxTotalBytes, remedy: syncShrinkChanges,
+		{label: "staged diff", limit: contextopt.MaxTotalBytes, patch: true,
 			args: []string{"diff", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=all", "--cached", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
-		{label: "unstaged diff", limit: contextopt.MaxTotalBytes, remedy: syncShrinkChanges,
+		{label: "unstaged diff", limit: contextopt.MaxTotalBytes, patch: true,
 			args: []string{"diff", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=all", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
 		{label: "untracked listing", limit: contextopt.MaxTotalBytes, listing: true, remedy: syncShrinkChanges,
 			args: []string{"ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(top,exclude).workingdir", gateReceiptExclude}},
@@ -247,14 +251,57 @@ func stateGitBinding(ctx context.Context, root, gitState string) ([]string, erro
 	return append(parts, untracked...), nil
 }
 
+// patchBinding is what the state binding holds of one patch: its text up to limit bytes, and above
+// that the SHA-256 and the size of the whole patch. The text of a merge can outgrow every buffer
+// (a staged archive of 8,965,144 bytes stopped the sync), while its digest still changes with each
+// byte. Smaller patches keep their text, so no existing ledger goes stale.
+type patchBinding struct {
+	limit int
+	size  int64
+	text  []byte
+	sum   hash.Hash
+}
+
+func newPatchBinding(limit int) *patchBinding {
+	return &patchBinding{limit: limit, sum: sha256.New()}
+}
+
+// Write hashes data and keeps its text while the whole patch fits the limit.
+func (p *patchBinding) Write(data []byte) (int, error) {
+	p.size += int64(len(data))
+	if p.size > int64(p.limit) {
+		p.text = nil
+	} else {
+		p.text = append(p.text, data...)
+	}
+	return p.sum.Write(data)
+}
+
+// String returns the bound form. No patch text can equal the digest form: git starts one with "diff ".
+func (p *patchBinding) String() string {
+	if p.size > int64(p.limit) {
+		return fmt.Sprintf("patch sha256:%x bytes:%d", p.sum.Sum(nil), p.size)
+	}
+	return string(p.text)
+}
+
 // runSyncProbe runs one probe within the bound scaled to the validated index count.
 // HEAD and the index listing receive zero entries and keep util.GitProbeTimeout.
-// Output that outgrows the probe's cap fails with the cap, for a listing the records
-// read before it, and the remedy. Any
+// A patch has no cap (patchBinding). Any other output that outgrows the probe's cap fails with the
+// cap, for a listing the records read before it, and the remedy. Any
 // other failure carries git's own diagnostic, which names the path git could not read, such as a
 // tracked file replaced by a named pipe: a tracked path is a state input and fails closed.
 func runSyncProbe(ctx context.Context, root string, probe syncGitProbe, indexEntries int) (string, error) {
 	timeout := scaledSyncProbeTimeout(ctx, indexEntries)
+	if probe.patch {
+		patch := newPatchBinding(probe.limit)
+		stderr, err := util.StreamGitTreeProbe(ctx, root, patch, timeout, probe.args...)
+		if err != nil {
+			return "", fmt.Errorf("bind state Git %s (%d index entries, bound %s): %w",
+				probe.label, indexEntries, timeout, util.CommandDiagnostic(err, stderr))
+		}
+		return patch.String(), nil
+	}
 	result, err := util.RunGitTreeProbe(ctx, root, probe.limit, timeout, probe.args...)
 	if err == nil {
 		return string(result.Stdout), nil
