@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -21,14 +22,10 @@ import (
 // indented case branches.
 var shfmtLauncherArgs = []string{"-d", "-i", "2", "-ci"}
 
-// shfmtExit runs shfmt -d -i 2 -ci over text and returns its exit status and output, or skips
-// where shfmt is not installed.
-func shfmtExit(t *testing.T, text string) (int, string) {
+// shfmtExit runs shfmt -d -i 2 -ci, the program at path shfmt, over text and returns its exit
+// status and output.
+func shfmtExit(t *testing.T, shfmt, text string) (int, string) {
 	t.Helper()
-	shfmt, err := exec.LookPath("shfmt")
-	if err != nil {
-		t.Skip("shfmt is not on PATH; the formatter stability of the launcher is not checked on this leg")
-	}
 	path := filepath.Join(t.TempDir(), "engine.sh")
 	mustWrite(t, path, text)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -48,10 +45,10 @@ func shfmtExit(t *testing.T, text string) (int, string) {
 	}
 }
 
-// Positive: shfmt -i 2 -ci leaves the launcher as it is, so an adopter's formatter hook does not
+// Positive: shfmt -i 2 -ci, at the version tools/go/go.mod pins, leaves the launcher as it is, so an adopter's formatter hook does not
 // rewrite a file adoption keeps following the engine pin (#1282).
 func TestEngineLauncher_Positive_StableUnderShfmt(t *testing.T) {
-	if code, out := shfmtExit(t, engineLauncherScript); code != 0 {
+	if code, out := shfmtExit(t, testsupport.PinnedShfmt(t), engineLauncherScript); code != 0 {
 		t.Fatalf("shfmt %s rewrites the launcher (exit %d):\n%s", strings.Join(shfmtLauncherArgs, " "), code, out)
 	}
 }
@@ -59,6 +56,7 @@ func TestEngineLauncher_Positive_StableUnderShfmt(t *testing.T) {
 // Negative: a trailing guard out of its column, and a joined one-line form shfmt splits into
 // lines without the guard, both fail.
 func TestEngineLauncher_Negative_ShfmtRefusesMisformattedLauncher(t *testing.T) {
+	shfmt := testsupport.PinnedShfmt(t)
 	padded := regexp.MustCompile(`(?m)^(\S.*\S) {2,}#$`)
 	if !padded.MatchString(engineLauncherScript) {
 		t.Fatal("no aligned trailing guard to misalign")
@@ -72,7 +70,7 @@ func TestEngineLauncher_Negative_ShfmtRefusesMisformattedLauncher(t *testing.T) 
 		if text == engineLauncherScript {
 			t.Fatalf("%s: the plant changed nothing", name)
 		}
-		if code, _ := shfmtExit(t, text); code != 1 {
+		if code, _ := shfmtExit(t, shfmt, text); code != 1 {
 			t.Errorf("%s: shfmt exit %d, want 1", name, code)
 		}
 	}
