@@ -752,6 +752,17 @@ bucket holds shapes the scanner reports without enforcing them. Each must yield 
 no violation, and a negative fixture must yield no measurement. So a measurement can neither
 disappear nor start to enforce unnoticed.
 
+`Verify` also walks `.config/hiss/testdata` the other way, from disk to catalog. Every file there
+must sit in a bucket (`positive`, `negative`, `gap` or `measured`) of a declared rule and language
+cell, and every directory above the buckets must name a declared rule, language or bucket, even
+when it is empty. Anything else fails the run: a loose file, an undeclared rule or language, an
+unknown bucket, a symlink, or a file in a directory nested inside a bucket. For each unowned
+subtree, the report names up to 64 file paths, and one summary counts the files it omits.
+`praetorctl hiss coverage --verify` prints at most 40 findings and always keeps those summaries
+among them. Replay and this walk read through one pinned handle of the corpus directory
+(`TestVerifyRejectsOrphanFixtures`, `TestVerifyReplaysPinnedCorpusAfterReplacement` and
+`TestVerifyBoundsUnownedSubtreeFindings` in `internal/hisscoverage/verify_test.go`).
+
 An incomplete scan (`ScanReport.Incomplete`: an unparseable file or an analysis-bound truncation) or
 a scan that examined zero files of the claim's language never certifies a positive, negative, gap,
 measured or delegated fixture (`internal/hisscoverage/verify.go`). A `gap/` fixture whose documented
@@ -773,8 +784,9 @@ For each bucket (`positive/`, `negative/`, `gap/`, `measured/`), the verifier ca
 listing of at most 4,096 directory entries and replay up to 256 regular files. It reads one
 additional entry to detect overflow. A 4,097th entry or a 257th regular file produces an
 incomplete-replay finding naming the bucket (`internal/hisscoverage/verify.go`).
-Subdirectories count toward the listing limit. The verifier skips their contents, so they
-consume none of the regular-file allowance. Use `*.txtar` archives for multi-file fixtures.
+Subdirectories count toward the listing limit. Replay skips their contents, so they consume none
+of the regular-file allowance; the ownership walk fails the run for any file they hold. Use
+`*.txtar` archives for multi-file fixtures. The walk lists at most 8,192 directories in total.
 `TestVerifyBucketDirectoryEntryBoundary`, `TestVerifyBucketPast256RegularFilesIsIncomplete` and
 `TestVerifyBucketDirectoriesDoNotConsumeFixtureBound` cover these limits and the handling of
 subdirectories in `internal/hisscoverage/replay_bucket_test.go`.

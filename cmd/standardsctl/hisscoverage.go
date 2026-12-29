@@ -173,17 +173,40 @@ func printCoverageNotices(report *hisscoverage.Report) {
 	}
 }
 
-// failContradictedCoverage prints contradicted findings and returns the ErrClaimUnsupported error.
+// failContradictedCoverage prints the findings and returns the ErrClaimUnsupported error. A
+// finding can contradict a claim or name an unowned path, so findings and claims are counted
+// apart.
 func failContradictedCoverage(report *hisscoverage.Report) error {
-	fmt.Printf("\n=== Coverage claims contradicted by their fixtures ===\n")
-	for i := 0; i < len(report.Findings) && i < maxCoverageFindingsPrinted; i++ {
-		fmt.Printf("  [FAIL] %s\n", report.Findings[i])
-	}
-	if len(report.Findings) > maxCoverageFindingsPrinted {
-		fmt.Printf("  ... and %d more\n", len(report.Findings)-maxCoverageFindingsPrinted)
-	}
-	return fmt.Errorf("%w: %d of %d claim(s) contradicted across %d fixture(s)",
+	fmt.Printf("\n=== Coverage verification findings ===\n")
+	printCoverageFindings(report.Findings)
+	return fmt.Errorf("%w: %d finding(s); %d claim(s) checked against %d fixture(s)",
 		hisscoverage.ErrClaimUnsupported, len(report.Findings), report.Claims, report.Fixtures)
+}
+
+// printCoverageFindings prints at most maxCoverageFindingsPrinted findings in report order. It
+// holds lines back for the subtree summaries, so the cap never hides which subtree omitted files.
+func printCoverageFindings(findings []hisscoverage.Finding) {
+	summaries := 0
+	for i := 0; i < len(findings); i++ {
+		if findings[i].Omitted > 0 {
+			summaries++
+		}
+	}
+	others := max(0, maxCoverageFindingsPrinted-summaries)
+	printed := 0
+	for i := 0; i < len(findings) && printed < maxCoverageFindingsPrinted; i++ {
+		if findings[i].Omitted == 0 {
+			if others == 0 {
+				continue
+			}
+			others--
+		}
+		fmt.Printf("  [FAIL] %s\n", findings[i])
+		printed++
+	}
+	if len(findings) > printed {
+		fmt.Printf("  ... and %d more finding(s) not printed\n", len(findings)-printed)
+	}
 }
 
 // printHissUsage answers a bare or help-token `hiss` invocation.
