@@ -865,10 +865,9 @@ rules:
           Level 2, and positive/cosign-installed-never-signs.yml installs cosign and only verifies;
           both fail. negative/level3-slsa-generator.yml calls the SLSA generator's reusable
           workflow by tag and signs with cosign, and passes. A reusable workflow of the repository
-          reaches Level 3 only when its attesting job builds first and downloads no artefact before
-          the attestation (internal/forge
-          TestMeasureProvenanceCreditsLevel3OnlyWhenTheReusableWorkflowBuilds; a fixture here is one
-          workflow file and cannot hold the caller and the called workflow). The measurement reads
+          reaches Level 3 only when attestation sits in its own job with no build steps (signing
+          isolated from build; internal/forge TestMeasureProvenanceIsolatesLevel3SigningFromBuild; a
+          fixture here is one workflow file and cannot hold the caller and the called workflow). The measurement reads
           which steps run, never what they cover or what a release published:
           gap/attests-a-file-never-released.yml attests and signs README.md, uploads its archives
           unattested, and passes. A live HISS-11 entry of the manifest's exceptions list that names

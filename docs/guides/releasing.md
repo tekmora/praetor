@@ -229,25 +229,174 @@ The measured level is the highest one any job reaches, following the
 | Level | What a job shows |
 | :--- | :--- |
 | 1 | `praetorctl provenance` writes a statement and nothing signs it |
-| 2 | `actions/attest-build-provenance`, or `actions/attest` without `sbom-path` and without a non-SLSA predicate, in the job; `cosign attest` or `attest-blob` with an SLSA provenance `--type`; or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job |
-| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml`, by a `vX.Y.Z` tag; or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) whose own job builds the artefacts and then runs GitHub's attestation action. GitHub documents [Build Level 3](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/increase-security-rating) only when the reusable workflow that builds the software also generates the attestation |
+| 2 | The job runs `actions/attest-build-provenance` or `actions/attest` in provenance mode. It can also use `cosign attest` or `attest-blob` with an SLSA provenance `--type`, or `cosign attest-blob --statement` over the file `praetorctl provenance -out` (or a `>` redirect) wrote earlier in the job. |
+| 3 | The job calls a reusable workflow of `slsa-framework/slsa-github-generator` whose name ends in `_slsa3.yml` by a `vX.Y.Z` tag, or it calls a reusable workflow of this repository (`./.github/workflows/<file>`, `on: workflow_call`) that separates the build from an isolated attestation job with both signing permissions. The isolation and handoff checks below apply to local calls. |
 
-For a reusable workflow of this repository, a build step must come before the attestation in the
-same job: `go build`, `cargo build`, `docker build` or `docker buildx build`, `goreleaser release`
-or `build` (as a command or through `goreleaser/goreleaser-action`), `docker/build-push-action`,
-`make` running a target, or an `npm run build`, `pnpm build` or `yarn build`. A bare `make`, and
-`make` with `--version`, `-n` or another option that only prints or checks, builds nothing the
-audit can rely on (`TestMeasureProvenanceNeedsAMakeTarget`). An `actions/download-artifact` or
-`gh run download` before the attestation makes it Level 2: a called workflow runs in its caller's
-workflow run, with the caller's
-[`github` context](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations),
-so the downloaded artefact may be the caller's build. So does an `actions/cache` or
-`actions/cache/restore` step whose `path` overlaps the attestation's `subject-path`, or any cache
-restore before an attestation that names its subject by digest, since the restored files may come
-from an earlier run (`TestMeasureProvenanceCountsACacheRestoreOfTheAttestedFiles`). The build
-step is recognised by its command, not by what it produces, so `make lint` counts as a build
-(`TestMeasureProvenanceCreditsLevel3OnlyWhenTheReusableWorkflowBuilds` in
-`internal/forge/provenance_workflow_test.go`).
+For `actions/attest`, omit `sbom-path` and use the default provenance mode or an explicit
+SLSA provenance `predicate-type`. A `predicate-path` or inline `predicate` without a type
+earns no provenance credit. A supplied SLSA predicate can earn at most Level 2.
+
+For a local reusable workflow, the audit checks whether user-defined build steps can reach
+the signing identity. This implements a conservative reading of
+[SLSA Build L3 isolation](https://slsa.dev/spec/v1.1/requirements) for the workflow files
+the audit can inspect. A local GitHub provenance attestation stays at Level 2 if any of the
+following checks fails. The audit reports the first unmet condition.
+
+- **Signing job.** Give the job only one `actions/download-artifact` step followed by
+  `actions/attest-build-provenance` or `actions/attest` steps. Pin every one of these actions
+  to a [full commit SHA](https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions).
+  Branches and tags can move. Each attestation must generate its own provenance. Supply
+  only `subject-path`. A caller or build job could supply the contents of a `predicate-path`,
+  a digest or a checksums file.
+- **Runners.** Give the upload and signing jobs each one literal
+  [standard GitHub-hosted runner label](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
+  such as `ubuntu-24.04`. A persistent self-hosted runner can carry build state into a
+  later signing job. Custom labels, groups, expressions and mixed label lists leave the
+  audit unable to establish isolation. The audit checks the selector in the file and
+  cannot verify which machine actually ran a job.
+- **Execution environment.** Omit `env` from the reusable workflow, the signing job and its
+  steps. Omit `container` and `services` from the signer. The signer permits no `run` steps,
+  checkout, cache, setup actions or other actions, even after signing. The calling job, the
+  upload job and the signing job must each run without a matrix.
+- **Handoff.** Set the download's `name` and `path` to literal strings. Use no other inputs,
+  dynamic condition or `continue-on-error`. Download into a subdirectory of the workspace. A path
+  such as `.` or `././` would let the signer cover the entire workspace. The name must
+  match exactly one upload from a direct `needs` dependency in this reusable workflow.
+  The audit compares names case-sensitively. For example, `Dist` and `dist` differ.
+  An upload with no name has the default name `artifact`. Expressions, patterns, other
+  runs and ambiguous uploads stay at Level 2. The audit checks for collisions with caller
+  jobs, other reusable calls and sibling jobs. A local action can hide an upload of any
+  name. Keep steps whose `uses` value starts with `./` out of the upload job and jobs that
+  can run before or alongside the signer.
+- **Subjects.** Each path or glob must be inside the download directory. For example, a
+  download into `dist/built` covers `dist/built/*.tar.gz`. It cannot cover `dist/**/*.tar.gz`
+  or `dist/built-extra/*`. Use workspace-relative paths with simple file names and optional
+  `*` or `?` wildcards in the subjects. Expressions, parent segments and all negation
+  patterns stay at Level 2.
+- **Permissions.** Grant both `id-token: write` and `attestations: write` to the signing job.
+  The reusable workflow must grant neither at workflow level. Every other job in that
+  workflow must explicitly withhold both, including jobs outside the signer's dependencies.
+  The calling job must also grant both writes. Its `permissions` block takes precedence
+  over the caller workflow's block. If the job omits the block, the workflow must grant
+  both writes. Omitting both blocks leaves the call at Level 2.
+
+### Level 3 workflow grammar
+
+For local Level 3, the producer is the job that uploads the files the signer downloads.
+Every key, action input and command in that job must match the tables below, including
+steps after the upload. Run at least one **Build** command before the upload. **Prepare**
+commands alone earn no build credit. A reachable GitHub provenance attestation stays at
+Level 2 if the producer falls outside this grammar.
+
+The audit reads workflow text. It cannot verify installed tools, lock files, dependencies,
+Make recipes, package scripts, runtime substitutions or archive contents. Review those
+separately. For example, `make lint` satisfies the target syntax even if it builds nothing.
+
+<!-- producer-grammar -->
+
+| Scope | Allowed keys |
+| :--- | :--- |
+| Job | `name`, `runs-on`, `needs`, `permissions`, `timeout-minutes`, `steps`, `outputs` |
+| Step | `name`, `id`, `uses`, `with`, `run` |
+
+| Command | Role | Switches | Value options |
+| :--- | :--- | :--- | :--- |
+| `go build` | Build | `-trimpath`, `-race`, `-v` | `-o`, `-tags`, `-ldflags` |
+| `go test` | Prepare | `-race`, `-v`, `-short` | `-count`, `-tags` |
+| `go mod download` | Prepare | None | None |
+| `mkdir -p` | Prepare | None | None |
+| `cargo test` | Prepare | None | None |
+| `corepack enable` | Prepare | None | None |
+| `pnpm install --frozen-lockfile` | Prepare | None | None |
+| `yarn install --immutable` | Prepare | None | None |
+| `yarn install --frozen-lockfile` | Prepare | None | None |
+| `make` | Build | None | `-C`, `-j` |
+| `cargo build` | Build | `--release`, `--locked`, `--workspace`, `--all-features`, `--no-default-features` | `-p`, `--package`, `--target`, `--features`, `--bin` |
+| `goreleaser release` | Build | `--clean` | None |
+| `goreleaser build` | Build | `--clean` | None |
+| `docker build` | Build | `--pull`, `--no-cache` | `-t`, `--tag`, `-f`, `--file`, `--target`, `--platform`, `-o`, `--output` |
+| `docker buildx build` | Build | `--pull`, `--no-cache` | `-t`, `--tag`, `-f`, `--file`, `--target`, `--platform`, `-o`, `--output` |
+| `npm ci` | Prepare | None | None |
+| `npm run build` | Build | None | None |
+| `pnpm build` | Build | None | None |
+| `pnpm run build` | Build | None | None |
+| `yarn build` | Build | None | None |
+| `yarn run build` | Build | None | None |
+
+| Action | Required input | Allowed inputs and values |
+| :--- | :--- | :--- |
+| `actions/checkout` | None | `fetch-depth=count`, `repository=${{ github.repository }}` |
+| `actions/setup-go` | cache | `cache=false`, `go-version=version`, `go-version-file=path` |
+| `actions/setup-node` | package-manager-cache | `node-version=version`, `node-version-file=path`, `package-manager-cache=false` |
+| `actions/upload-artifact` | path | `if-no-files-found=error`, `name=name`, `path=path` |
+| `docker/setup-buildx-action` | cache-binary | `cache-binary=false` |
+| `docker/setup-qemu-action` | cache-image | `cache-image=false` |
+
+<!-- /producer-grammar -->
+
+- **Job and steps.** Use literal outputs. Omit `env`, `defaults`, `container`, `services`,
+  `strategy`, `continue-on-error` and `if`, even when the value looks harmless. Each step
+  runs one script or one listed action. Use the hosted Linux or macOS default Bash shell
+  with no explicit `shell` or workflow shell override. Keep the working directory inside
+  the checkout. The caller, signer and other dependencies must omit `continue-on-error`
+  and omit `if` or use literal `true` or `${{ true }}`.
+- **Action inputs.** The tables use `key=value` to show the allowed YAML key and value.
+  Replace `count` with decimal digits, `name` and `version` with literal letters, digits,
+  dots, underscores or hyphens, and `path` with a literal checkout-relative path without
+  parent segments. Use the other values exactly as shown. Omit `archive` because disabling
+  archiving can change the upload name. A separate literal upload such as `sbom` can
+  precede `dist`. Keep unknown uploaders, including local actions and
+  `actions/upload-artifact/merge`, out of parallel jobs and caller jobs that could race
+  with the signer.
+- **Scripts.** Separate commands with newlines. A final list may use `&&` on one logical
+  line. Only a backslash immediately followed by a newline joins lines. Put comments
+  on separate lines. Omit carriage returns, here-documents, inline comments, shell
+  substitutions, pipes, `;`, `||` and background operators. Use dollar signs only
+  for the Go stamps below. Keep them out of comments.
+- **Arguments.** Use plain literal words. Only `GOOS`, `GOARCH` and `CGO_ENABLED` may
+  precede a command as assignments. Separate value options with a space or `=`. Use
+  relative package paths for Go, one checkout-relative directory for `mkdir -p`, and
+  one local context (`.` or `./subdir`) for Docker. Make requires a literal target and
+  permits `VERSION=value`. Use a count for `-j` or `-count`. Keep `-C`, `-f` and `--file`
+  inside the checkout.
+- **Go stamps.** Use only `-s`, `-w` and `-X package.name=value` or `-X=package.name=value`
+  in `-ldflags`. Quote the whole flag list when it contains spaces. Level 3 accepts
+  literals and the 40 hexadecimal digits of `${{ github.sha }}`, the only allowed
+  Actions expression in a script. You can also use one shell variable per script
+  as the entire `-X` value inside a double-quoted flag list. Use `$GITHUB_REF_NAME`,
+  `${GITHUB_REF_NAME}`, `$GITHUB_SHA` or `${GITHUB_SHA}`.
+  Direct `${{ github.ref_name }}` interpolation stays at Level 2 because
+  [Actions substitutes the ref before Bash parses the script](https://docs.github.com/en/actions/concepts/security/script-injections),
+  so a tag can inject commands even inside quotes.
+
+### Repair a producer that stays at Level 2
+
+Use the listed commands in a `run` script with a separate signing job. If the build
+requires an unlisted action or flag, use the tagged SLSA generator described below.
+These examples assume the other isolation requirements are met and the tools are available.
+
+| Tool | Level 3 example | Level 2 example | Repair |
+| :--- | :--- | :--- | :--- |
+| Go version | `go build -ldflags "-X main.version=$GITHUB_REF_NAME" .` | `go build -ldflags "-X main.version=${{ github.ref_name }}" .` | Expand the runner variable inside double quotes. |
+| Go | `go build -ldflags "-s -w -X main.version=${{ github.sha }}" .` | `go build -ldflags=-extld=tool .` | Remove the external linker or use the generator. |
+| Make | `make -j 4 release` | `make -j4 release` | Separate the count from the flag. |
+| Cargo | `cargo test && cargo build --workspace` | `cargo build --config custom.toml` | Use the checked-in defaults. |
+| npm | `npm ci && npm run build` | `npm install && npm run build` | Install from the lock file with `npm ci`. |
+| pnpm | `pnpm install --frozen-lockfile && pnpm run build` | `pnpm -r build` | Use the locked install and a package build script. |
+| Yarn | `yarn install --immutable && yarn build` | `yarn install && yarn build` | Require an immutable or frozen lock file. |
+| Docker | `docker buildx build --platform linux/amd64,linux/arm64 .` | `docker/build-push-action` or `--cache-from` | Build in a script without an imported cache. |
+| GoReleaser | `goreleaser release --clean` | `goreleaser/goreleaser-action` or `--config` | Use the command with its default configuration. |
+
+Consumers should check the signing workflow as well as the repository. Replace the
+example owner, repository, archive and reusable workflow with the expected values.
+
+```bash
+gh attestation verify dist/app.tar.gz --repo owner/project \
+  --signer-workflow owner/project/.github/workflows/attest.yml
+```
+
+See `TestProducerGuide`, `TestProducerStamps`, `TestProducerLayouts`, `TestLevel3OrdinaryLayouts`, `TestLevel3ClosedCommands`, `TestLevel3Execution` and
+`TestLevel3PossibleUploaders` in `internal/forge/provenance_workflow_test.go`.
 
 The SLSA generator's `generator_generic_slsa3.yml` is credited Level 3 although the caller's job
 builds the artefacts and hands the generator their digests (`base64-subjects`), the shape that
@@ -259,17 +408,16 @@ checks; GitHub documents Level 3 for its attestation action only when the reusab
 attests also builds. The generator's repository states that it is no longer actively maintained
 and suggests GitHub artifact attestations instead.
 
-A workflow whose only trigger is `workflow_call` counts through the jobs that call it. Not
-credited, and named on the failure line: a reusable workflow in another repository, which a static
-read cannot open; the SLSA generator called by a branch or digest, since `slsa-verifier` accepts
-its provenance only from a tag; a reusable workflow called from a reusable workflow; and a
-reusable workflow of this repository whose attestation does not follow a build of its own job.
+A workflow triggered only by `workflow_call` contributes evidence through its callers.
+The audit reports unreadable remote calls, unverified generator refs and nested local
+calls. It checks every workflow, including those without a tag trigger.
 
-A job or step whose `if:` is the literal `false` (or `${{ false }}`) never runs and counts for
-nothing; any other condition is read as running. A command an `echo` or `printf` prints does not
-run, so `echo cosign sign is todo` signs nothing (`TestMeasureProvenanceSkipsWhatNeverRuns`).
-Every workflow is measured, not only the ones a tag push starts, and the failure line names the
-one it read.
+A job or step with literal `if: false` or `if: ${{ false }}` contributes no build or
+signing evidence. A missing dependency or cycle also prevents credit.
+GitHub propagates [skipped dependencies](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds)
+through the chain. A job with its own [status function](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions)
+can override the implicit success check. A conditional signer that may run earns at most Level 2. The audit still checks every declared signer
+step and job grant. Text printed by `echo` or `printf` provides no signing evidence.
 
 `enforce_cosign` needs a `cosign sign`, `sign-blob`, `attest` or `attest-blob` step, or a
 GoReleaser release whose `signs`, `binary_signs` or `docker_signs` block runs cosign over some
