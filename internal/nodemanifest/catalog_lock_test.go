@@ -82,8 +82,8 @@ func TestWorkspaceRootStopsAtItsBound(t *testing.T) {
 	if got, err := workspaceRoot(last); err != nil || got != root {
 		t.Fatalf("workspaceRoot = %q, %v; want %q", got, err, root)
 	}
-	if got, err := workspaceRoot(filepath.Join(last, "d")); err == nil || got != "" {
-		t.Fatalf("workspaceRoot = %q, %v; want an error", got, err)
+	if got, err := workspaceRoot(filepath.Join(last, "d")); err == nil || got != "" || !strings.Contains(err.Error(), "no end within 32 directories") {
+		t.Fatalf("workspaceRoot = %q, %v; want the error of the bound", got, err)
 	}
 }
 

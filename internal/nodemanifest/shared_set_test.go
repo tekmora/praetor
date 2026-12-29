@@ -29,13 +29,21 @@ type packageRule struct {
 	GroupName         string   `json:"groupName"`
 }
 
+// mayMatchSharedSet reports whether the rule can apply to the shared set. A rule does not when it
+// lists plain names of other packages; one that selects by a pattern, or by something other than
+// the name, such as a file, may.
+func (r packageRule) mayMatchSharedSet() bool {
+	return len(r.MatchPackageNames) == 0 || slices.ContainsFunc(r.MatchPackageNames, func(name string) bool {
+		return name == sharedSet || strings.ContainsAny(name, "*!") || strings.HasPrefix(name, "/")
+	})
+}
+
 // sharedSetGroup returns the group of the shared set. Renovate applies the rules in their order, so
-// the last one that names the set, or every package, decides.
+// the last one that may match the set decides.
 func sharedSetGroup(rules []packageRule) string {
 	group := ""
 	for _, rule := range rules {
-		names := rule.MatchPackageNames
-		if rule.GroupName != "" && (slices.Contains(names, sharedSet) || slices.Contains(names, "*")) {
+		if rule.GroupName != "" && rule.mayMatchSharedSet() {
 			group = rule.GroupName
 		}
 	}
@@ -123,8 +131,11 @@ func readRepositoryFile(t *testing.T, path string) string {
 	return strings.ReplaceAll(string(data), "\r\n", "\n")
 }
 
+// TestRenovateMovesTheSharedSet checks that Renovate updates the shared version set in a group of its
+// own, and that each planted fault in the configuration is reported.
 func TestRenovateMovesTheSharedSet(t *testing.T) {
 	config, workspace := readRepositoryFile(t, "renovate.json"), readRepositoryFile(t, "console/pnpm-workspace.yaml")
+	const ownGroup = `"groupName": "shared web versions"` + "\n    }"
 	for name, tc := range map[string]struct {
 		old, planted string
 		want         int
@@ -134,6 +145,9 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
 		"planted pattern":       {"(?<depName>" + sharedSet + ")", "(?<depName>" + sharedSet + "x)", 1},
 		"planted group name":    {`"'(?<depName>` + sharedSet, `"'(?<package>` + sharedSet, 1},
 		"planted own group":     {`"matchPackageNames": ["` + sharedSet + `"]`, `"matchPackageNames": ["other"]`, 1},
+		"planted later file":    {ownGroup, ownGroup + `, {"matchFileNames": ["console/**"], "groupName": "console"}`, 1},
+		"planted later pattern": {ownGroup, ownGroup + `, {"matchPackageNames": ["@sveltesentio/**"], "groupName": "scope"}`, 1},
+		"later other package":   {ownGroup, ownGroup + `, {"matchPackageNames": ["react"], "groupName": "react"}`, 0},
 		"planted datasource":    {`"datasourceTemplate": "npm"`, `"datasourceTemplate": "docker"`, 1},
 		"both planted":          {`"postUpdateOptions": ["pnpmDedupe"],` + "\n" + `  "customManagers"`, `"other"`, 2},
 	} {

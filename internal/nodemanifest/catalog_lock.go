@@ -25,7 +25,9 @@ const maxWorkspaceDepth = 32
 // the workspace gives every member its own lock. pnpm reads no other lock, so a leftover one
 // beside a member is not read. exists is false only when the lock that applies is not there. A
 // lock that is there and cannot be read is an error: a link that leaves its directory or leads
-// nowhere, a file that is not regular, a file over MaxPnpmLockBytes.
+// nowhere, a file that is not regular, a file over MaxPnpmLockBytes. So is a package with more
+// than maxWorkspaceDepth directories up to the end of the search for its workspace, even when a
+// lock is beside it: the workspace may be above them.
 func ReadPnpmLock(packageDir string) (lock []byte, exists bool, err error) {
 	dir, err := lockDirectory(packageDir)
 	if err != nil {
