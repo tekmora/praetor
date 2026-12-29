@@ -34,10 +34,12 @@ type gosecJSONIssue struct {
 }
 
 type gosecJSONReport struct {
-	Issues []gosecJSONIssue `json:"Issues"`
+	LoadErrors map[string][]gosecLoadError `json:"Golang errors"`
+	Issues     []gosecJSONIssue            `json:"Issues"`
 }
 
-// parseGosecOutput converts gosec JSON output into keyed baseline infractions.
+// parseGosecOutput converts gosec JSON output into keyed baseline infractions. A report of an
+// incomplete scan is an error.
 func parseGosecOutput(repoDir, moduleDir, out string) ([]baseline.Infraction, error) {
 	trimmed := strings.TrimSpace(out)
 	if trimmed == "" {
@@ -46,6 +48,11 @@ func parseGosecOutput(repoDir, moduleDir, out string) ([]baseline.Infraction, er
 	var rep gosecJSONReport
 	if err := json.Unmarshal([]byte(trimmed), &rep); err != nil {
 		return nil, fmt.Errorf("%s: parse gosec JSON report: %w", stageSecurity, err)
+	}
+	if len(rep.LoadErrors) > 0 {
+		if err := rep.incompleteScan(describeGosec()); err != nil {
+			return nil, fmt.Errorf("%s: %w", stageSecurity, err)
+		}
 	}
 	if len(rep.Issues) == 0 {
 		return []baseline.Infraction{}, nil

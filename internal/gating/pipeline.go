@@ -704,7 +704,7 @@ func handleGosecModuleOutput(cfg *stageConfig, moduleDir, out string, runErr err
 		if runErr == nil {
 			return "", nil
 		}
-		return "", fmt.Errorf("%s: gosec found security infractions in %s: %w: %s", stageSecurity, moduleDir, runErr, out)
+		return "", fmt.Errorf("%s: gosec failed in %s without reporting a finding: %w: %s", stageSecurity, moduleDir, runErr, out)
 	}
 	remaining := cfg.gosecExceptions.filter(findings)
 	if len(remaining) == 0 {
