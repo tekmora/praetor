@@ -211,6 +211,11 @@ path: the workflow, `package.json`, `package-lock.json`,
 one (`TestPriorDigestsReproduce`,
 `TestAdoptionDocumentationGateRefreshesPriorTexts`).
 
+For example, the change in spelling of the copyright holder affects both
+`verify.mjs` and `no-private-scratch-links.mjs`. Run `praetorctl adopt` and
+review the two diffs. If only one file refreshes, compare the other with its
+shipped version before deciding whether to keep local changes.
+
 The list stays complete because every text the family ever shipped is recorded
 in `internal/managedasset/testdata/shipped/markdown.sha256`, oldest first, one
 `<sha256>  <path>` line each. The last line of a path must be its current text,
