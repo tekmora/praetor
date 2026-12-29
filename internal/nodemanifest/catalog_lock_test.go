@@ -37,7 +37,8 @@ func TestReadPnpmLockFindsTheLockOfThePackage(t *testing.T) {
 		want  string
 	}{
 		"own lock":                          {[]string{own, git}, own},
-		"own lock outside of a repository":  {[]string{own, shared, workspace}, own},
+		"own lock outside of a repository":  {[]string{own}, own},
+		"leftover lock without .git":        {[]string{own, shared, workspace}, shared},
 		"leftover lock of a member":         {[]string{own, shared, workspace, git}, shared},
 		"leftover lock, none shared":        {[]string{own, workspace, git}, ""},
 		"one lock each":                     {[]string{own, shared, separate, git}, own},
@@ -48,7 +49,7 @@ func TestReadPnpmLockFindsTheLockOfThePackage(t *testing.T) {
 		"nearest workspace has none":        {[]string{"repo/apps/pnpm-workspace.yaml", shared, workspace, git}, ""},
 		"lock above without a workspace":    {[]string{shared, git}, ""},
 		"workspace above the repository":    {[]string{"pnpm-lock.yaml", "pnpm-workspace.yaml", git}, ""},
-		"workspace outside of a repository": {[]string{shared, workspace}, ""},
+		"workspace outside of a repository": {[]string{shared, workspace}, shared},
 		"no lock":                           {[]string{workspace, git}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

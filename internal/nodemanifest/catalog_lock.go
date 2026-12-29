@@ -78,9 +78,9 @@ func sharesOneLock(root string) (bool, error) {
 }
 
 // workspaceRoot returns the nearest directory from packageDir upward that holds
-// pnpm-workspace.yaml, which is how pnpm finds the workspace of a member. The climb ends at the
-// root of the Git repository, and outside one there is no answer (""): a file above the
-// repository is not the repository's.
+// pnpm-workspace.yaml, which is how pnpm finds the workspace of a member, or "" when there is
+// none. The climb ends at the root of the Git repository: a file above the repository is not the
+// repository's. A tree without .git, such as a source archive, has no such end.
 func workspaceRoot(packageDir string) (string, error) {
 	dir, err := filepath.Abs(packageDir)
 	if err != nil {
@@ -104,7 +104,7 @@ func workspaceRoot(packageDir string) (string, error) {
 		}
 		dir = filepath.Dir(dir)
 	}
-	return "", nil
+	return found, nil
 }
 
 // entryExists reports whether path names a directory entry. It does not follow a link, so a
