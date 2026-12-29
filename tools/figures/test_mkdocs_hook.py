@@ -421,6 +421,9 @@ class Hook(unittest.TestCase):
                 side_effect=lambda *args, **kwargs: self.fake_response(raw),
             ) as download:
                 yield lock, download
+            url = mkdocs_hook.release_archive_url({}, "v1.4.0", mkdocs_hook.PLAYER_ARCHIVE)
+            wanted = mock.call(url, timeout=mkdocs_hook.DOWNLOAD_TIMEOUT_SECONDS)
+            self.assertEqual(download.call_args_list, [wanted] * download.call_count)
 
     def test_available_archive_links_loader_and_downloads_once_per_build(self):
         """Each build links the loader and fetches the player only once."""
