@@ -186,7 +186,7 @@ var knownPinnedExternalWorkflows = map[string]pinnedReusableWorkflow{
 }
 
 // calledWorkflows holds the repository's workflow documents by file name, so a job that calls
-// a reusable workflow of this repository (localWorkflowPrefix) reads the jobs it runs. Each
+// a reusable workflow of this repository (ghworkflow.LocalCall) reads the jobs it runs. Each
 // document is parsed once, on its first call.
 type calledWorkflows struct {
 	data    map[string][]byte
@@ -213,10 +213,10 @@ type resolvedWorkflow struct {
 	origin util.PinnedAction
 }
 
-// spec resolves ./ relative to the file containing the call, including at a foreign commit.
+// spec resolves ./ and $/ relative to the file containing the call, including at a foreign commit.
 func (c calledWorkflows) spec(call reusableCall) (*resolvedWorkflow, error) {
 	uses := strings.TrimSpace(call.uses)
-	name, local := strings.CutPrefix(uses, localWorkflowPrefix)
+	name, local := ghworkflow.LocalCall(uses)
 	if !local {
 		return c.externalSpec(call.job, uses)
 	}
@@ -414,7 +414,10 @@ func calledNames(id string, job workflowJob, spec *resolvedWorkflow, call reusab
 	if omit == nil || !isUnshownName(err) {
 		return nil, fmt.Errorf("%s: %w", call.uses, err)
 	}
-	workflow := strings.TrimPrefix(strings.TrimSpace(call.uses), "./")
+	workflow := strings.TrimSpace(call.uses)
+	if name, local := ghworkflow.LocalCall(workflow); local {
+		workflow = plannedWorkflowDir + name
+	}
 	if spec.origin.Action != "" {
 		workflow = spec.origin.Action + "@" + spec.origin.SHA
 	}

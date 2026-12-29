@@ -191,7 +191,7 @@ func collectExternalUses(workflows []triggerWorkflow) []string {
 		ids := sortedJobIDs(workflows[i].spec.Jobs)
 		for j := 0; j < len(ids) && j < maxJobsPerFile; j++ {
 			rawUses := strings.TrimSpace(workflows[i].spec.Jobs[ids[j]].Uses)
-			if rawUses != "" && !strings.HasPrefix(rawUses, "./") && !seen[rawUses] {
+			if _, local := ghworkflow.LocalCall(rawUses); rawUses != "" && !local && !seen[rawUses] {
 				seen[rawUses] = true
 				distinct = append(distinct, rawUses)
 			}
@@ -659,7 +659,7 @@ func workOnDraft(job *workflowJob, callees map[string]*workflowSpec) draftHandli
 	if job.Uses == "" {
 		return stepWork(job)
 	}
-	name, local := strings.CutPrefix(job.Uses, "./"+plannedWorkflowDir)
+	name, local := ghworkflow.LocalCall(job.Uses)
 	if local {
 		callee := callees[name]
 		if callee == nil {
@@ -770,7 +770,7 @@ func draftProblem(d jobDecision, job *workflowJob) string {
 			"which a required check accepts"
 	case draftRuns:
 		if job.Uses != "" {
-			if !strings.HasPrefix(job.Uses, "./") && !isPinnedCall(job.Uses) {
+			if _, local := ghworkflow.LocalCall(job.Uses); !local && !isPinnedCall(job.Uses) {
 				return fmt.Sprintf("runs on a draft pull request: it calls %s, a reusable workflow of another repository "+
 					"at a ref that is not a full commit SHA, so the jobs it runs can change without a change here and "+
 					"the check reads none of them; pin the call to a full commit SHA", job.Uses)

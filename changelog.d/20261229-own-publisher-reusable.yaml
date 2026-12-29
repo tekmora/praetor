@@ -1,0 +1,2 @@
+type: fixed
+title: 'The release-own-publisher check skips a reusable workflow that publishes releases only for other repositories: workflow_call is its only trigger and no workflow of the repository calls it'

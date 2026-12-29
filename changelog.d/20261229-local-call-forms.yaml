@@ -1,0 +1,2 @@
+type: fixed
+title: 'A job that calls a workflow of its own repository as $/.github/workflows/<file>, the form GitHub recommends, is read like one that writes ./; the checks of required contexts, workflow triggers and build provenance took it for a workflow of another repository. A trigger written as a YAML alias is read as the event it points to'

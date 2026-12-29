@@ -68,7 +68,8 @@ type RunDefaults struct {
 // scan. Needs is raw because the key is one job id or a list of them (NeedIDs).
 //
 // Uses is the reusable workflow a job calls instead of running steps: a path under Dir of this
-// repository ("./.github/workflows/<file>") or "<owner>/<repo>/.github/workflows/<file>@<ref>".
+// repository ("./.github/workflows/<file>" or "$/.github/workflows/<file>", LocalCall) or
+// "<owner>/<repo>/.github/workflows/<file>@<ref>".
 // Env is raw for the reason Step.Env is.
 type Job struct {
 	Name            string         `yaml:"name"`

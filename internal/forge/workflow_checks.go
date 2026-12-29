@@ -504,8 +504,9 @@ type workflowTrigger struct {
 // workflowTriggers lists the events an "on" node names, in file order: the scalar, the sequence
 // entries, or the mapping keys with their values. It is the one walk of the three shapes an
 // "on" key takes, bounded at maxJobsPerFile entries (HISS-02); eventTrigger and triggerNames
-// read its result.
+// read its result. An alias stands for what it points to, as an event and as the filters of one.
 func workflowTriggers(on *yaml.Node) []workflowTrigger {
+	on = aliasedNode(on)
 	var triggers []workflowTrigger
 	switch on.Kind {
 	case yaml.ScalarNode:
@@ -514,14 +515,22 @@ func workflowTriggers(on *yaml.Node) []workflowTrigger {
 		}
 	case yaml.SequenceNode:
 		for i := 0; i < len(on.Content) && i < maxJobsPerFile; i++ {
-			triggers = append(triggers, workflowTrigger{name: on.Content[i].Value, line: on.Content[i].Line})
+			triggers = append(triggers, workflowTrigger{name: aliasedNode(on.Content[i]).Value, line: on.Content[i].Line})
 		}
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(on.Content) && i < 2*maxJobsPerFile; i += 2 {
-			triggers = append(triggers, workflowTrigger{name: on.Content[i].Value, value: on.Content[i+1], line: on.Content[i].Line})
+			triggers = append(triggers, workflowTrigger{name: aliasedNode(on.Content[i]).Value, value: aliasedNode(on.Content[i+1]), line: on.Content[i].Line})
 		}
 	}
 	return triggers
+}
+
+// aliasedNode is the node an alias points to, and any other node itself.
+func aliasedNode(node *yaml.Node) *yaml.Node {
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		return node.Alias
+	}
+	return node
 }
 
 // eventTrigger reports whether an "on" node declares the named trigger, and returns that
@@ -573,7 +582,7 @@ func filtersPaths(value *yaml.Node) bool {
 		return false
 	}
 	for j := 0; j+1 < len(value.Content) && j < 2*maxJobsPerFile; j += 2 {
-		key := value.Content[j].Value
+		key := aliasedNode(value.Content[j]).Value
 		if key == workflowPathsKey || key == workflowIgnoreKey {
 			return true
 		}
