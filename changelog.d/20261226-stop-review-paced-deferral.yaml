@@ -1,0 +1,2 @@
+type: fixed
+title: 'The stop hook no longer denies a stop when only gh_guard pacing kept the review inventory from being read: a completed read younger than 30 minutes decides, otherwise the stop passes with `review inventory deferred`; deferrals older than 2 hours without a completed read deny again, and the guard''s slowdown refusal now follows the same rules'

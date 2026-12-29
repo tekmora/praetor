@@ -112,6 +112,33 @@ func TestGHReviewReaderRateLimits(t *testing.T) {
 	}
 }
 
+// TestGHReviewReaderPacedMark sets Paced only for an exit 75 with gh_guard's mark at the start of a stderr line.
+func TestGHReviewReaderPacedMark(t *testing.T) {
+	const line = "gh_guard: paced gh: uncached calls reached 100/60s across callers"
+	for _, tc := range []struct {
+		name, diagnostic string
+		code             int
+		paced            bool
+	}{
+		{"first-line", line, 75, true},
+		{"later-line", "gh_guard: gh: budget unknown\n" + line, 75, true},
+		{"carriage-return", "note\r\n" + line, 75, true},
+		{"other-guard-line", "gh_guard: relay refused the read", 75, false},
+		{"quoted", "error: \"" + line + "\"", 75, false},
+		{"indented", " " + line, 75, false},
+		{"other-exit", "secondary rate limit\n" + line, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := GHReviewReader{Dir: t.TempDir(), Run: reviewGHFixtureRun(t, tc.code, "diagnostic", tc.diagnostic)}
+			_, err := reader.OwnOpen(t.Context(), "example/widget")
+			var limited *ErrRateLimited
+			if !errors.As(err, &limited) || limited.Paced != tc.paced {
+				t.Fatalf("paced = %v for %q: %v", limited, tc.diagnostic, err)
+			}
+		})
+	}
+}
+
 // TestClassifyGHErrorBoundaries rejects diagnostic-only successes and errors without rate-limit stderr.
 func TestClassifyGHErrorBoundaries(t *testing.T) {
 	failure := errors.New("secondary rate limit in the error, not stderr")
