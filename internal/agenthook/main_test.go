@@ -5,6 +5,7 @@
 package agenthook
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,11 @@ func TestMain(m *testing.M) {
 		os.Exit(2)
 	}
 	testConfigRoot = root
+	// gh's account decides whether a stored review verdict counts, so no test may see the one of the host.
+	if err := errors.Join(os.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh")), os.Unsetenv("GH_TOKEN"), os.Unsetenv("GITHUB_TOKEN")); err != nil {
+		fmt.Fprintf(os.Stderr, "isolate gh account: %v\n", err)
+		os.Exit(2)
+	}
 
 	code := m.Run()
 	cleanup()

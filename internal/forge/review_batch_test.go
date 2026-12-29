@@ -194,9 +194,9 @@ func corruptReviewBatchNode(pulls map[string]*reviewPullRaw, failure string) {
 	}
 }
 
-// TestReviewBatchTruncatedThreadsUseRead pins 101-thread fallback and shared cancellation without elapsed-time assertions.
+// TestReviewBatchTruncatedThreadsUseRead reads three thread pages of one pull request and keeps the pages before a failure.
 func TestReviewBatchTruncatedThreadsUseRead(t *testing.T) {
-	for _, failure := range []string{"", "command", "head", "cancelled"} {
+	for failure, pages := range map[string]int{"": 3, "command": 1, "head": 1, "cancelled": 1, "cancelled before": 1, "last-page": 2, "repeated cursor": 2} {
 		t.Run("fallback/"+failure, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -204,42 +204,55 @@ func TestReviewBatchTruncatedThreadsUseRead(t *testing.T) {
 			reader := GHReviewReader{Run: reviewBatchFallbackRun(t, failure, &calls, cancel)}
 			result, err := reader.ReadBatch(ctx, "example/widget", []int{7})
 			if failure != "" {
-				if err == nil || len(result) != 0 {
-					t.Fatalf("partial fallback accepted: %v err=%v", result, err)
-				}
+				assertReviewPagesKept(t, pages, result[7], err)
 				return
 			}
-			if err != nil || len(result[7].Threads) != 101 || result[7].HeadRefName != "fix/fixture" || calls.Load() != 3 {
+			if err != nil || result[7].Partial || len(result[7].Threads) != 102 || result[7].HeadRefName != "fix/fixture" || calls.Load() != 3 {
 				t.Fatalf("fallback incomplete: threads=%d branch=%q calls=%d err=%v", len(result[7].Threads), result[7].HeadRefName, calls.Load(), err)
 			}
 		})
 	}
 }
 
+// assertReviewPagesKept requires the threads of every page that was read beside the error: one, then a hundred.
+func assertReviewPagesKept(t *testing.T, pages int, kept ReviewSnapshot, err error) {
+	t.Helper()
+	want := map[int]int{1: 1, 2: 101}[pages]
+	if err == nil || !kept.Partial || kept.State != "OPEN" || len(kept.Threads) != want {
+		t.Fatalf("after %d pages: partial=%t threads=%d want=%d err=%v", pages, kept.Partial, len(kept.Threads), want, err)
+	}
+}
+
 // reviewBatchFallbackRun supplies a truncated batch and bounded per-PR pages with planted failures.
 func reviewBatchFallbackRun(t *testing.T, failure string, calls *atomic.Int32, cancel context.CancelFunc) func(context.Context, string, ...string) ([]byte, error) {
 	t.Helper()
+	cancelBefore, second := func() {}, "two"
+	switch failure {
+	case "cancelled before":
+		cancelBefore = cancel
+	case "repeated cursor":
+		second = "one"
+	}
 	return func(ctx context.Context, _ string, args ...string) ([]byte, error) {
 		call := calls.Add(1)
 		if call == 1 {
+			cancelBefore()
 			return reviewBatchFixture(t, []int{7}, true), nil
 		}
 		if !strings.Contains(strings.Join(args, " "), "headRefOid headRefName") {
 			t.Error("the read of one pull request does not ask for its head branch")
 		}
-		if failure == "command" {
+		if failure == "command" || failure == "last-page" && call == 3 {
 			return nil, errors.New("planted fallback failure")
 		}
 		if failure == "cancelled" {
 			cancel()
 			return nil, ctx.Err()
 		}
+		assertReviewPageSelection(t, "threads", args)
+		data := reviewPageFixture(t, "threads", 100, 2, true, second)
 		if call > 2 {
-			assertReviewPageSelection(t, "threads", args)
-		}
-		data := reviewPageFixture(t, "threads", 100, 1, true, "one")
-		if call > 2 {
-			data = reviewPageFixture(t, "threads", 1, 2, false, "two")
+			data = reviewPageFixture(t, "threads", 1, 3, false, "three")
 		}
 		head := "fixture-head"
 		if failure == "head" {

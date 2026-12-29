@@ -48,7 +48,7 @@ func TestStopReviewCacheKeyAndTTL(t *testing.T) {
 	} {
 		cache.Verdict.Outcome = scenario.outcome
 		writeStopReviewCache(t, path, cache)
-		if _, hit := loadStopReviewCache(t.Context(), path, scenario.repo, scenario.head, scenario.when); hit != scenario.hit {
+		if _, hit := loadStopReviewCache(t.Context(), path, scenario.repo, cache.Account, scenario.head, scenario.when); hit != scenario.hit {
 			t.Fatalf("cache scenario=%+v hit=%t", scenario, hit)
 		}
 	}

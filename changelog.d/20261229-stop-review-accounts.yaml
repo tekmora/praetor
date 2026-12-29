@@ -1,0 +1,2 @@
+type: fixed
+title: 'The stop hook keeps the open review threads of every page a read got when GitHub pacing or the time limit stops its next page, and a stored verdict counts only for the gh account on github.com that read it'

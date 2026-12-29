@@ -96,3 +96,20 @@ func recordStopReviewDeferral(ctx context.Context, path string, owner stopReview
 	cache.DeferredSince = now
 	return cache, now, cache.write(ctx, path, before, exists)
 }
+
+// endStopReviewDeferral ends the run of deferrals after a completed read whose verdict is not stored. The verdict in the
+// record stays, for the account it was read for.
+func endStopReviewDeferral(ctx context.Context, path, repo string) error {
+	return recordStopReview(ctx, func() error {
+		before, exists, err := observeStopReviewRecord(ctx, path)
+		if err != nil {
+			return err
+		}
+		var cache stopReviewCache
+		if exists && json.Unmarshal(before, &cache) == nil && cache.Repository == repo && !cache.DeferredSince.IsZero() {
+			cache.DeferredSince = time.Time{}
+			return cache.write(ctx, path, before, exists)
+		}
+		return nil // no run is open
+	})
+}

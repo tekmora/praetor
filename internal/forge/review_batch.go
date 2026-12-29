@@ -10,8 +10,9 @@ import (
 
 const reviewBatchConcurrency = 8
 
-// ReadBatch reads the discovered own inventory in one query; only truncated threads use paginated Read.
-// Missing map entries are unread, even when other entries succeed. All calls share the caller's deadline.
+// ReadBatch reads the discovered own inventory in one query; only a truncated thread list asks for further pages.
+// Missing map entries are unread, even when other entries succeed, and a Partial entry is unread beyond the pages it holds.
+// All calls share the caller's deadline.
 func (r GHReviewReader) ReadBatch(ctx context.Context, repo string, numbers []int) (map[int]ReviewSnapshot, error) {
 	args, err := reviewBatchArgs(repo, numbers)
 	if err != nil {
@@ -44,7 +45,9 @@ func (r GHReviewReader) ReadBatch(ctx context.Context, repo string, numbers []in
 	for i, number := range numbers {
 		if failures[i] != nil {
 			failures[i] = fmt.Errorf("read %s#%d: %w", repo, number, failures[i])
-			continue
+			if !snapshots[i].Partial {
+				continue
+			}
 		}
 		complete[number] = snapshots[i]
 	}
@@ -76,11 +79,9 @@ func reviewBatchArgs(repo string, numbers []int) ([]string, error) {
 	return []string{"api", "graphql", "-f", "query=" + query.String(), "-f", "owner=" + owner, "-f", "name=" + name}, nil
 }
 
-// batchSnapshot refuses incomplete nodes and delegates truncated thread connections to bounded Read.
+// batchSnapshot refuses incomplete nodes and reads the further pages of a truncated thread list. The first page is read
+// already, so a cancelled context stops only the pages behind it.
 func (r GHReviewReader) batchSnapshot(ctx context.Context, repo string, number int, pull *reviewPullRaw) (ReviewSnapshot, error) {
-	if err := ctx.Err(); err != nil {
-		return ReviewSnapshot{}, err
-	}
 	if pull == nil || pull.Number != number || pull.HeadRefOID == "" || !ValidReviewPRState(pull.State) {
 		return ReviewSnapshot{}, errors.New("review batch pull request identity, head or state missing or invalid")
 	}
@@ -90,12 +91,24 @@ func (r GHReviewReader) batchSnapshot(ctx context.Context, repo string, number i
 	if !pull.ReviewThreads.PageInfo.HasNextPage {
 		return pull.threadSnapshot(number)
 	}
-	snapshot, err := r.Read(ctx, repo, number)
+	return r.furtherThreads(ctx, repo, number, *pull)
+}
+
+// furtherThreads goes on from the thread page the batch holds and asks for threads only. When a page cannot be read, the
+// threads of all pages before it go with the error as a Partial snapshot, so none that was seen is lost.
+func (r GHReviewReader) furtherThreads(ctx context.Context, repo string, number int, pull reviewPullRaw) (ReviewSnapshot, error) {
+	owner, name, err := ParseReviewRepository(repo)
 	if err != nil {
 		return ReviewSnapshot{}, err
 	}
-	if snapshot.HeadRefOID != pull.HeadRefOID || snapshot.State != pull.State {
-		return ReviewSnapshot{}, errors.New("review pull request changed during batch pagination")
+	request := reviewReadRequest{owner: owner, name: name, number: number}
+	threads, readErr := paginateReviewConnection(ctx, pull.ReviewThreads, "threads", r.furtherPages(request, pull.State, pull.HeadRefOID),
+		func(p *reviewPullRaw) reviewConnection[reviewThreadRaw] { return p.ReviewThreads })
+	pull.ReviewThreads = reviewConnection[reviewThreadRaw]{Nodes: threads.Nodes, PageInfo: &reviewPageInfo{}}
+	snapshot, err := pull.threadSnapshot(number)
+	if err != nil {
+		return ReviewSnapshot{}, errors.Join(readErr, err)
 	}
-	return snapshot, nil
+	snapshot.Partial = readErr != nil
+	return snapshot, readErr
 }
