@@ -41,11 +41,23 @@ func queueRemoteFixture(t *testing.T, declared bool) *auditFixture {
 	if err := synthesizeRuleset(f.dir, "main", policy, contexts); err != nil {
 		t.Fatal(err)
 	}
-	env := initGitFixture(t, f.dir)
-	if out, err := runFixtureGit(t, f.dir, env, "remote", "add", "origin", "https://github.com/acme/widgets.git"); err != nil {
+	f.gitEnv = initGitFixture(t, f.dir)
+	if out, err := runFixtureGit(t, f.dir, f.gitEnv, "remote", "add", "origin", "https://github.com/acme/widgets.git"); err != nil {
 		t.Fatalf("remote add: %v (%s)", err, out)
 	}
+	publishDefaultBranch(t, f)
 	return f
+}
+
+// publishDefaultBranch commits the fixture and records the commit as origin/main: a change merged into the default
+// branch and fetched, which is what the merge queue is judged on.
+func publishDefaultBranch(t *testing.T, f *auditFixture) {
+	t.Helper()
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "--allow-empty", "-m", "publish"}, {"update-ref", "refs/remotes/origin/main", "HEAD"}} {
+		if out, err := runFixtureGit(t, f.dir, f.gitEnv, args...); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
 }
 
 // liveMainRuleset is the live main ruleset (id 1): the default branch and lts-*, requiring the
@@ -155,11 +167,19 @@ func TestSync_Remote_DeclaredMergeQueueKeepsLiveQueueParameters(t *testing.T) {
 }
 
 // Negative: a merge queue only the forge carries does not switch the selection: the declared key
-// alone does, so sync --remote requires both workflows' checks, leaves the queue ruleset as it is
-// (no write to it) and tells the operator how to resolve it.
+// alone does, so sync --remote requires every workflow's checks, leaves the queue ruleset as it is
+// (no write to it) and tells the operator how to resolve it. Where a merge group does not run one of
+// them it writes nothing at all, since the check would block the queue.
 func TestSync_Remote_UndeclaredLiveMergeQueueRulesetIsReportedNotWritten(t *testing.T) {
-	stub := &forgeStub{rulesets: map[int]map[string]any{1: liveMainRuleset(), 2: liveQueueRuleset("refs/heads/main")}}
-	out, remote, _ := runGuardedRemoteSync(t, queueRemoteFixture(t, false), stub)
+	lossy := orgRepo(true)
+	lossy["squash_merge_commit_message"] = "BLANK" // the queue is not on by default here
+	stub := &forgeStub{rulesets: map[int]map[string]any{1: liveMainRuleset(), 2: liveQueueRuleset("refs/heads/main")}, repo: lossy}
+	_, err := remoteCmd(t, runSyncCmd, queueRemoteFixture(t, false), stub)
+	mustErrContain(t, err, "no merge group gets a result for the required check Docs Check")
+	if writes := stub.recorded(); len(writes) != 0 {
+		t.Fatalf("a refused sync wrote %v", writes)
+	}
+	out, remote, _ := runGuardedRemoteSync(t, eligibleRemoteFixture(t), stub)
 	requireRulesetCheck(t, "plain GitHub ruleset", remote, "Docs Check", true)
 	requireRulesetCheck(t, "plain GitHub ruleset", remote, "Unit Tests", true)
 	mustContain(t, out, `[WARN] ruleset "`+forge.MergeQueueRulesetName+`" still exists on GitHub while the policy declares no merge queue`)
@@ -173,17 +193,14 @@ func TestSync_Remote_UndeclaredLiveMergeQueueRulesetIsReportedNotWritten(t *test
 	}
 }
 
-// Positive: a declared queue whose live main ruleset still requires a check of a workflow without
-// merge_group (written by an earlier sync, kept by the union merge) gets a queue-specific warning
-// naming it, never "synchronized", and no guard wording.
-func TestSync_Remote_DeclaredMergeQueueWarnsAboutAStaleCheck(t *testing.T) {
+// Negative: a declared queue whose live main ruleset still requires a check of a workflow without merge_group (written by
+// an earlier sync, kept by the union merge) stops the sync before it writes, naming the workflow, with no guard wording.
+func TestSync_Remote_DeclaredMergeQueueRefusesAStaleCheck(t *testing.T) {
 	stub := &forgeStub{rulesets: map[int]map[string]any{1: liveMainRuleset("Docs Check")}}
-	out, remote, _ := runGuardedRemoteSync(t, queueRemoteFixture(t, true), stub)
-	requireRulesetCheck(t, "stale GitHub ruleset", remote, "Docs Check", true)
-	mustContain(t, out, "[WARN] Remote branch protection written, but main still requires checks the merge queue never receives",
-		".github/workflows/docs.yml: no merge_group trigger")
-	if strings.Contains(out, "[OK] Remote branch protection synchronized") || strings.Contains(out, "repository guard") {
-		t.Errorf("a stale queue check was reported as synchronized or as a guard omission:\n%s", out)
+	out, err := remoteCmd(t, runSyncCmd, queueRemoteFixture(t, true), stub)
+	mustErrContain(t, err, "no merge group gets a result for the required check Docs Check (no merge_group trigger in .github/workflows/docs.yml in this checkout")
+	if len(stub.recorded()) != 0 || strings.Contains(out, "[OK] Remote branch protection synchronized") || strings.Contains(err.Error(), "repository guard") {
+		t.Errorf("writes %v\n%s", stub.recorded(), out)
 	}
 }
 

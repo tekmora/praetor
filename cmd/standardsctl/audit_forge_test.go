@@ -1116,16 +1116,18 @@ func TestAuditLiveBranchProtection_MergeQueueWiring(t *testing.T) {
 	declared := config.DefaultPolicy()
 	declared.BranchProtection.MergeQueue = true
 	audit := func(rulesets map[int]map[string]any, policy *config.ResolvedPolicy) (string, error) {
-		return liveProtectionAudit(t, protectedFixture(t, false, "", &forgeStub{rulesets: rulesets}), policy)
+		f := protectedFixture(t, false, "", &forgeStub{rulesets: rulesets})
+		publishDefaultBranch(t, f)
+		return liveProtectionAudit(t, f, policy)
 	}
 
+	// Undeclared and waiting for a check no merge group reports: the audit names the check, since declaring the queue
+	// would not end that wait.
 	_, err := audit(withQueueRuleset(liveRuleset(t, declaredProtection(false), []string{"CI"}, "active"), "refs/heads/main"), config.DefaultPolicy())
-	mustErrContain(t, err, "carries an active merge_queue rule that the policy does not declare")
-	mustErrContain(t, err, "overrides.branch_protection.merge_queue: true")
-	mustErrContain(t, err, "main")
+	mustErrContain(t, err, "Live branch protection of main has an active merge queue: no merge group gets a result for the required check CI")
 
 	_, err = audit(withQueueRuleset(liveRuleset(t, queued, []string{"CI"}, "active"), "refs/heads/main"), declared)
-	mustErrContain(t, err, ".github/workflows/ci.yml: no merge_group trigger")
+	mustErrContain(t, err, "no merge_group trigger in .github/workflows/ci.yml in this checkout")
 
 	_, err = audit(liveRuleset(t, queued, nil, "active"), declared)
 	mustErrContain(t, err, "Merge queue")

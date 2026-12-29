@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -20,6 +21,9 @@ import (
 // (https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue,
 // read 2026-10-08). This ruleset targets the default branch alone, so it never holds a wildcard.
 const MergeQueueRulesetName = RepositoryRulesetName + " merge queue"
+
+// MergeQueueProperty names the merge queue in a comparison (ProtectionFinding.Property).
+const MergeQueueProperty = "Merge queue"
 
 // MergeQueueRulesetRefs returns the refs the merge queue ruleset includes for a repository whose
 // default branch is branch: that branch alone.
@@ -68,8 +72,10 @@ func (g *GitHubDriver) ReconcileMergeQueue(ctx context.Context, branch string, p
 type LiveQueueRuleset struct {
 	ID          int
 	Enforcement string
-	// Includes are the ref patterns the ruleset includes.
-	Includes []string
+	// Includes and Excludes are the ref patterns the ruleset includes and excludes.
+	Includes, Excludes []string
+	// Queues reports that the ruleset still holds the merge_queue rule praetor writes into it.
+	Queues bool
 }
 
 // Wildcards returns the includes that are patterns instead of one branch: GitHub does not
@@ -97,11 +103,70 @@ func (g *GitHubDriver) readQueueRuleset(ctx context.Context, listPath string, li
 	if err != nil {
 		return nil, fmt.Errorf("read ruleset %q: %w", MergeQueueRulesetName, err)
 	}
-	includes, err := rulesetIncludes(ruleset)
+	includes, excludes, err := rulesetRefs(ruleset)
 	if err != nil {
 		return nil, err
 	}
-	return &LiveQueueRuleset{ID: queue.ID, Enforcement: queue.Enforcement, Includes: includes}, nil
+	rules, err := objectList(ruleset["rules"], "rules", maxRulesetRules)
+	if err != nil {
+		return nil, fmt.Errorf("read ruleset %q: %w", MergeQueueRulesetName, err)
+	}
+	return &LiveQueueRuleset{ID: queue.ID, Enforcement: queue.Enforcement, Includes: includes, Excludes: excludes,
+		Queues: hasRuleType(rules, MergeQueueRule)}, nil
+}
+
+// readIdleQueue names a repository-owned ruleset that holds the merge_queue rule for branch and that somebody switched
+// off (disabled or evaluate), or returns "". GitHub lists no rule of such a ruleset, so each one is read by its id,
+// less the main ruleset (RepositoryRulesetName), whose wildcard rules a queue out.
+func (g *GitHubDriver) readIdleQueue(ctx context.Context, listPath string, list rulesetListing, branch string) (string, error) {
+	for i := 0; i < len(list.entries) && i < maxListedRulesets; i++ {
+		entry := list.entries[i]
+		off := entry.Enforcement != "" && entry.Enforcement != rulesetEnforcementActive
+		if !off || entry.SourceType != "Repository" || entry.Name == RepositoryRulesetName {
+			continue
+		}
+		ruleset, err := g.getRuleset(ctx, listPath, entry.ID)
+		if err != nil {
+			return "", fmt.Errorf("read ruleset %q: %w", entry.Name, err)
+		}
+		queues, err := rulesetQueues(ruleset, branch)
+		if err != nil {
+			return "", fmt.Errorf("read ruleset %q: %w", entry.Name, err)
+		}
+		if queues {
+			return fmt.Sprintf("ruleset %q #%d (%s)", entry.Name, entry.ID, entry.Enforcement), nil
+		}
+	}
+	return "", nil
+}
+
+// rulesetQueues reports whether a ruleset document holds the merge_queue rule and includes branch, the default branch.
+func rulesetQueues(ruleset map[string]any, branch string) (bool, error) {
+	rules, err := objectList(ruleset["rules"], "rules", maxRulesetRules)
+	if err != nil || !hasRuleType(rules, MergeQueueRule) {
+		return false, err
+	}
+	includes, err := rulesetIncludes(ruleset)
+	if err != nil {
+		return false, err
+	}
+	return refListed(includes, branch), nil
+}
+
+// refListed reports whether a ref pattern of patterns names branch, the default branch.
+func refListed(patterns []string, branch string) bool {
+	for i := 0; i < len(patterns) && i < maxRulesetRefs; i++ {
+		matched, err := path.Match(patterns[i], "refs/heads/"+branch)
+		if patterns[i] == "~ALL" || patterns[i] == "~DEFAULT_BRANCH" || err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+// targets reports whether the ruleset applies to branch: a pattern includes it and none excludes it.
+func (r *LiveQueueRuleset) targets(branch string) bool {
+	return refListed(r.Includes, branch) && !refListed(r.Excludes, branch)
 }
 
 // MergeQueueRulesetFindings compares the live merge queue with a policy that declares one: an
@@ -119,7 +184,7 @@ func MergeQueueRulesetFindings(policy config.BranchProtectionPolicy, live *LiveB
 			by = appendMissing(by, []string{live.RulesetLabel(live.Rules[i])})
 		}
 	}
-	findings := []ProtectionFinding{flagFinding("Merge queue", true, liveFlag{on: len(by) > 0, by: by})}
+	findings := []ProtectionFinding{flagFinding(MergeQueueProperty, true, liveFlag{on: len(by) > 0, by: by})}
 	if live.QueueRuleset == nil {
 		return findings
 	}
@@ -136,20 +201,24 @@ func MergeQueueRulesetFindings(policy config.BranchProtectionPolicy, live *LiveB
 // queue ruleset is still on GitHub: sync --remote never deletes it.
 func UndeclaredQueueRulesetNote(branch string) string {
 	return fmt.Sprintf("ruleset %q still exists on GitHub while the policy declares no merge queue; sync --remote never "+
-		"removes it, so declare `overrides.branch_protection.merge_queue: true` or delete it by hand (the audit fails %s until then)",
-		MergeQueueRulesetName, branch)
+		"removes it, so delete it by hand, or %s (the audit fails %s until then)", MergeQueueRulesetName, DeclareMergeQueue, branch)
 }
 
 // rulesetIncludes returns the conditions.ref_name.include patterns of a ruleset document.
 func rulesetIncludes(ruleset map[string]any) ([]string, error) {
+	includes, _, err := rulesetRefs(ruleset)
+	return includes, err
+}
+
+// rulesetRefs returns the conditions.ref_name include and exclude patterns of a ruleset document.
+func rulesetRefs(ruleset map[string]any) (includes, excludes []string, err error) {
 	conditions, err := optionalObject(ruleset["conditions"], "conditions")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ref, err := optionalObject(conditions["ref_name"], "conditions.ref_name")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	includes, _, err := refPatterns(ref)
-	return includes, err
+	return refPatterns(ref)
 }

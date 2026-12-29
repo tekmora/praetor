@@ -311,6 +311,9 @@ func TestSync_Remote_RulesetScope(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stub, args := syncedPlanFixture(t, remoteProtectionFixture)
 			plantRulesetScope(t, stub, name)
+			stub.mu.Lock()
+			stub.rulesets[2]["rules"] = []any{} // a converged ruleset is not written; this one has to be
+			stub.mu.Unlock()
 			before := len(stub.recorded())
 			out, err := runSyncCmd(t, args...)
 			if err != nil {

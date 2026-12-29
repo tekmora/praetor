@@ -70,6 +70,7 @@ type StatusCheckRef struct {
 
 // LegacyStatusCheck is one check of a legacy protection object. It names the GitHub App app_id
 // where a ruleset says integration_id; the number is the same (REST reference, read 2026-12-26).
+// AppID is 0 for a null and -1 for any app.
 type LegacyStatusCheck struct {
 	Context string `json:"context"`
 	AppID   int    `json:"app_id"`
@@ -115,6 +116,9 @@ type LiveBranchProtection struct {
 	// QueueRuleset is the merge queue ruleset (MergeQueueRulesetName) when the repository has
 	// one, whether or not it applies to Branch.
 	QueueRuleset *LiveQueueRuleset
+	// IdleQueue names a ruleset of the repository that holds a merge queue for the branch and is not active,
+	// "" when there is none.
+	IdleQueue string
 	// Missing reports that the repository on GitHub has no such branch yet. Its rulesets are
 	// still read: GitHub lists the rules of every ruleset that targets the branch's name.
 	Missing bool
@@ -191,6 +195,10 @@ func (g *GitHubDriver) ReadBranchProtection(ctx context.Context, branch string) 
 	if err != nil {
 		return nil, fmt.Errorf("read the merge queue ruleset for %s: %w", branch, err)
 	}
+	idle, err := g.readIdleQueue(ctx, listPath, list, branch)
+	if err != nil {
+		return nil, fmt.Errorf("read the rulesets for %s that are switched off: %w", branch, err)
+	}
 	legacy, missing, unread, err := g.legacyProtection(ctx, branch)
 	if err != nil {
 		return nil, fmt.Errorf("read the legacy branch protection of %s: %w", branch, err)
@@ -198,7 +206,7 @@ func (g *GitHubDriver) ReadBranchProtection(ctx context.Context, branch string) 
 	names, enforcement := list.labels()
 	return &LiveBranchProtection{
 		Branch: branch, Rules: rules, managedID: managed.ID, RulesetNames: names, RulesetEnforcement: enforcement,
-		Legacy: legacy, QueueRuleset: queue, Missing: missing, LegacyUnread: unread,
+		Legacy: legacy, QueueRuleset: queue, IdleQueue: idle, Missing: missing, LegacyUnread: unread,
 	}, nil
 }
 

@@ -177,7 +177,7 @@ var archetypeKeyProbes = map[string]string{
 	"error_unwraps": "strict_ban", "branch_protection.enforce_linear_history": "true",
 	"branch_protection.require_signed_commits": "true", "branch_protection.required_approving_reviewers": "2",
 	"branch_protection.dismiss_stale_reviews": "true", "branch_protection.review_mode": "independent",
-	"branch_protection.merge_queue": "true", "branch_protection.codeql_default_setup": "true",
+	"branch_protection.merge_queue": "true", "branch_protection.codeql_default_setup": "true", "branch_protection.merge_queue_off": "why",
 	"branch_protection.status_contexts":       "[gate]",
 	"branch_protection.status_checks_app":     "github-actions",
 	"branch_protection.status_context_apps":   "{gate: 7}",
@@ -208,6 +208,7 @@ func probeDocument(key, value string) string {
 // repositoryOnlyKeys are the keys a catalog file may name only to be refused (validate).
 var repositoryOnlyKeys = map[string]bool{
 	"branch_protection.review_mode": true, "branch_protection.merge_queue": true,
+	"branch_protection.merge_queue_off":      true,
 	"branch_protection.codeql_default_setup": true,
 	"branch_protection.status_contexts":      true,
 	"branch_protection.status_checks_app":    true,

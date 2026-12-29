@@ -182,6 +182,21 @@ func planBypassActors(ctx context.Context, reader liveRulesetReader, target prot
 	return fmt.Sprintf("The bypass actors of ruleset %q on %s differ from the declared ones.", forge.RepositoryRulesetName, target.branch), nil
 }
 
+// planProtectionTarget is the branch and policy sync --remote would write: the declared one with the merge
+// queue readMergeDefaults decides on. It prints the lines of both merge defaults.
+func planProtectionTarget(ctx context.Context, gh *forge.GitHubDriver, rootDir string, manifest *config.Manifest, policy config.BranchProtectionPolicy) (protectionTarget, error) {
+	target, err := liveProtectionTarget(ctx, rootDir, manifest, policy)
+	if err != nil {
+		return target, err
+	}
+	merge, err := readMergeDefaults(ctx, gh, rootDir, target)
+	if err != nil {
+		return target, err
+	}
+	merge.print()
+	return target.queued(merge.decision), nil
+}
+
 // planRemoteProtection reads what GitHub enforces on the default branch, from its rulesets and
 // its legacy protection object, and compares it with the declared policy and the status checks
 // sync --remote would require there (remoteStatusContexts). It only reads: the origin remote
@@ -197,13 +212,13 @@ func planRemoteProtection(ctx context.Context, rootDir string, manifest *config.
 	if err := verifyRemoteRepository(ctx, rootDir, manifest.Repository, remote.host); err != nil {
 		return err
 	}
-	target, err := liveProtectionTarget(ctx, rootDir, manifest, policy)
-	if err != nil {
-		return err
-	}
 	gh := forge.NewGitHubDriver(token, remote.endpoint)
 	gh.SetRepository(manifest.Repository.Owner, manifest.Repository.Name)
 	gh.RulesetName = forge.RepositoryRulesetName // the ruleset sync --remote writes; LiveRuleset reads it by name
+	target, err := planProtectionTarget(ctx, gh, rootDir, manifest, policy)
+	if err != nil {
+		return err
+	}
 	drifted, err := reportLiveProtection(ctx, gh, target, "compared with the declared policy", false)
 	if err != nil {
 		return err

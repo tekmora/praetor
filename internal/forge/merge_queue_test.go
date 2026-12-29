@@ -207,32 +207,6 @@ func TestRulesetReadersForTheQueueAudit(t *testing.T) {
 	}
 }
 
-// Positive and negative: a live branch with an active merge_queue rule that requires a context
-// of a workflow without merge_group is a finding; the same requirement without a queue rule, and
-// a queue requiring only merge_group contexts, are not.
-func TestLiveMergeQueueFindings(t *testing.T) {
-	root := queueFixture(t)
-	queue := LiveBranchRule{Type: "merge_queue"}
-	checks := LiveBranchRule{Type: "required_status_checks", Parameters: json.RawMessage(
-		`{"required_status_checks":[{"context":"Build"},{"context":"Documentation Governance"}]}`)}
-	findings, err := LiveMergeQueueFindings(t.Context(), root, &LiveBranchProtection{Branch: "main", Rules: []LiveBranchRule{queue, checks}})
-	if err != nil || len(findings) != 1 || findings[0].Workflow != ".github/workflows/docs.yml" {
-		t.Fatalf("queue + docs context: %+v, %v", findings, err)
-	}
-	findings, err = LiveMergeQueueFindings(t.Context(), root, &LiveBranchProtection{Branch: "main", Rules: []LiveBranchRule{checks}})
-	if err != nil || len(findings) != 0 {
-		t.Fatalf("no queue rule: %+v, %v", findings, err)
-	}
-	onlyBuild := LiveBranchRule{Type: "required_status_checks", Parameters: json.RawMessage(`{"required_status_checks":[{"context":"Build"}]}`)}
-	findings, err = LiveMergeQueueFindings(t.Context(), root, &LiveBranchProtection{Branch: "main", Rules: []LiveBranchRule{queue, onlyBuild}})
-	if err != nil || len(findings) != 0 {
-		t.Fatalf("queue + merge_group context: %+v, %v", findings, err)
-	}
-	if findings, err := LiveMergeQueueFindings(t.Context(), root, nil); err != nil || findings != nil {
-		t.Fatalf("nil live: %+v, %v", findings, err)
-	}
-}
-
 // The option: the default selects every context, ForMergeQueue(false) the same, true only the
 // merge_group ones.
 func TestForMergeQueueOption(t *testing.T) {

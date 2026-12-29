@@ -338,6 +338,11 @@ fields:
         effect: >-
           names the setting with both values when a declared facet raises it
           (the facet effects the policy reports)
+      - func: internal/forge.LiveBranchProtection.queueSquashes
+        kind: acts
+        effect: >-
+          tells whether a queue that is not there yet would squash, which
+          decides whether its commits keep their trailers
   - key: branch_protection.require_signed_commits
     go: [BranchProtectionPolicy.RequireSignedCommits]
     state: consumed
@@ -451,7 +456,7 @@ fields:
       - func: cmd/standardsctl.auditDocumentationHostedWiring
         kind: acts
         effect: includes declared contexts when comparing the documentation ruleset
-      - func: cmd/standardsctl.reconcileRemoteRuleset
+      - func: cmd/standardsctl.remoteTarget
         kind: acts
         effect: includes declared contexts in the remote ruleset selection
       - func: cmd/standardsctl.liveProtectionTarget
@@ -463,6 +468,15 @@ fields:
       - func: cmd/standardsctl.pendingProtectionRenames
         kind: acts
         effect: retains declared contexts when reading landed workflow contexts
+      - func: internal/forge.judgeQueue
+        kind: acts
+        effect: >-
+          counts a declared context as reported for a merge group under a
+          declared queue
+      - func: internal/forge.mergeGroupProof.stalledDetail
+        kind: reports
+        effect: >-
+          tells a check the policy declares from one a workflow has to report
   - key: branch_protection.status_checks_app
     go: [BranchProtectionPolicy.StatusChecksApp]
     state: refused
@@ -475,6 +489,11 @@ fields:
           pins every required status check without a status_context_apps entry to the app's
           integration_id, in the rendered ruleset, the committed ruleset's audit and the live
           comparison
+      - func: internal/forge.mergeGroupProof.stalledDetail
+        kind: reports
+        effect: >-
+          names the setting to drop when a check that no merge group gets is
+          taken off the branch
   - key: branch_protection.status_context_apps
     go: [BranchProtectionPolicy.StatusContextApps]
     state: refused
@@ -499,6 +518,11 @@ fields:
       - func: cmd/standardsctl.remotePinPolicy
         kind: acts
         effect: reads the committed ruleset's contexts beside the remote ones when an entry exists
+      - func: internal/forge.mergeGroupProof.stalledDetail
+        kind: reports
+        effect: >-
+          names the entry to drop when a check pinned to its own app is taken
+          off the branch
   - key: branch_protection.review_mode
     go: [BranchProtectionPolicy.ReviewMode]
     state: refused
@@ -575,7 +599,7 @@ fields:
         effect: >-
           compares the documentation gate's ruleset with the merge_group
           selection
-      - func: cmd/standardsctl.reconcileRemoteRuleset
+      - func: cmd/standardsctl.remoteTarget
         kind: acts
         effect: >-
           writes the merge_group selection to the forge ruleset
@@ -602,11 +626,6 @@ fields:
         effect: >-
           names the workflows the declared queue leaves out of the required
           checks (sync, local)
-      - func: cmd/standardsctl.liveMergeQueueVerdict
-        kind: reports
-        effect: >-
-          fails the audit for a live merge_queue rule the policy does not
-          declare
       - func: internal/adopt.reconcileBranchRuleset
         kind: reports
         effect: >-
@@ -616,21 +635,16 @@ fields:
         kind: reports
         effect: >-
           names the workflows the declared queue leaves out of the ruleset
-      - func: cmd/standardsctl.reconcileRemoteMergeQueue
-        kind: acts
-        effect: >-
-          writes the merge_queue rule into its own ruleset on the default
-          branch alone
       - func: internal/forge.MergeQueueRulesetFindings
         kind: reports
         effect: >-
           compares the live queue and its ruleset's refs with the declaration
           (plan --remote, sync --remote readback, the audit)
-      - func: cmd/standardsctl.reportLiveProtection
-        kind: reports
+      - func: internal/forge.DecideMergeQueue
+        kind: acts
         effect: >-
-          names a queue ruleset still on GitHub when the policy declares no
-          queue
+          turns the queue on whatever GitHub offers and whichever workflows
+          lack merge_group (sync --remote, plan --remote, the audit)
       - func: internal/forge.renderedContexts
         kind: acts
         effect: >-
@@ -641,6 +655,51 @@ fields:
         effect: >-
           accepts the queue rendering as the prior of the queue-less one and
           the reverse, so toggling the key refreshes an unedited file
+      - func: cmd/standardsctl.auditMergeDefaults
+        kind: acts
+        effect: >-
+          judges a declared queue also on a branch GitHub does not have yet
+      - func: internal/config.BranchProtectionPolicy.UnmarshalYAML
+        kind: acts
+        effect: >-
+          tells an explicit merge_queue: false from an omitted key
+      - func: internal/config.BranchProtectionPolicy.validateMergeQueueOff
+        kind: acts
+        effect: >-
+          refuses a declared queue beside a reason to have none
+      - func: internal/forge.LiveBranchProtection.requiredWith
+        kind: acts
+        effect: >-
+          leaves the CodeQL default setup checks out of those a merge group
+          has to report under a declared queue
+      - func: internal/forge.judgeQueue
+        kind: acts
+        effect: >-
+          judges a declared queue on the checkout, and one that would be
+          turned on by default on the forge branch
+  - key: branch_protection.merge_queue_off
+    go: [BranchProtectionPolicy.MergeQueueOff]
+    state: refused
+    refused_by: internal/config.ArchetypeControls.validate
+    reason: >-
+      Whether a repository goes without a merge queue is its own decision: a
+      catalog file that sets it fails to decode. The consumer reads it from
+      the .standards.yaml override.
+    consumers:
+      - func: internal/forge.DecideMergeQueue
+        kind: acts
+        effect: >-
+          keeps the merge queue off that is on by default where GitHub offers
+          one and every required check runs for a merge group
+      - func: internal/config.BranchProtectionPolicy.UnmarshalYAML
+        kind: acts
+        effect: >-
+          holds the word for an explicit merge_queue: false without a reason
+      - func: internal/config.BranchProtectionPolicy.validateMergeQueueOff
+        kind: acts
+        effect: >-
+          refuses a reason that is no single line or stands beside a declared
+          queue
   - key: branch_protection.codeql_default_setup
     go: [BranchProtectionPolicy.CodeQLDefaultSetup]
     state: refused
@@ -660,6 +719,11 @@ fields:
         effect: >-
           drops the CodeQL default setup contexts from the required checks
           under a merge queue
+      - func: internal/forge.LiveBranchProtection.requiredWith
+        kind: acts
+        effect: >-
+          leaves the default setup checks out of those a merge group has to
+          report, since the write drops them
   - key: supply_chain.slsa_level
     go: [SupplyChainPolicy.SLSALevel]
     state: consumed

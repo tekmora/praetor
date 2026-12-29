@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -97,7 +98,13 @@ type BranchProtectionPolicy struct {
 	// The rendered ruleset then carries the merge_queue rule and requires only the status
 	// contexts of workflows that trigger on merge_group, the one event a group runs. It is a
 	// property of the repository, not of an archetype, so only .standards.yaml sets it.
+	// Without the key the queue is on by default where GitHub offers one and every required check runs
+	// for a merge group (forge.DecideMergeQueue). An explicit false turns that default off
+	// (MergeQueueDeclaredFalse).
 	MergeQueue bool `yaml:"merge_queue,omitempty" json:",omitempty"`
+	// MergeQueueOff turns that default off and says why. It is repository-only and contradicts
+	// MergeQueue.
+	MergeQueueOff string `yaml:"merge_queue_off,omitempty" json:",omitempty"`
 	// CodeQLDefaultSetup declares that the repository scans with CodeQL default setup, which
 	// never runs for a merge group and has no workflow file to read. Under MergeQueue the
 	// ruleset gates pull requests with a code_scanning rule instead of a status context. It is
@@ -116,7 +123,7 @@ type BranchProtectionPolicy struct {
 // branchProtectionKeys is the closed key set of a branch_protection section.
 var branchProtectionKeys = []string{
 	"enforce_linear_history", "require_signed_commits", "required_approving_reviewers",
-	"dismiss_stale_reviews", "review_mode", "merge_queue", "codeql_default_setup",
+	"dismiss_stale_reviews", "review_mode", "merge_queue", "merge_queue_off", "codeql_default_setup",
 	"allowed_merge_methods", "require_extra_approval_for_unattributed_changes",
 	"status_contexts", "status_checks_app", "status_context_apps",
 }
@@ -152,7 +159,27 @@ func (b BranchProtectionPolicy) Validate() error {
 			seen[method] = true
 		}
 	}
-	return errors.Join(validateStatusContexts(b.StatusContexts), validateStatusChecksApp(b.StatusChecksApp), b.StatusContextApps.validate())
+	return errors.Join(validateStatusContexts(b.StatusContexts), validateStatusChecksApp(b.StatusChecksApp), b.StatusContextApps.validate(), b.validateMergeQueueOff())
+}
+
+// MergeQueueDeclaredFalse is the MergeQueueOff of a policy whose YAML says merge_queue: false and gives no reason, so an
+// explicit false is told from an omitted key.
+const MergeQueueDeclaredFalse = "merge_queue: false"
+
+// maxMergeQueueOffReason bounds the reason in merge_queue_off.
+const maxMergeQueueOffReason = 300
+
+// validateMergeQueueOff accepts one line that says why the repository has no merge queue.
+func (b BranchProtectionPolicy) validateMergeQueueOff() error {
+	switch {
+	case b.MergeQueueOff == "":
+		return nil
+	case b.MergeQueue:
+		return errors.New("merge_queue: true and merge_queue_off contradict each other")
+	case strings.TrimSpace(b.MergeQueueOff) != b.MergeQueueOff || strings.ContainsAny(b.MergeQueueOff, "\r\n") || len(b.MergeQueueOff) > maxMergeQueueOffReason:
+		return fmt.Errorf("merge_queue_off is one line of at most %d bytes that says why, without outer spaces", maxMergeQueueOffReason)
+	}
+	return nil
 }
 
 // Equal reports whether b and other declare identical branch protection settings.
@@ -177,6 +204,7 @@ func (b BranchProtectionPolicy) scalarFieldsEqual(other BranchProtectionPolicy) 
 		b.ReviewMode == other.ReviewMode &&
 		b.StatusChecksApp == other.StatusChecksApp &&
 		b.MergeQueue == other.MergeQueue &&
+		b.MergeQueueOff == other.MergeQueueOff &&
 		b.CodeQLDefaultSetup == other.CodeQLDefaultSetup
 }
 
@@ -205,6 +233,9 @@ func (b *BranchProtectionPolicy) UnmarshalYAML(node *yaml.Node) error {
 		return errors.New("allowed_merge_methods cannot be empty")
 	}
 	policy := BranchProtectionPolicy(decoded)
+	if policyMember(node, "merge_queue") != nil && !policy.MergeQueue && policy.MergeQueueOff == "" {
+		policy.MergeQueueOff = MergeQueueDeclaredFalse
+	}
 	if err := policy.Validate(); err != nil {
 		return err
 	}
@@ -221,6 +252,7 @@ func validateBranchProtectionNodes(node *yaml.Node) (*yaml.Node, error) {
 		validateStatusContextNodes(policyMember(node, "status_contexts")),
 		validateStatusChecksAppNode(policyMember(node, "status_checks_app")),
 		validateStatusContextAppsNode(policyMember(node, "status_context_apps")),
+		validateMergeQueueOffNode(policyMember(node, "merge_queue_off")),
 	); err != nil {
 		return nil, err
 	}
@@ -233,6 +265,15 @@ func validateBranchProtectionNodes(node *yaml.Node) (*yaml.Node, error) {
 		return nil, errors.New("allowed_merge_methods must be a list")
 	}
 	return mergeMethods, nil
+}
+
+// validateMergeQueueOffNode refuses a merge_queue_off without a reason: it would decode like an omitted
+// key and leave the default on.
+func validateMergeQueueOffNode(node *yaml.Node) error {
+	if node != nil && (node.Kind != yaml.ScalarNode || node.Tag != "!!str" || node.Value == "") {
+		return errors.New("merge_queue_off must be a string that says why the repository has no merge queue")
+	}
+	return nil
 }
 
 // EffectiveReviewRequirements resolves the review gate used by every ruleset
@@ -728,6 +769,7 @@ func joinBranchProtection(a, b BranchProtectionPolicy) BranchProtectionPolicy {
 		RequiredApprovingReviewers: max(a.RequiredApprovingReviewers, b.RequiredApprovingReviewers),
 		ReviewMode:                 joinReviewMode(a.ReviewMode, b.ReviewMode),
 		MergeQueue:                 a.MergeQueue || b.MergeQueue,
+		MergeQueueOff:              cmp.Or(b.MergeQueueOff, a.MergeQueueOff),
 		CodeQLDefaultSetup:         a.CodeQLDefaultSetup || b.CodeQLDefaultSetup,
 		StatusContexts:             slices.Clone(a.StatusContexts),
 		StatusChecksApp:            a.StatusChecksApp,

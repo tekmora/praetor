@@ -676,6 +676,11 @@ standardsctl sync --remote --forge-host=ghe.example.com \
   --endpoint=https://ghe.example.com/api/v3             # GitHub Enterprise
 ```
 
+- **Merge queue and auto-merge.** `--remote` also turns on, without a declaration, `allow_auto_merge` where
+  the default branch requires a status check, and the merge queue where every required check is a job of a
+  plain form on the default branch ([on by default](../adoption.md#on-by-default)). It stops before the first
+  write when a required check is missing beside an active or declared queue
+  (`TestSync_Remote_NewCheckNeverJoinsAnActiveQueue`, `TestSync_Remote_DeclaredQueueIsJudgedToo`).
 - **Repository identity.** The `origin` remote must name `--forge-host` (default `github.com`)
   and the path `<repository.owner>/<repository.name>` from `.standards.yaml`. Another host, a
   local path or a `file://` URL is refused before any request (`util.ParseGitRemote`,

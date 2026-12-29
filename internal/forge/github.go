@@ -481,7 +481,7 @@ type rulesetWrite struct {
 }
 
 // writeRuleset creates the desired ruleset when id is 0, and otherwise merges it into the
-// live ruleset id and updates that in place.
+// live ruleset id and updates that in place, unless the merge changes nothing (rulesetUnchanged).
 func (g *GitHubDriver) writeRuleset(ctx context.Context, listPath string, id int, desired map[string]any) (rulesetWrite, error) {
 	if id == 0 {
 		body, err := g.sendRuleset(ctx, http.MethodPost, listPath, desired, http.StatusCreated)
@@ -504,8 +504,14 @@ func (g *GitHubDriver) writeRuleset(ctx context.Context, listPath string, id int
 	if err != nil {
 		return rulesetWrite{}, fmt.Errorf("merge live ruleset: %w", err)
 	}
-	if _, err := g.sendRuleset(ctx, http.MethodPut, fmt.Sprintf("%s/%d", listPath, id), merged, http.StatusOK); err != nil {
+	unchanged, err := rulesetUnchanged(live, merged)
+	if err != nil {
 		return rulesetWrite{}, err
+	}
+	if !unchanged {
+		if _, err := g.sendRuleset(ctx, http.MethodPut, fmt.Sprintf("%s/%d", listPath, id), merged, http.StatusOK); err != nil {
+			return rulesetWrite{}, err
+		}
 	}
 	return rulesetWrite{id: id, want: merged, lowered: lowered, kept: kept}, nil
 }
@@ -599,6 +605,7 @@ func (g *GitHubDriver) ReconcileLabels(ctx context.Context, labels []Label) erro
 	return nil
 }
 
+// reconcileLabel creates the label or updates it, and writes nothing when GitHub has it as declared.
 func (g *GitHubDriver) reconcileLabel(ctx context.Context, l Label) error {
 	if l.Name == "" {
 		return errors.New("reconcile labels: label name cannot be empty")
@@ -612,17 +619,36 @@ func (g *GitHubDriver) reconcileLabel(ctx context.Context, l Label) error {
 	if err != nil {
 		return fmt.Errorf("reconcile label %s: %w", l.Name, err)
 	}
-	body, status, err := g.sendRequest(ctx, http.MethodPatch, path, payload)
+	body, status, err := g.sendRequest(ctx, http.MethodGet, path, nil)
+	switch {
+	case err != nil:
+		return fmt.Errorf("failed reading label %s: %w", l.Name, err)
+	case status == http.StatusNotFound:
+		return g.createLabel(ctx, l.Name, payload)
+	case status != http.StatusOK:
+		return fmt.Errorf("unexpected status %d reading label %s: %s", status, l.Name, util.BodyPreview(body))
+	case labelIs(body, l):
+		return nil
+	}
+	body, status, err = g.sendRequest(ctx, http.MethodPatch, path, payload)
 	if err != nil {
 		return fmt.Errorf("failed updating label %s: %w", l.Name, err)
 	}
-	if status == http.StatusOK {
-		return nil
-	}
-	if status != http.StatusNotFound {
+	if status != http.StatusOK {
 		return fmt.Errorf("unexpected status %d updating label %s: %s", status, l.Name, util.BodyPreview(body))
 	}
-	return g.createLabel(ctx, l.Name, payload)
+	return nil
+}
+
+// labelIs reports whether the label body describes is l. GitHub answers colors in lower case.
+func labelIs(body []byte, l Label) bool {
+	var live struct {
+		Name        string `json:"name"`
+		Color       string `json:"color"`
+		Description string `json:"description"`
+	}
+	return json.Unmarshal(body, &live) == nil && live.Name == l.Name && live.Description == l.Description &&
+		strings.EqualFold(live.Color, l.Color)
 }
 
 func (g *GitHubDriver) createLabel(ctx context.Context, name string, payload map[string]string) error {

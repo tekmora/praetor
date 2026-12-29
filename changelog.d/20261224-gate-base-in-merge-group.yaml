@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: The documentation gate compares a merge group with the commit it builds on. Before, the base was empty there, so the gate checked the whole tree. Adoption updates an unedited copy of the workflow.

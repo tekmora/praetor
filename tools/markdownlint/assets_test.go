@@ -627,7 +627,7 @@ func mutateWorkflow(t *testing.T, old, replacement string) string {
 }
 
 const (
-	markdownBaseExpr = "${{ github.event.pull_request.base.sha }}"
+	markdownBaseExpr = ghworkflow.HostedGateBase
 	markdownScript   = `node tools/markdownlint/verify.mjs ${BASE:+--changed-since "$BASE"}`
 	markdownStep     = "      - name: Verify public Markdown" + ghworkflow.HostedGateStepIf +
 		"\n        env:\n          BASE: " + markdownBaseExpr + "\n" +
@@ -663,7 +663,7 @@ func markdownStepFault(doc string) string {
 	switch {
 	case strings.Contains(step.Run, "${{"):
 		return "the Markdown step interpolates a GitHub expression into run"
-	case baseVal != markdownBaseExpr:
+	case baseVal != strings.Join(strings.Fields(strings.TrimPrefix(markdownBaseExpr, ">-")), " "):
 		return "the Markdown step env BASE is " + strconv.Quote(baseVal)
 	case strings.TrimSpace(step.Run) != markdownScript:
 		return "the Markdown step runs " + strconv.Quote(strings.TrimSpace(step.Run))
@@ -687,6 +687,10 @@ func TestWorkflowChangedSinceBase(t *testing.T) {
 		"wrong BASE env": {
 			mutateWorkflow(t, markdownBaseExpr, "${{ github.base_ref }}"),
 			"env BASE is \"${{ github.base_ref }}\"",
+		},
+		"no base of a merge group": {
+			mutateWorkflow(t, markdownBaseExpr, "${{ "+ghworkflow.PullRequestBaseField+" }}"),
+			"env BASE is \"${{ github.event.pull_request.base.sha }}\"",
 		},
 		"direct expression in run": {
 			mutateWorkflow(t, markdownScript, "node tools/markdownlint/verify.mjs --changed-since ${{ github.event.pull_request.base.sha }}"),
@@ -1113,7 +1117,7 @@ func TestWorkflowTakesNodeFromTheVersionFile(t *testing.T) {
 }
 
 // Positive: the shipped text reads the file, and so do the earlier texts released after the file
-// (before-review-concurrency). Negative: every text older than the file names its release, so an
+// (before-review-concurrency, empty-group-base). Negative: every text older than the file names its release, so an
 // unedited copy that a locked engine keeps is told apart. Boundary: a copy reading another file is
 // not read as this one.
 func TestReadsNodeVersionFile(t *testing.T) {
@@ -1129,7 +1133,8 @@ func TestReadsNodeVersionFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		afterFile := strings.Contains(filepath.Base(entry), "before-review-concurrency")
+		name := filepath.Base(entry)
+		afterFile := strings.Contains(name, "before-review-concurrency") || strings.Contains(name, "empty-group-base")
 		if ReadsNodeVersionFile(data) != afterFile {
 			t.Fatalf("%s: reads the version file = %v, want %v", entry, !afterFile, afterFile)
 		}

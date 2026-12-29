@@ -54,6 +54,7 @@ type visibilityReader interface {
 type actionsForge struct {
 	reader     auditActionsReader
 	protection protectionReader
+	facts      repositoryFactsReader
 	visibility visibilityReader
 	runs       *forge.WorkflowRunReport
 	notMade    string
@@ -86,7 +87,7 @@ func openActionsForge(ctx context.Context, rootDir string, repo config.Repositor
 		return actionsForge{notMade: notMade, skipped: skipped}
 	}
 	driver.SetRepository(repo.Owner, repo.Name)
-	return actionsForge{reader: driver, protection: driver, visibility: driver}
+	return actionsForge{reader: driver, protection: driver, facts: driver, visibility: driver}
 }
 
 // readActionsPermissions compares declared with the live workflow permissions, or returns why
@@ -162,7 +163,53 @@ func auditLiveBranchProtection(ctx context.Context, manifest *config.Manifest, r
 		return fmt.Errorf("[FAIL] Live branch protection audit failed: %w", err)
 	}
 	printLines(notes)
-	return errors.Join(liveProtectionVerdict(target, protection, findings), liveMergeQueueVerdict(ctx, rootDir, target, protection))
+	decision, err := auditMergeDefaults(ctx, rootDir, target, protection, live.facts)
+	verdict := liveProtectionVerdict(target, protection, withoutUnprovenQueue(findings, protection, decision))
+	return errors.Join(verdict, err, liveMergeQueueVerdict(target, protection, decision))
+}
+
+// withoutUnprovenQueue leaves the merge queue out of the comparison where the policy declares one, GitHub has none yet
+// and a required check is unknown: the operator's declaration stands, the [SKIP] line names the check, and sync
+// --remote writes the queue.
+func withoutUnprovenQueue(findings []forge.ProtectionFinding, live *forge.LiveBranchProtection, decision forge.QueueDecision) []forge.ProtectionFinding {
+	if !decision.Declared || !decision.On || !decision.Unread || decision.Stall != "" || live.HasActiveRule(forge.MergeQueueRule) {
+		return findings
+	}
+	return slices.DeleteFunc(slices.Clone(findings), func(finding forge.ProtectionFinding) bool {
+		return finding.Property == forge.MergeQueueProperty
+	})
+}
+
+// auditMergeDefaults prints how the merge queue and auto-merge of the branch stand against what
+// adoption turns on by default (forge.MergeDefaultLines), and returns the decision on the queue. The
+// lines fail nothing: sync --remote changes both settings. When GitHub does not answer, nothing is
+// compared.
+func auditMergeDefaults(ctx context.Context, rootDir string, target protectionTarget, live *forge.LiveBranchProtection, reader repositoryFactsReader) (forge.QueueDecision, error) {
+	// A branch GitHub does not have yet has no default to turn on. A declared or active queue of it is judged all the
+	// same, on the checkout.
+	if live.Missing && !target.policy.MergeQueue && !live.HasActiveRule(forge.MergeQueueRule) {
+		return forge.QueueDecision{}, nil
+	}
+	facts, err := reader.RepositoryFacts(ctx)
+	if err != nil {
+		fmt.Printf("[SKIP] Merge queue and auto-merge not compared with the forge: %v\n", err)
+		facts = forge.RepositoryFacts{}
+	}
+	// The audit judges the checks GitHub requires. What a sync would write is judged by sync and plan --remote.
+	target.liveOnly = true
+	target.state = reader.QueueState(ctx, target.branch)
+	decision, lines, judgeErr := mergeDefaults(ctx, rootDir, target, live, facts)
+	if judgeErr != nil {
+		return decision, fmt.Errorf("[FAIL] Merge queue and auto-merge of %s: %w", target.branch, judgeErr)
+	}
+	switch {
+	case err == nil && !live.Missing:
+		printLines(lines)
+	case decision.Unread:
+		// Without the settings of the repository the queue is still judged, and what is not proven is named.
+		printLines(forge.QueueLines(target.branch, live.HasActiveRule(forge.MergeQueueRule), decision))
+	}
+	return decision, nil
 }
 
 // auditProtectionTarget uses the same declared checks as plan and ruleset apply, less any check
@@ -477,22 +524,21 @@ func printPlanActionsPermissions(ctx context.Context, manifest *config.Manifest,
 	fmt.Printf("  - %s: %s\n", finding.Verdict, finding.Detail)
 }
 
-// liveMergeQueueVerdict fails a branch the forge protects with a merge queue and a required
-// status check whose workflow lacks the merge_group trigger (#893): no group reports it, so
-// every queued group waits for it until the queue's check timeout. It passes silently for a
-// branch without a merge_queue rule, and names the workflow path and the missing trigger. A queue
-// the policy does not declare fails first: the declared key alone selects the merge_group
-// contexts, so the branch is not judged against a selection the policy never made.
-func liveMergeQueueVerdict(ctx context.Context, rootDir string, target protectionTarget, live *forge.LiveBranchProtection) error {
-	if !target.policy.MergeQueue && live != nil && live.HasActiveRule(forge.MergeQueueRule) {
-		return errors.New("[FAIL] " + forge.UndeclaredMergeQueueFailure(target.branch))
-	}
-	findings, err := forge.LiveMergeQueueFindings(ctx, rootDir, live)
-	if err != nil {
-		return fmt.Errorf("[FAIL] Live branch protection of %s: read the merge_group triggers: %w", target.branch, err)
-	}
-	if text := forge.MergeQueueFailure("Live branch protection of "+target.branch, findings); text != "" {
-		return errors.New("[FAIL] " + text)
+// liveMergeQueueVerdict fails a branch the forge protects with a merge queue that the decision, declared or by default,
+// does not turn on, and one whose queue waits for a required check no merge group reports (#893,
+// forge.QueueDecision.Stall). It passes silently for a branch without a merge_queue rule. A queue nothing known speaks
+// against (forge.QueueDecision.Unread) is not called wrong.
+func liveMergeQueueVerdict(target protectionTarget, live *forge.LiveBranchProtection, decision forge.QueueDecision) error {
+	switch {
+	case live == nil || !live.HasActiveRule(forge.MergeQueueRule):
+		return nil
+	case !decision.On && decision.Declared:
+		return fmt.Errorf("[FAIL] Live branch protection of %s carries an active merge_queue rule, but the queue is %s; "+
+			"delete the queue ruleset on GitHub", target.branch, decision.Reason)
+	case decision.Stall != "":
+		return errors.New("[FAIL] Live branch protection of " + target.branch + " has an active merge queue: " + decision.Stall)
+	case !decision.On && !decision.Unread:
+		return errors.New("[FAIL] " + forge.UndeclaredMergeQueueFailure(target.branch) + ". It is not on by default here: " + decision.Reason)
 	}
 	return nil
 }

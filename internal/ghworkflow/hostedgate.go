@@ -61,6 +61,20 @@ const (
 	// reads github.event.pull_request, which a group run lacks, so it skips there and the gate
 	// runs.
 	HostedGateMergeGroupTrigger = "  " + HostedGateMergeGroup + ":\n"
+	// PullRequestBaseField and MergeGroupBaseField are the event payload fields that name the commit
+	// a run compares with: each is empty on the other event, and both are on a push.
+	PullRequestBaseField = "github.event.pull_request.base.sha"
+	MergeGroupBaseField  = "github.event.merge_group.base_sha"
+	// HostedGateNoBase stands in for a base commit the event of a pull request or a merge group does
+	// not name. It is no revision, so the gate fails on it or reads the whole tree, and never passes
+	// having compared nothing.
+	HostedGateNoBase = "no-base-commit"
+	// HostedGateBase is the env value that names the base commit of a gate which compares with one,
+	// after "NAME: " at an env entry's indentation. It is empty on a push alone. The folded lines keep
+	// it within 80 columns; YAML joins them with one space.
+	HostedGateBase = ">-\n            ${{ " + PullRequestBaseField + " ||\n            " + MergeGroupBaseField +
+		" ||\n            " + hostedGateBaseFallback + " || '' }}"
+	hostedGateBaseFallback = "github.event_name != 'push' && '" + HostedGateNoBase + "'"
 	// HostedGateOn is a gate's whole 'on' block, rendered for HostedGateDefaultBranch.
 	HostedGateOn = "'on':\n  pull_request:\n    types: [" + hostedGateTypes + "]\n  push:" +
 		HostedGatePushBranchesPrefix + HostedGateDefaultBranch + "']\n" + HostedGateMergeGroupTrigger
