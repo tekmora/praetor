@@ -268,9 +268,15 @@ func reconcileRemoteForge(ctx context.Context, rootDir string, in remoteSyncInpu
 	}
 	gh := forge.NewGitHubDriver(token, remote.endpoint)
 	gh.SetRepository(in.manifest.Repository.Owner, in.manifest.Repository.Name)
-	if err := reconcileRemoteRuleset(ctx, gh, rootDir, in); err != nil {
-		return err
+	refused, err := reconcileRemoteRuleset(ctx, gh, rootDir, in)
+	if err != nil {
+		return errors.Join(refused, err)
 	}
+	return errors.Join(refused, reconcileRemoteRepository(ctx, gh, in))
+}
+
+// reconcileRemoteRepository pushes the label taxonomy and the repository metadata.
+func reconcileRemoteRepository(ctx context.Context, gh *forge.GitHubDriver, in remoteSyncInputs) error {
 	fmt.Printf("  [SYNC] Reconciling %d labels from .config/labels.yaml on GitHub...\n", len(in.labels))
 	if err := gh.ReconcileLabels(ctx, in.labels); err != nil {
 		return fmt.Errorf("reconcile labels: %w", err)
@@ -290,40 +296,127 @@ func reconcileRemoteForge(ctx context.Context, rootDir string, in remoteSyncInpu
 // to. It reads what the default branch enforces before and after the write, from every ruleset
 // and the legacy protection object, names each ruleset setting the write lowered to the declared
 // value, and fails when a declared property is still not enforced once the ruleset converged.
-// It then names the checks it left off. A declared merge queue is written to its own ruleset
-// (reconcileRemoteMergeQueue).
-func reconcileRemoteRuleset(ctx context.Context, gh *forge.GitHubDriver, rootDir string, in remoteSyncInputs) error {
+// It then names the checks it left off. A merge queue, declared or on by default
+// (forge.DecideMergeQueue), is written to its own ruleset (reconcileRemoteMergeQueue). Auto-merge comes
+// last, once GitHub requires a check it can wait for (reconcileAutoMerge). It writes nothing while a
+// required check would stall the queue that is active on the branch or declared (forge.QueueDecision.Stall).
+// refused is the failure of the queue write alone: everything else is written all the same.
+func reconcileRemoteRuleset(ctx context.Context, gh *forge.GitHubDriver, rootDir string, in remoteSyncInputs) (refused, err error) {
 	if in.policy == nil {
-		return errors.New("reconcile branch protection: no resolved policy")
+		return nil, errors.New("reconcile branch protection: no resolved policy")
 	}
 	repository := gh.Owner + "/" + gh.Repo
-	queued := in.policy.MergeQueue
-	contexts, omitted, err := remoteStatusContexts(ctx, rootDir, repository, queued, in.contexts, forge.WithDeclaredStatusContexts(in.policy.StatusContexts), in.leftOut)
+	declared, omitted, err := remoteTarget(ctx, rootDir, repository, in)
 	if err != nil {
-		return err
-	}
-	policy, err := forge.RemoteBranchPolicy(*in.policy, contexts, in.contexts)
-	if err != nil {
-		return fmt.Errorf("reconcile branch protection for %s: %w", repository, err)
+		return nil, err
 	}
 	gh.RulesetName = forge.RepositoryRulesetName
 	gh.ProtectedRefs = forge.RepositoryRulesetRefs(in.branch)
-	gh.RequiredStatusChecks = contexts
+	gh.RequiredStatusChecks = declared.contexts
 	gh.StrictStatusChecks = true
-	target := protectionTarget{repository: repository, branch: in.branch, policy: policy, contexts: contexts}
+	merge, err := writableMergeDefaults(ctx, gh, rootDir, declared)
+	if err != nil {
+		return nil, err
+	}
+	target := declared.queued(merge.decision)
 	if _, err := reportLiveProtection(ctx, gh, target, "before this sync", true); err != nil {
-		return err
+		return nil, err
+	}
+	if err := recordOwnQueue(ctx, rootDir, repository, in.branch, merge.live); err != nil {
+		return nil, err
 	}
 	fmt.Printf("  [SYNC] Reconciling branch protection ruleset on GitHub for %s...\n", repository)
-	lowered, kept, err := gh.ReconcileProtectionReport(ctx, in.branch, &policy)
+	lowered, kept, err := gh.ReconcileProtectionReport(ctx, in.branch, &declared.policy)
 	printLoweredParameters(forge.RepositoryRulesetName, lowered)
 	printKeptParameters(forge.RepositoryRulesetName, kept)
 	if err != nil {
+		return nil, err
+	}
+	written, refused, err := reconcileRemoteMergeQueue(ctx, gh, rootDir, in, merge)
+	if err != nil {
+		return refused, err
+	}
+	// A queue GitHub refused is not expected of the readback.
+	if refused != nil {
+		target.policy.MergeQueue = false
+	}
+	if err := verifyRemoteRuleset(ctx, gh, target); err != nil {
+		return refused, err
+	}
+	printSyncedRuleset(in.branch, written)
+	if err := errors.Join(reportOmittedStatusChecks(ctx, gh, in.branch, omitted), reconcileAutoMerge(ctx, gh, in.branch, merge.facts)); err != nil {
+		return refused, err
+	}
+	return refused, reportMergeDefaults(ctx, gh, rootDir, declared)
+}
+
+// remoteTarget is the declared protection of the branch with the status checks that report in repository, and the checks
+// it leaves out.
+func remoteTarget(ctx context.Context, rootDir, repository string, in remoteSyncInputs) (target protectionTarget, omitted []string, err error) {
+	contexts, omitted, err := remoteStatusContexts(ctx, rootDir, repository, in.policy.MergeQueue, in.contexts, forge.WithDeclaredStatusContexts(in.policy.StatusContexts), in.leftOut)
+	if err != nil {
+		return protectionTarget{}, nil, err
+	}
+	policy, err := forge.RemoteBranchPolicy(*in.policy, contexts, in.contexts)
+	if err != nil {
+		return protectionTarget{}, nil, fmt.Errorf("reconcile branch protection for %s: %w", repository, err)
+	}
+	return protectionTarget{repository: repository, branch: in.branch, policy: policy, contexts: contexts}, omitted, nil
+}
+
+// reportMergeDefaults reads both merge defaults back and prints how they stand.
+func reportMergeDefaults(ctx context.Context, gh *forge.GitHubDriver, rootDir string, declared protectionTarget) error {
+	merge, err := readMergeDefaults(ctx, gh, rootDir, declared)
+	if err != nil {
 		return err
 	}
-	if err := reconcileRemoteMergeQueue(ctx, gh, in); err != nil {
+	merge.print()
+	return nil
+}
+
+// ownQueue reports whether the branch stands behind the queue of the ruleset praetor writes.
+func ownQueue(live *forge.LiveBranchProtection) bool {
+	return live.QueueRuleset != nil && live.QueueRuleset.Queues && live.HasActiveRule(forge.MergeQueueRule)
+}
+
+// recordOwnQueue records a queue praetor wrote that is live already. It runs before the first write, so no later
+// failure loses it.
+func recordOwnQueue(ctx context.Context, rootDir, repository, branch string, live *forge.LiveBranchProtection) error {
+	if !ownQueue(live) {
+		return nil
+	}
+	return recordMergeQueue(ctx, rootDir, repository, branch)
+}
+
+// recordMergeQueue writes forge.MergeQueueRecordPath below rootDir, and nothing when it says so already.
+func recordMergeQueue(ctx context.Context, rootDir, repository, branch string) error {
+	data, err := forge.RenderMergeQueueRecord(repository, branch)
+	if err != nil {
 		return err
 	}
+	present, err := contextopt.ReadSnapshot(ctx, filepath.Join(rootDir, filepath.FromSlash(forge.MergeQueueRecordPath)))
+	if err == nil && bytes.Equal(present, data) {
+		return nil
+	}
+	if err := writeSyncFile(rootDir, forge.MergeQueueRecordPath, data); err != nil {
+		return fmt.Errorf("record the merge queue in %s: %w", forge.MergeQueueRecordPath, err)
+	}
+	fmt.Printf("  [INFO] Recording the merge queue in %s; commit it, so a queue somebody deletes on GitHub stays deleted\n", forge.MergeQueueRecordPath)
+	return nil
+}
+
+// writableMergeDefaults is readMergeDefaults before a write: it fails when the write would leave the queue of the branch
+// waiting for a check no merge group reports (forge.QueueDecision.Stall).
+func writableMergeDefaults(ctx context.Context, gh *forge.GitHubDriver, rootDir string, declared protectionTarget) (mergeState, error) {
+	merge, err := readMergeDefaults(ctx, gh, rootDir, declared)
+	if err == nil && merge.decision.Stall != "" {
+		err = fmt.Errorf("nothing written to GitHub, since %s would stand behind a merge queue that waits for ever: %s", declared.branch, merge.decision.Stall)
+	}
+	return merge, err
+}
+
+// verifyRemoteRuleset reads the branch back and fails when GitHub does not enforce a declared property.
+func verifyRemoteRuleset(ctx context.Context, gh *forge.GitHubDriver, target protectionTarget) error {
 	drifted, err := reportLiveProtection(ctx, gh, target, "read back", false)
 	if err != nil {
 		return err
@@ -331,76 +424,72 @@ func reconcileRemoteRuleset(ctx context.Context, gh *forge.GitHubDriver, rootDir
 	if len(drifted) > 0 {
 		return fmt.Errorf("ruleset %q converged, but %s on GitHub still does not enforce the declared %s; "+
 			"another ruleset, legacy branch protection or the repository's plan overrides it",
-			forge.RepositoryRulesetName, in.branch, strings.Join(drifted, ", "))
-	}
-	if err := printSyncedRuleset(ctx, rootDir, gh, in.branch, queued); err != nil {
-		return err
-	}
-	return reportOmittedStatusChecks(ctx, gh, in.branch, omitted)
-}
-
-// printSyncedRuleset reports the converged rulesets: the main ruleset as synchronized, or with a
-// warning naming each check the merge queue never receives, then the merge queue ruleset when one
-// is declared.
-func printSyncedRuleset(ctx context.Context, rootDir string, gh *forge.GitHubDriver, branch string, queued bool) error {
-	stale, err := staleQueueChecks(ctx, rootDir, gh, branch, queued)
-	if err != nil {
-		return err
-	}
-	if len(stale) > 0 {
-		printStaleQueueChecks(branch, stale)
-	} else {
-		fmt.Printf("  [OK] Remote branch protection synchronized on GitHub (%s and lts-*, read back; live rules praetor does not render kept)\n", branch)
-	}
-	if queued {
-		fmt.Printf("  [OK] Merge queue ruleset %q synchronized on GitHub (%s only, read back)\n", forge.MergeQueueRulesetName, branch)
+			forge.RepositoryRulesetName, target.branch, strings.Join(drifted, ", "))
 	}
 	return nil
 }
 
-// reconcileRemoteMergeQueue writes the merge queue ruleset (forge.MergeQueueRulesetName), which
-// holds the merge_queue rule alone and targets the default branch alone, when the policy declares
-// a merge queue. Without the declaration it writes nothing: the ruleset, if the repository has
-// one, is reported by the live comparison that follows (reportLiveProtection).
-func reconcileRemoteMergeQueue(ctx context.Context, gh *forge.GitHubDriver, in remoteSyncInputs) error {
-	if !in.policy.MergeQueue {
+// reconcileAutoMerge turns allow_auto_merge on when GitHub requires a status check on branch, and reads it
+// back. Without a required check auto-merge would merge untested, so the setting is left alone, as it is
+// when GitHub does not show it to the token. The lines at the end of the sync say so.
+func reconcileAutoMerge(ctx context.Context, gh *forge.GitHubDriver, branch string, facts forge.RepositoryFacts) error {
+	if facts.Archived || facts.AllowAutoMerge == nil || *facts.AllowAutoMerge {
 		return nil
-	}
-	fmt.Printf("  [SYNC] Reconciling merge queue ruleset %q on GitHub for %s (%s only)...\n",
-		forge.MergeQueueRulesetName, gh.Owner+"/"+gh.Repo, in.branch)
-	lowered, kept, err := gh.ReconcileMergeQueue(ctx, in.branch, in.policy)
-	printLoweredParameters(forge.MergeQueueRulesetName, lowered)
-	printKeptParameters(forge.MergeQueueRulesetName, kept)
-	return err
-}
-
-// staleQueueChecks compares, for a declared merge queue, the workflows the queue leaves out
-// (forge.MergeQueueFindings) with what GitHub requires of branch after the write: the merge never
-// removes a live required check, so a check an earlier sync wrote for a workflow without the
-// merge_group trigger stays required and stalls the queue. It is empty without a declared queue.
-func staleQueueChecks(ctx context.Context, rootDir string, gh *forge.GitHubDriver, branch string, queued bool) ([]forge.MergeQueueFinding, error) {
-	if !queued {
-		return nil, nil
 	}
 	live, err := gh.ReadBranchProtection(ctx, branch)
 	if err != nil {
-		return nil, fmt.Errorf("read back the merge queue checks of %s: %w", branch, err)
+		return fmt.Errorf("read the required checks of %s before auto-merge: %w", branch, err)
 	}
-	stale, err := forge.LiveMergeQueueFindings(ctx, rootDir, live)
-	if err != nil {
-		return nil, fmt.Errorf("compare the merge queue checks of %s with the merge_group triggers: %w", branch, err)
+	checks, err := live.RequiredChecks()
+	if err != nil || len(checks) == 0 {
+		return err
 	}
-	return stale, nil
+	if err := gh.AllowAutoMerge(ctx); err != nil {
+		return err
+	}
+	fmt.Printf("  [OK] Auto-merge allowed on GitHub (%s requires %d status checks, read back)\n", branch, len(checks))
+	return nil
 }
 
-// printStaleQueueChecks warns, instead of reporting the ruleset as synchronized, about each
-// check GitHub still requires on branch although its workflow lacks merge_group.
-func printStaleQueueChecks(branch string, stale []forge.MergeQueueFinding) {
-	fmt.Printf("  [WARN] Remote branch protection written, but %s still requires checks the merge queue never receives; "+
-		"sync --remote never removes a live required check, so remove them from the ruleset by hand or add the merge_group trigger:\n", branch)
-	for i := 0; i < len(stale) && i < maxQueueOmissionLines; i++ {
-		fmt.Println("    " + stale[i].String())
+// printSyncedRuleset reports the converged rulesets: the main ruleset, then the merge queue ruleset when this sync wrote
+// it.
+func printSyncedRuleset(branch string, written bool) {
+	fmt.Printf("  [OK] Remote branch protection synchronized on GitHub (%s and lts-*, read back; live rules praetor does not render kept)\n", branch)
+	if written {
+		fmt.Printf("  [OK] Merge queue ruleset %q synchronized on GitHub (%s only, read back)\n", forge.MergeQueueRulesetName, branch)
 	}
+}
+
+// reconcileRemoteMergeQueue writes the merge queue ruleset (forge.MergeQueueRulesetName), which
+// holds the merge_queue rule alone and targets the default branch alone, when merge turns the queue
+// on, and reports whether it wrote. Otherwise it writes nothing: the ruleset, if the repository has
+// one, is reported by the live comparison that follows (reportLiveProtection). It writes no second one
+// beside a ruleset of another name that already carries the rule. A declared queue sets a ruleset
+// somebody switched off active again, and says so; the default never does. The record follows the rule
+// GitHub was read back with: a sync killed in between leaves a live queue, which the next one records.
+func reconcileRemoteMergeQueue(ctx context.Context, gh *forge.GitHubDriver, rootDir string, in remoteSyncInputs, merge mergeState) (written bool, refused, err error) {
+	if !merge.decision.On {
+		return false, nil, nil
+	}
+	if foreign := merge.live.ForeignMergeQueue(); foreign != "" {
+		fmt.Printf("  [INFO] Merge queue of %s already comes from %s; no second ruleset written\n", in.branch, foreign)
+		return false, nil, nil
+	}
+	fmt.Printf("  [SYNC] Reconciling merge queue ruleset %q on GitHub for %s (%s only)...\n",
+		forge.MergeQueueRulesetName, gh.Owner+"/"+gh.Repo, in.branch)
+	if merge.live.IdleQueue != "" {
+		fmt.Printf("  [INFO] %s is switched off on GitHub; merge_queue: true turns the queue on\n", merge.live.IdleQueue)
+	}
+	lowered, kept, writeErr := gh.ReconcileMergeQueue(ctx, in.branch, in.policy)
+	printLoweredParameters(forge.MergeQueueRulesetName, lowered)
+	printKeptParameters(forge.MergeQueueRulesetName, kept)
+	if writeErr == nil {
+		return true, nil, recordMergeQueue(ctx, rootDir, gh.Owner+"/"+gh.Repo, in.branch)
+	}
+	refused = fmt.Errorf("the merge queue of %s was not written, and the sync goes on with everything else: %w; if GitHub offers this repository "+
+		"no queue, set overrides.branch_protection.merge_queue_off to the reason, in place of merge_queue where that is declared, "+
+		"delete .github/rulesets/main.json and run the sync again", in.branch, writeErr)
+	return false, refused, nil
 }
 
 // printQueueOmissions names, for a branch protected by a merge queue, each workflow whose checks
@@ -526,7 +615,7 @@ func addRemoteFlags(fs *flag.FlagSet) func() remoteSyncOptions {
 func parseSyncFlags(args []string) (syncFlags, error) {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	configPath := fs.String("config", ".standards.yaml", "Path to .standards.yaml; its directory is the reconciled root")
-	remote := fs.Bool("remote", false, "Also reconcile branch protection, labels and repository metadata on GitHub (an explicit opt-in; nothing is pushed without it)")
+	remote := fs.Bool("remote", false, "Also reconcile branch protection, the merge queue, auto-merge, labels and repository metadata on GitHub (an explicit opt-in; nothing is pushed without it)")
 	catalogRoot := fs.String("catalog-root", "", "Root containing pinned .config/archetypes for lock digest verification (default: reconciled root)")
 	remoteOpts := addRemoteFlags(fs)
 
@@ -592,7 +681,7 @@ func runSync(args []string) error {
 			return fmt.Errorf("remote forge sync failed: %w", err)
 		}
 	} else {
-		fmt.Println("  [INFO] Remote forge untouched (pass --remote to reconcile branch protection, labels and repository metadata on GitHub)")
+		fmt.Println("  [INFO] Remote forge untouched (pass --remote to reconcile branch protection, the merge queue, auto-merge, labels and repository metadata on GitHub)")
 	}
 
 	fmt.Printf("Local sync checks finished: labels and ruleset verified; %d companion checks missing.\n", missing)

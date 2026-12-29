@@ -927,14 +927,14 @@ The dedicated hosted workflow runs for every push to the repository's default
 branch and every pull request that is not a draft, and again when a draft is
 marked ready for review. The job stays unconditioned and the trigger carries no
 `paths` filter, so the required `Documentation Governance` status check reports
-on every pull request. Its `Verify public Markdown` step sets
-`BASE: ${{ github.event.pull_request.base.sha }}` in `env` and runs
-`node tools/markdownlint/verify.mjs ${BASE:+--changed-since "$BASE"}`: pull
-requests lint only the Markdown changed since the base commit (unless a
-documentation gate tool file or `.standards.yaml` changed, or the base commit
-is missing), while pushes to the default branch and `merge_group` runs have an
-empty `BASE` and lint the whole tree (`TestWorkflowChangedSinceBase` in
-`tools/markdownlint/assets_test.go`). Adoption renders it for the default branch the branch
+on every pull request. Its `Verify public Markdown` step sets `BASE` in `env` to
+the base commit of the pull request or of the merge group
+(`ghworkflow.HostedGateBase`) and runs
+`node tools/markdownlint/verify.mjs ${BASE:+--changed-since "$BASE"}`: both lint
+only the Markdown changed since the base commit (unless a documentation gate tool
+file or `.standards.yaml` changed, or the base commit is missing), while pushes to
+the default branch have an empty `BASE` and lint the whole tree
+(`TestWorkflowChangedSinceBase` in `tools/markdownlint/assets_test.go`). Adoption renders it for the default branch the branch
 ruleset protects, and audit locks that rendering; a push to another branch or
 of a tag starts no run. On a draft the job fails by design without checking
 anything, saying the gate runs when the pull request is marked ready, and the

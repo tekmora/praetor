@@ -304,7 +304,10 @@ on:
 When a branch protection rule or ruleset enforces a merge queue, GitHub requires status checks to
 pass on the merge group branch before merging. If a workflow owning a required status check does
 not trigger on `merge_group`, GitHub never runs the check for the group. The merge group waits until
-the queue's check timeout (default 60 minutes) and is removed without merging.
+the queue's check timeout and is removed without merging. The timeout is 360 minutes in a queue praetor
+creates; a queue that exists keeps its own value, and GitHub's default is 60 minutes.
+A workflow without the trigger also keeps the merge queue off that is otherwise
+[on by default](../adoption.md#on-by-default).
 
 Without an active merge queue configured on the repository, adding the `merge_group` trigger has
 zero runtime effect: GitHub never raises the event.
@@ -316,6 +319,8 @@ zero runtime effect: GitHub never raises the event.
    the change base from `github.event.merge_group.base_sha` and head from `github.event.merge_group.head_sha`.
    Jobs that skip their payload steps when no matching paths changed exit successfully (`0`),
    ensuring required status contexts are reported cleanly to the queue.
+   The gate workflows praetor writes take the base from the same field
+   (`TestEmittedGates_TakeTheBaseOfAMergeGroup`, item 5).
 2. **Draft stops pass:** In `merge_group` runs, `github.event.pull_request` is not set. Steps guarding
    against draft pull requests (`if: github.event.pull_request.draft == true`) evaluate to false
    and do not stop execution.
@@ -330,9 +335,9 @@ zero runtime effect: GitHub never raises the event.
 5. **Change base of the hosted gates:** `github.event.pull_request.base.sha` is empty in a
    `merge_group` run, so a gate that compares against a base reads `github.event.merge_group.base_sha`
    too. `praetor-api.yml` and the Rust library CI do, and fail by name when neither is set outside a
-   push. `praetor-docs.yml` reads the pull request base alone and lints the whole Markdown tree
-   without one, so it never compares against an empty base
-   ([documentation governance](documentation-governance.md)). Steps of this repository's `ci.yml`
+   push. `praetor-docs.yml` reads it as well (`ghworkflow.HostedGateBase`); an event that names no base
+   gives it `no-base-commit`, which is no revision, and it lints the whole Markdown tree
+   (`TestHostedGateBase_ByEvent`, [documentation governance](documentation-governance.md)). Steps of this repository's `ci.yml`
    that read the pull request base run on `pull_request` only.
 
 ## Why findings warn

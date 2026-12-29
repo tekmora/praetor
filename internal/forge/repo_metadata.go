@@ -39,6 +39,14 @@ type ghRepositoryMetadata struct {
 	Homepage      string   `json:"homepage"`
 	Visibility    string   `json:"visibility"`
 	Topics        []string `json:"topics"`
+	Fork          bool     `json:"fork"`
+	Archived      bool     `json:"archived"`
+	Owner         struct {
+		Type string `json:"type"`
+	} `json:"owner"`
+	// AllowAutoMerge and SquashMergeCommitMessage are absent for a token without push rights.
+	AllowAutoMerge           *bool  `json:"allow_auto_merge"`
+	SquashMergeCommitMessage string `json:"squash_merge_commit_message"`
 }
 
 // ReconcileRepositoryMetadata converges the repository's description, homepage and topics on
@@ -228,7 +236,7 @@ func payloadOr(payload map[string]string, key, fallback string) string {
 }
 
 // sendRepositoryPatch sends one repository update and returns the repository GitHub answers with.
-func (g *GitHubDriver) sendRepositoryPatch(ctx context.Context, payload map[string]string) (ghRepositoryMetadata, error) {
+func (g *GitHubDriver) sendRepositoryPatch(ctx context.Context, payload any) (ghRepositoryMetadata, error) {
 	var written ghRepositoryMetadata
 	path, err := g.repoPath("")
 	if err != nil {

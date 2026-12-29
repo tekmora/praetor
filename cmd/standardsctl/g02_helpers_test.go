@@ -177,6 +177,7 @@ func fixtureRegisterSourcesOver(harness []byte) string {
 func newAuditFixture(t *testing.T) *auditFixture {
 	t.Helper()
 	lf := newLockFixture(t)
+	forgeStubCheckout = lf.dir
 	lf.writeLock(t,
 		lf.digestOf(t, ".config/archetypes/framework.yaml"),
 		lf.digestOf(t, ".config/archetypes/facets/security-high.yaml"),

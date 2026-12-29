@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -283,6 +285,56 @@ type forgeStub struct {
 	branchMissing   bool
 	reverseRulesets bool
 	listingOverride json.RawMessage
+	// head is the branch head GitHub reports, the fixture's origin/<branch> while empty. states overrides the state of
+	// a workflow of the fixture by its path, "unlisted" leaving it out. A status of 300 or above refuses the read.
+	head                     string
+	states                   map[string]string
+	headStatus, statesStatus int
+}
+
+// forgeStubCheckout is the directory of the latest audit fixture: what a forgeStub reports as GitHub's branch and
+// workflows. Tests that use it run one after another.
+var forgeStubCheckout string
+
+// serveBranch answers GET .../branches/{branch} with its head commit.
+func (s *forgeStub) serveBranch(ctx context.Context, w http.ResponseWriter, branch string) {
+	if s.headStatus >= http.StatusMultipleChoices {
+		stubRespond(w, s.headStatus, map[string]any{"message": "stub rejection"})
+		return
+	}
+	head := s.head
+	if head == "" {
+		probe, err := util.RunGitProbe(ctx, forgeStubCheckout, 256, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch)
+		if err != nil {
+			stubRespond(w, http.StatusNotFound, map[string]any{"message": "Branch not found"})
+			return
+		}
+		head = strings.TrimSpace(string(probe.Stdout))
+	}
+	stubRespond(w, http.StatusOK, map[string]any{"name": branch, "commit": map[string]any{"sha": head}})
+}
+
+// serveWorkflowList answers GET .../actions/workflows with the workflows of the fixture, each active unless states says
+// otherwise.
+func (s *forgeStub) serveWorkflowList(w http.ResponseWriter) {
+	if s.statesStatus >= http.StatusMultipleChoices {
+		stubRespond(w, s.statesStatus, map[string]any{"message": "stub rejection"})
+		return
+	}
+	files, err := filepath.Glob(filepath.Join(forgeStubCheckout, ".github", "workflows", "*.y*ml"))
+	if err != nil {
+		stubRespond(w, http.StatusInternalServerError, map[string]any{"message": err.Error()})
+		return
+	}
+	workflows := []map[string]any{}
+	for i := 0; i < len(files) && i < 100; i++ {
+		path := ".github/workflows/" + filepath.Base(files[i])
+		state := cmp.Or(s.states[path], "active")
+		if state != "unlisted" {
+			workflows = append(workflows, map[string]any{"path": path, "state": state})
+		}
+	}
+	stubRespond(w, http.StatusOK, map[string]any{"total_count": len(workflows), "workflows": workflows})
 }
 
 const forgeStubRepo = "/repos/acme/widgets/"
@@ -329,6 +381,10 @@ func (s *forgeStub) handler() http.HandlerFunc {
 			s.serveBranchRules(w, strings.TrimPrefix(resource, "rules/branches/"))
 		case strings.HasPrefix(resource, "branches/") && strings.HasSuffix(resource, "/protection"):
 			s.serveLegacyProtection(w)
+		case strings.HasPrefix(resource, "branches/"):
+			s.serveBranch(r.Context(), w, strings.TrimPrefix(resource, "branches/"))
+		case resource == "actions/workflows":
+			s.serveWorkflowList(w)
 		case strings.HasPrefix(resource, "actions/workflows/") && strings.HasSuffix(resource, "/runs"):
 			s.serveWorkflowRuns(w, strings.TrimSuffix(strings.TrimPrefix(resource, "actions/workflows/"), "/runs"))
 		default:
@@ -526,7 +582,9 @@ func TestSync_ForgeStubRulesetListing_Boundary(t *testing.T) {
 func (s *forgeStub) serveLabel(w http.ResponseWriter, method, rest string, body map[string]any) {
 	name := strings.TrimPrefix(rest, "/")
 	switch {
-	case method == http.MethodPatch && s.labels[name] == nil:
+	case method == http.MethodGet && s.labels[name] != nil:
+		stubRespond(w, http.StatusOK, s.labels[name])
+	case (method == http.MethodGet || method == http.MethodPatch) && s.labels[name] == nil:
 		stubRespond(w, http.StatusNotFound, map[string]any{"message": "Not Found"})
 	case method == http.MethodPatch:
 		s.labels[name] = body

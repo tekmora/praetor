@@ -26,12 +26,90 @@ type protectionTarget struct {
 	policy     config.BranchProtectionPolicy
 	contexts   []string
 	renames    []forge.StatusContextRename
+	// liveOnly judges the merge queue for the checks GitHub requires alone (forge.QueueTarget.LiveOnly).
+	liveOnly bool
+	// state is what GitHub reports about the branch and its workflows (forge.QueueTarget.Forge).
+	state forge.ForgeState
+	// queueByDefault reports that policy.MergeQueue is the default and not a declaration (forge.DecideMergeQueue).
+	queueByDefault bool
+	// queueRefused reports that the audit fails an active queue here: it is neither declared nor on by default, and
+	// nothing that would tell is unread.
+	queueRefused bool
+}
+
+// queued is the target with the merge queue decision turned on or off.
+func (t protectionTarget) queued(decision forge.QueueDecision) protectionTarget {
+	t.policy.MergeQueue, t.queueByDefault = decision.On, decision.On && !decision.Declared
+	t.queueRefused = !decision.On && !decision.Unread
+	return t
+}
+
+// strayQueue reports praetor's queue ruleset applying its rule where the policy has no queue, which the audit fails
+// while it applies.
+func (t protectionTarget) strayQueue(live *forge.LiveBranchProtection) bool {
+	return t.queueRefused && live.QueueRuleset != nil && live.QueueRuleset.Queues && live.HasActiveRule(forge.MergeQueueRule)
+}
+
+// queueTarget is what the merge queue of the target branch is decided for.
+func (t protectionTarget) queueTarget() forge.QueueTarget {
+	return forge.QueueTarget{Repository: t.repository, Policy: t.policy, Contexts: t.contexts, Renames: t.renames, LiveOnly: t.liveOnly, Forge: t.state}
 }
 
 // protectionReader reads what the forge enforces on a branch: forge.GitHubDriver, or a stand-in
 // in tests.
 type protectionReader interface {
 	ReadBranchProtection(ctx context.Context, branch string) (*forge.LiveBranchProtection, error)
+}
+
+// repositoryFactsReader reads what decides the merge defaults of a repository: forge.GitHubDriver, or a
+// stand-in in tests.
+type repositoryFactsReader interface {
+	RepositoryFacts(ctx context.Context) (forge.RepositoryFacts, error)
+	QueueState(ctx context.Context, branch string) forge.ForgeState
+}
+
+// mergeDefaults decides on the merge queue of the target branch (forge.DecideMergeQueue) and renders the
+// report lines of both merge defaults against what live enforces.
+func mergeDefaults(ctx context.Context, rootDir string, target protectionTarget, live *forge.LiveBranchProtection, facts forge.RepositoryFacts) (forge.QueueDecision, []string, error) {
+	decision, err := forge.DecideMergeQueue(ctx, rootDir, target.queueTarget(), live, facts)
+	if err != nil {
+		return decision, nil, err
+	}
+	lines, err := forge.MergeDefaultLines(target.queueTarget(), live, facts, decision)
+	return decision, lines, err
+}
+
+// mergeState is what GitHub reports about both merge defaults of a branch, and what praetor makes of it.
+type mergeState struct {
+	decision forge.QueueDecision
+	live     *forge.LiveBranchProtection
+	facts    forge.RepositoryFacts
+	lines    []string
+}
+
+// print prints the report lines under a sync or plan heading.
+func (s mergeState) print() {
+	for _, line := range s.lines {
+		fmt.Println("  " + line)
+	}
+	if s.decision.Stall != "" {
+		fmt.Println("  [WARN] 'praetorctl sync --remote' stops here and writes nothing: " + s.decision.Stall)
+	}
+}
+
+// readMergeDefaults reads the branch and the repository from GitHub and judges both merge defaults.
+func readMergeDefaults(ctx context.Context, gh *forge.GitHubDriver, rootDir string, target protectionTarget) (mergeState, error) {
+	live, err := gh.ReadBranchProtection(ctx, target.branch)
+	if err != nil {
+		return mergeState{}, &forgeReadError{err: fmt.Errorf("read the live branch protection of %s: %w", target.branch, err)}
+	}
+	facts, err := gh.RepositoryFacts(ctx)
+	if err != nil {
+		return mergeState{}, &forgeReadError{err: err}
+	}
+	target.state = gh.QueueState(ctx, target.branch)
+	decision, lines, err := mergeDefaults(ctx, rootDir, target, live, facts)
+	return mergeState{decision: decision, live: live, facts: facts, lines: lines}, err
 }
 
 // liveProtectionTarget is what the live branch protection of a repository is compared with: its
@@ -90,6 +168,9 @@ func compareLiveProtection(ctx context.Context, reader protectionReader, target 
 	if err != nil {
 		return nil, nil, fmt.Errorf("compare the live branch protection of %s: %w", target.branch, err)
 	}
+	for i := range findings {
+		findings[i].ByDefault = target.queueByDefault && findings[i].Property == forge.MergeQueueProperty
+	}
 	return live, findings, nil
 }
 
@@ -117,7 +198,7 @@ func reportLiveProtection(ctx context.Context, reader protectionReader, target p
 			"to the declared value and prints it as [LOWERED]; it leaves a rule it does not render, other rulesets and %s as they are, "+
 			"so change those on GitHub by hand if the declared policy is intended\n", forge.RepositoryRulesetName, forge.LegacyProtectionMechanism)
 	}
-	if !target.policy.MergeQueue && live.QueueRuleset != nil {
+	if target.strayQueue(live) {
 		fmt.Println("    [WARN] " + forge.UndeclaredQueueRulesetNote(target.branch))
 	}
 	return drifted, nil
@@ -168,9 +249,13 @@ func formatProtectionFinding(finding forge.ProtectionFinding) string {
 }
 
 // describeProtectionFinding renders one compared property without its tag: the property, what
-// is declared, what is live, and the mechanisms that enforce it.
+// is declared or the default, what is live, and the mechanisms that enforce it.
 func describeProtectionFinding(finding forge.ProtectionFinding) string {
-	line := fmt.Sprintf("%s: declared %s, live %s", finding.Property, finding.Declared, finding.Live)
+	basis := "declared"
+	if finding.ByDefault {
+		basis = "by default"
+	}
+	line := fmt.Sprintf("%s: %s %s, live %s", finding.Property, basis, finding.Declared, finding.Live)
 	if len(finding.EnforcedBy) > 0 {
 		line += " by " + strings.Join(finding.EnforcedBy, ", ")
 	}

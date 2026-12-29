@@ -99,7 +99,7 @@ jobs:
           cache-dependency-path: tools/markdownlint/package-lock.json
       - name: Verify public Markdown` + ghworkflow.HostedGateStepIf + `
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ` + ghworkflow.HostedGateBase + `
         run: node tools/markdownlint/verify.mjs ${BASE:+--changed-since "$BASE"}
       - name: Verify figures` + ghworkflow.HostedGateStepIf + `
         run: |
@@ -121,6 +121,9 @@ var priorDigests = map[string]string{
 	"fb31a8195e6d0527fb908ec3a259e0171dba40fd237bf59197f739c6079763fb": Directory + "/no-private-scratch-links.mjs",
 	"4df1894780cf41670c59b4b1eace88218168f7dbed8ee0f219156fc8af20c038": WorkflowFile, // the workflow before its concurrency group
 	"cfb5618d1eab4e02b7a61ed884f629030266546aa6d583845ef3354eb6f12c3c": WorkflowFile, // the draft skip workflow before its concurrency group
+	// The standard and draft skip gates that passed an empty base on a merge group.
+	"4fd5c0776345353b4265c8cf0f317cbc8ca239d559bfb698611214d955c56c50": WorkflowFile,
+	"dab0a0665a3530966dc56c3f0345e32da7c458e122e581fd8f8e7c91a0794a5e": WorkflowFile,
 	// The first documentation gate: ubuntu-latest, checkout and setup-node v4.
 	"d4e893f5fee713d3a13d88277097a8b85adce9a886151a776fe24ee54bfe49fa": WorkflowFile,
 	// The explicit ubuntu-26.04 runner, actions still on v4.

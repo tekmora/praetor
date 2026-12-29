@@ -543,7 +543,163 @@ aggregate as the only required check, is the one the audit accepts
 A branch protected by a GitHub merge queue starts a run for a merge group, not a pull request, and
 a required check reports for a group only when its workflow triggers on `merge_group`. A ruleset
 that requires a context of any other workflow leaves every queued group waiting until the queue's
-check timeout, and the queue then removes it. Declare the queue in `.standards.yaml`:
+check timeout, and the queue then removes it.
+
+#### On by default
+
+`praetorctl sync --remote` turns on two merge settings that need no declaration
+(`forge.DecideMergeQueue`, `TestDecideMergeQueue`):
+
+| Setting | On by default when |
+| --- | --- |
+| Merge queue on the default branch | GitHub reports a public repository of an organisation that is no fork and not archived, at least one status check is required, every required check is proven by a job of a plain form (below), and the commits of the queue keep their trailers |
+| Auto-merge (`allow_auto_merge`) | GitHub requires at least one status check on the default branch once the ruleset is written |
+
+The required checks are the ones `sync --remote` writes and the ones GitHub requires already, from every
+ruleset and from classic branch protection (`TestDecideMergeQueue_LiveChecks`). The audit judges the ones
+GitHub requires alone. One function judges them for the default, a declared queue, `sync --remote`,
+`plan --remote` and the audit (`internal/forge/merge_queue_judge.go`, `internal/forge/merge_group_plain.go`).
+
+Which workflows the proof reads depends on what it decides:
+
+- Turning the default on reads `refs/remotes/origin/<branch>`, never the working tree, and only while that ref
+  is the commit GitHub reports for the branch. A workflow that is not merged and fetched yet proves nothing
+  (`TestMergeQueueProof_ReadsTheDefaultBranch`, `TestMergeQueueReview_DefaultNeedsTheHeadGitHubReports`).
+- A declared or active queue is judged on the checkout, like the rest of the audit: a branch that adds the
+  trigger passes, one that drops it fails, with or without a fetched remote branch
+  (`TestMergeQueueReview_AuditJudgesTheCheckout`).
+
+It reads plain forms and evaluates nothing: no condition, no `needs` chain, no called workflow.
+
+A check is proven reported only by a job of this closed list (`TestMergeGroupProof_PlainForms`):
+
+- its workflow triggers on `merge_group` without a filter (`types: [checks_requested]` is none),
+- its workflow has no key besides `name`, `run-name`, `on`, `permissions`, `env`, `defaults` and `jobs`,
+- the job has no key besides `name`, `runs-on`, `steps`, `permissions`, `timeout-minutes`, `env`, `defaults`,
+  `outputs`, `container` and `services`,
+- its `name`, or its id without one, is literal, and so is `runs-on`,
+- the file holds no YAML alias and no merge key,
+- GitHub lists the workflow as `active`.
+
+Every other shape is unknown, and the line says which in one word: `filter`, `concurrency`, `if`, `needs`,
+`matrix`, `uses`, `continue-on-error`, `environment`, `name`, `runs-on` or another key, or `alias`. A name of
+constant expressions, such as `${{ 'CI' }}`, is unknown (`name`), not missing. Five more words are about what
+could be read:
+
+| Word | Meaning | Way out |
+| --- | --- | --- |
+| `unfetched` | the checkout does not hold `origin/<branch>` | `git fetch origin <branch>` |
+| `stale` | `origin/<branch>` is not the commit GitHub reports | `git fetch origin <branch>` |
+| `head` | GitHub did not report the commit of the branch | a token that can read the branch |
+| `unread` | GitHub did not list the state of the workflow | push the workflow, or a token that can read Actions |
+| `disabled` | GitHub lists the workflow as switched off | enable it on GitHub |
+
+**Most workflows are not plain.** Every workflow praetor writes carries a `concurrency` block, so its checks
+are unknown and the default does not turn the queue on; declare the queue to have one
+(`TestFlavorWorkflows_ReportForMergeGroups`).
+
+A check is proven missing when no workflow read names it, or only workflows without the
+`merge_group` trigger do, or it is required from another GitHub App than GitHub Actions. A matrix names its
+legs and its own name, a call of a workflow names `<job> / ...`, and a name that holds an expression names
+what its literal parts fit. A name that is an expression alone, such as `${{ matrix.target }}`, names nothing,
+so it hides no check.
+
+| Answer | Without a declaration | With `merge_queue: true` or an active queue |
+| --- | --- | --- |
+| Every check is plain | the queue is on by default | `sync --remote` writes a declared queue |
+| A check is missing | the default stays off, and the line names it | `sync --remote` stops before it writes, and the audit fails, naming it |
+| A check is unknown, none missing | the default stays off, one `[SKIP]` line per check | the declaration stands: `sync --remote` writes the queue, the audit passes, one `[SKIP]` line per check |
+
+A declared queue beside an unknown check is the operator's decision. The audit fails nothing that is unknown,
+since a failure needs the proof that the queue waits (`TestMergeQueueProof_DeclaredQueueIsRespected`,
+`TestMergeQueueProof_AuditNamesTheUnprovenCheck`).
+
+Every refusal over a check and every line on an unknown check names a way out, and each is followed once in a test
+(`cmd/standardsctl/merge_queue_wayout_test.go`). Where somebody else reports a check for a merge group,
+declare `merge_queue: true`, list the check in `status_contexts`, delete `.github/rulesets/main.json` and run
+`sync --remote`, which renders the file again. Praetor takes the checks of that list as reported under a
+declared queue, except one that a workflow of the repository names without the `merge_group` trigger: there the
+files disprove the word (`TestDecideMergeQueue_Stall`). A policy that sets `status_checks_app` pins every listed
+check to that app, so name the app that reports this one in `status_context_apps`
+(`TestMergeQueueWayOuts_MissingChecks`). A ruleset that requires whole workflows keeps the default off, since
+whether they run for a merge group is not read (`TestDecideMergeQueue_RequiredWorkflows`).
+
+The queue also stays off in these cases:
+
+- The queue squashes and `squash_merge_commit_message` is not `COMMIT_MESSAGES`. The commits would lose the
+  trailers of the commits they squash, such as `Order:` or `Migration:`. The sign-off and the co-authors stay,
+  because GitHub adds them to a squash itself: queue commits of pull requests with several commits had them under
+  `PR_BODY` and under `BLANK` (read 2026-12-25). Praetor does not change this setting, since it applies to every
+  squash in the repository; the line says what to set (`TestSync_Remote_FactsKeepTheQueueOff`).
+- `.standards.yaml` says `merge_queue: false` or gives a reason in `merge_queue_off`
+  (`TestSync_Remote_ExplicitFalseKeepsTheQueueOff`).
+- GitHub does not show the owner, the visibility or the squash setting to the token. The line is a `[SKIP]`.
+- A ruleset with a merge queue for the branch exists and somebody switched it off. Praetor leaves it off,
+  whatever its name, and writes no second one (`TestSync_Remote_SwitchedOffQueueStaysOff`). A declared
+  queue is turned on again, and the output says so.
+- Somebody removed the queue praetor wrote (`TestMergeQueueProof_SyncLeavesARemovedQueueOff`), see below.
+
+#### A queue somebody removed
+
+A removed queue stays off, and the line says how praetor knows:
+
+- Praetor's ruleset exists without the `merge_queue` rule. Praetor writes that ruleset only with the rule, so
+  a person took it out.
+- Praetor's ruleset no longer applies to the default branch, because a person changed the refs it includes or
+  excludes. Praetor leaves the refs as they are (`TestMergeQueueReview_RetargetedQueueIsLeftAlone`).
+- `.github/rulesets/merge-queue.record.json` says that praetor wrote the queue, and GitHub has no such ruleset.
+  `sync --remote` writes this record whenever GitHub carries the queue. Commit it.
+
+`sync --remote` writes the record once GitHub is read back with the queue rule, before any later step, and
+none when GitHub refuses the rule (`TestMergeQueueProof_RecordAfterReadBack`,
+`TestMergeQueueProof_RefusedQueueLeavesTheRest`). A sync killed before the rule leaves no record, and one
+killed between the rule and the record leaves a live queue, which the next sync records
+(`TestMergeQueueReview_KilledSync`). A deleted ruleset leaves nothing on GitHub, so it is
+recognised from the record alone. Without the file, the next sync writes the queue again: a record never
+committed, deleted by hand, or a queue removed before any sync of this release recorded it. To get a removed
+queue back, declare `merge_queue: true`, or delete both the ruleset and the record. To say for good that there
+is none, use `merge_queue_off`.
+
+A repository of a person or a private one gets auto-merge alone; an organisation whose plan offers a queue
+for private repositories declares it. Without a required check auto-merge would merge untested, so the
+setting is left as it is. Both settings are read back after the write
+(`TestSync_Remote_EligibleRepositoryGetsQueueAndAutoMerge`, `TestSync_Remote_MergeDefaultsStayOff`), and a
+second sync of a converged repository writes nothing (`TestMergeQueueProof_SecondSyncWritesNothing`). When
+GitHub refuses the queue itself, the sync writes everything else, records no queue and then fails with a line
+that names `merge_queue_off` (`TestMergeQueueProof_RefusedQueueLeavesTheRest`).
+
+A missing check and an active queue never go together: every group would wait for the check. While a queue is
+active, or the policy declares one, `sync --remote` writes nothing if such a check is required or would be
+after the write. This is judged on the checkout, so run `sync --remote` from the default branch: from a branch
+with a job that is not merged yet, it requires a check that no other merge group gets. The command fails and
+names the check, and `plan --remote` prints the same reason
+(`TestSync_Remote_NewCheckNeverJoinsAnActiveQueue`, `TestSync_Remote_DeclaredQueueIsJudgedToo`). The audit
+fails a live queue that waits this way (`TestMergeQueueProof_AuditSeesPastARunTimeName`,
+`TestAuditLiveBranchProtection_MergeQueueWiring`).
+
+`plan --remote` and the audit report how GitHub stands against this: an eligible repository without the
+queue or without auto-merge, the workflow that lacks `merge_group` by its path, and a branch that requires
+no status check. In the audit these lines fail nothing
+(`TestAuditMergeDefaults_ReportsWithoutFailing`). Every gate workflow praetor writes triggers on
+`merge_group` (`TestFlavorWorkflows_ReportForMergeGroups`, `TestAdoptedGates_ReportForMergeGroups`).
+
+A new queue starts with a check timeout of 360 minutes, two groups building at once and at most five
+entries per merge, after up to five minutes of waiting for more entries
+(`TestMergeQueueRuleOf_StartingValues`). Those values come from a repository with suites of several
+hours. GitHub's own defaults remove a group after 60 minutes and build five at once.
+
+To go without a queue, say why in `.standards.yaml`:
+
+```yaml
+overrides:
+  branch_protection:
+    merge_queue_off: "squash commits of the queue name the update bot as co-author"
+```
+
+#### Declare the queue
+
+Declare it to have one where the default does not apply, and to require only the checks a merge group
+reports:
 
 ```yaml
 overrides:
@@ -552,13 +708,14 @@ overrides:
     codeql_default_setup: true # only when CodeQL default setup scans the repository
 ```
 
-Both keys are repository-only: a catalog archetype or facet that sets either fails to decode
+These keys are repository-only: a catalog archetype or facet that sets one fails to decode
 (`ArchetypeControls.validate`, `TestMergeQueueIsRepositoryOnly`). With `merge_queue: true`:
 
 - `sync --remote` writes a second Praetor-managed ruleset, named `praetor-main-protection merge
   queue` (`forge.MergeQueueRulesetName`), that includes the default branch alone and carries the
-  `merge_queue` rule alone, with the seven parameters GitHub requires at GitHub's documented
-  defaults. The merge method is `SQUASH` while the policy enforces linear history and `MERGE`
+  `merge_queue` rule alone, with the seven parameters GitHub requires at the starting values above.
+  When a ruleset of another name already carries the rule, no second one is written
+  (`TestSync_Remote_ForeignQueueRulesetIsLeftAlone`). The merge method is `SQUASH` while the policy enforces linear history and `MERGE`
   otherwise (`TestRenderMergeQueueRuleset`). The main ruleset (`praetor-main-protection`,
   `.github/rulesets/main.json`) keeps its includes, the default branch and `lts-*`, and carries no
   `merge_queue` rule (`TestMergeQueueRendersOnlyMergeGroupContexts`). There is no committed file
@@ -582,27 +739,28 @@ Both keys are repository-only: a catalog archetype or facet that sets either fai
   A CodeQL workflow of your own that triggers on `merge_group` is an ordinary required check.
 
 The audit fails a stored ruleset that requires a context whose workflow lacks `merge_group` while
-the policy declares a queue, and a live branch that has
-an active `merge_queue` rule and requires such a context
-(`TestAuditBranchProtection_MergeQueue_Negative`, `TestLiveMergeQueueFindings`). The failure names
-the workflow path and the missing trigger. Without a queue the rendering is the previous ruleset
+the policy declares a queue, and a live branch that has an active `merge_queue` rule and requires a check no
+merge group reports (`TestAuditBranchProtection_MergeQueue_Negative`,
+`TestAuditLiveBranchProtection_MergeQueueWiring`). The failure names the check, and the workflow path where one
+lacks the trigger. Without a queue the rendering is the previous ruleset
 byte for byte (`TestNoMergeQueueRendersTheOldRuleset`).
 
-The declared `merge_queue: true` key is the only switch that selects the `merge_group` checks, in
-`sync --remote`, `plan --remote` and the audit alike, so `plan --remote` previews exactly what
-`sync --remote` writes. A merge queue configured only on GitHub does not switch it: the audit
-fails a live branch with an active `merge_queue` rule while the policy declares none, names the
-branch and says to declare `merge_queue: true` and run `sync --remote`
-(`TestAuditLiveBranchProtection_MergeQueueWiring`,
-`TestSync_Remote_UndeclaredLiveMergeQueueRulesetIsReportedNotWritten`). The merge into a live ruleset (each ruleset by its name) keeps
+The declared `merge_queue: true` key is the only switch that leaves checks out for a queue, in
+`sync --remote`, `plan --remote` and the audit alike: the default applies only where nothing has to be
+left out. `plan --remote` decides on both settings as `sync --remote` does, and names what the sync turns on
+or why it stops (`TestPlan_Remote_FreshRepositoryMatchesTheSync`). The audit fails a live branch
+with an active `merge_queue` rule that is neither declared nor on by default, names the branch and the
+reason, and says to declare `merge_queue: true` and run `sync --remote`; where a required check is missing it
+names the check and its way out instead (`TestAuditMergeDefaults_UndeclaredLiveQueue`,
+`TestSync_Remote_UndeclaredLiveMergeQueueRulesetIsReportedNotWritten`). It does not fail one for something
+GitHub does not show to the token (`TestAuditMergeDefaults_UndeclaredLiveQueue`). The merge into a live ruleset (each ruleset by its name) keeps
 the operator's `merge_queue` parameters (timeout, entry counts, grouping, merge method) and every
 tool a live `code_scanning` rule lists, adding only what the live rule lacks
 (`TestMergeRulesetKeepsLiveMergeQueueParameters`, `TestMergeRulesetUnionsLiveCodeScanningTools`).
 It also keeps every live required check, so a check an earlier `sync --remote` wrote for a
-workflow without `merge_group` stays required: with a declared queue `sync --remote` reads the
-ruleset back, prints a `[WARN]` naming that workflow instead of reporting the ruleset as
-synchronized, and leaves the removal to you
-(`TestSync_Remote_DeclaredMergeQueueWarnsAboutAStaleCheck`). It does drop CodeQL default setup
+workflow without `merge_group` stays required. With a declared queue `sync --remote` therefore stops before it
+writes, names that workflow, and leaves the removal to you
+(`TestSync_Remote_DeclaredMergeQueueRefusesAStaleCheck`). It does drop CodeQL default setup
 contexts (`CodeQL`, `CodeQL / Analyze (...)`, `Analyze (...)`) from the required checks under
 `codeql_default_setup: true` (`TestMergeQueueDropsCodeQLDefaultSetupContexts`).
 The queue parameters have no policy key: change them on GitHub.
@@ -614,10 +772,10 @@ recognised as Praetor's and refreshed without `--force`
 edited is kept and warned about, and `--force` replaces it. `praetorctl sync` writes the ruleset
 only when it is absent and otherwise reports drift, so it does not perform this refresh.
 
-Declaring `merge_queue` drops the scaffolded CI contexts of the flavor templates (Go, Rust, Node,
-JVM, Flutter) from the required checks until their workflows trigger on `merge_group`: the
-templates do not declare it yet, so add `merge_group:` to the emitted workflow yourself. An edited
-workflow is not refreshed by adoption. Removing `merge_queue: true` refreshes the unedited queue
+The CI workflows of the flavor templates (Go, Rust, Node, JVM, Flutter) trigger on `merge_group`
+(`TestFlavorWorkflows_ReportForMergeGroups`). An edited workflow is not refreshed by adoption: where one
+from an earlier release lacks the trigger, add `merge_group:` yourself, or a declared queue drops its
+contexts from the required checks. Removing `merge_queue: true` refreshes the unedited queue
 rendering back to the queue-less ruleset without `--force`.
 
 GitHub documents that "a merge queue cannot be enabled with branch protection rules that use

@@ -589,7 +589,7 @@ func containsString(haystack []string, needle string) bool {
 
 func TestGitHubDriver_ReconcileLabels_Positive_PatchAndCreate(t *testing.T) {
 	gh, fake := newFakeForge(t, func(w http.ResponseWriter, r *http.Request, index int) {
-		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/labels/missing") {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels/missing") {
 			writeJSON(t, w, http.StatusNotFound, map[string]any{"message": "Not Found"})
 			return
 		}
@@ -597,18 +597,31 @@ func TestGitHubDriver_ReconcileLabels_Positive_PatchAndCreate(t *testing.T) {
 			writeJSON(t, w, http.StatusCreated, map[string]any{"name": "missing"})
 			return
 		}
-		writeJSON(t, w, http.StatusOK, map[string]any{"name": "existing"})
+		writeJSON(t, w, http.StatusOK, map[string]any{"name": "existing", "color": "ff0000", "description": ""})
 	})
 
-	labels := []Label{{Name: "existing", Color: "ff0000"}, {Name: "missing", Color: "00ff00"}}
+	labels := []Label{{Name: "existing", Color: "00ff00"}, {Name: "missing", Color: "00ff00"}}
 	if err := gh.ReconcileLabels(context.Background(), labels); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(fake.requests) != 3 {
-		t.Fatalf("expected patch, patch and create, got %d requests", len(fake.requests))
+	if len(fake.requests) != 4 {
+		t.Fatalf("expected read, patch, read and create, got %d requests", len(fake.requests))
 	}
-	if fake.requests[2].Method != http.MethodPost || fake.requests[2].Path != "/repos/acme/widgets/labels" {
-		t.Fatalf("unexpected create request: %s %s", fake.requests[2].Method, fake.requests[2].Path)
+	if fake.requests[1].Method != http.MethodPatch || fake.requests[3].Method != http.MethodPost || fake.requests[3].Path != "/repos/acme/widgets/labels" {
+		t.Fatalf("unexpected writes: %s %s, %s %s", fake.requests[1].Method, fake.requests[1].Path, fake.requests[3].Method, fake.requests[3].Path)
+	}
+}
+
+// Boundary: a label GitHub has as declared, its color in another case, is read and not written.
+func TestGitHubDriver_ReconcileLabels_Boundary_UnchangedIsNotWritten(t *testing.T) {
+	gh, fake := newFakeForge(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(t, w, http.StatusOK, map[string]any{"name": "existing", "color": "ff0000", "description": "d"})
+	})
+	if err := gh.ReconcileLabels(context.Background(), []Label{{Name: "existing", Color: "FF0000", Description: "d"}}); err != nil {
+		t.Fatalf("unchanged label: %v", err)
+	}
+	if len(fake.requests) != 1 || fake.requests[0].Method != http.MethodGet {
+		t.Fatalf("an unchanged label was written: %+v", fake.requests)
 	}
 }
 
@@ -621,7 +634,7 @@ func TestGitHubDriver_ReconcileLabels_Negative_ForbiddenAndUnprocessable(t *test
 	}
 
 	ghCreate, _ := newFakeForge(t, func(w http.ResponseWriter, r *http.Request, index int) {
-		if r.Method == http.MethodPatch {
+		if r.Method == http.MethodGet {
 			writeJSON(t, w, http.StatusNotFound, map[string]any{"message": "Not Found"})
 			return
 		}

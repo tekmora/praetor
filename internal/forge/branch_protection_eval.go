@@ -42,6 +42,8 @@ type ProtectionFinding struct {
 	Verdict    ProtectionVerdict
 	// Unread means the forge omitted the live value needed for comparison.
 	Unread bool
+	// ByDefault means praetor requires the property without a declaration in the policy.
+	ByDefault bool
 }
 
 // liveFlag is an on-or-off requirement and the mechanisms that switch it on.
@@ -79,7 +81,15 @@ type liveEnforcement struct {
 	deletionBlocked, forcePushBlocked    liveFlag
 	reviews                              liveCount
 	checks                               map[string][]string
-	pins                                 config.StatusCheckPins
+	// refs are the required checks with the app each is required from, whatever pins selects.
+	refs []requiredRef
+	pins config.StatusCheckPins
+}
+
+// requiredRef is one required status check with the mechanism that requires it.
+type requiredRef struct {
+	StatusCheckRef
+	by string
 }
 
 // pullRequestParameters are the pull_request rule parameters the declared policy sets.
@@ -185,6 +195,9 @@ func (e *liveEnforcement) addReviews(count int, dismissStale, codeOwner bool, by
 // addCheck records that by requires the status check, unless the context is pinned to another
 // integration_id than the check carries. A check no pin covers counts whatever App it is bound to.
 func (e *liveEnforcement) addCheck(check StatusCheckRef, by string) {
+	if check.Context != "" {
+		e.refs = append(e.refs, requiredRef{check, by})
+	}
 	want := e.pins.IntegrationID(check.Context)
 	if check.Context != "" && (want == 0 || check.IntegrationID == want) {
 		e.checks[check.Context] = appendMissing(e.checks[check.Context], []string{by})
@@ -215,14 +228,18 @@ func (e *liveEnforcement) addLegacy(p *LegacyBranchProtection) {
 	}
 }
 
-// addLegacyStatusChecks adds the checks a legacy protection object requires, by name and by
-// check entry alike, enforced by by.
+// addLegacyStatusChecks adds the checks a legacy protection object requires, enforced by by. GitHub lists each one as
+// an entry with its app and, deprecated, by its name alone; the name counts where no entry has it.
 func (e *liveEnforcement) addLegacyStatusChecks(c *LegacyStatusChecks, by string) {
-	for i := 0; i < len(c.Contexts) && i < maxRulesetContexts; i++ {
-		e.addCheck(StatusCheckRef{Context: c.Contexts[i]}, by)
-	}
+	entries := make([]string, 0, len(c.Checks))
 	for i := 0; i < len(c.Checks) && i < maxRulesetContexts; i++ {
-		e.addCheck(StatusCheckRef{Context: c.Checks[i].Context, IntegrationID: c.Checks[i].AppID}, by)
+		entries = append(entries, c.Checks[i].Context)
+		e.addCheck(StatusCheckRef{Context: c.Checks[i].Context, IntegrationID: max(c.Checks[i].AppID, 0)}, by)
+	}
+	for i := 0; i < len(c.Contexts) && i < maxRulesetContexts; i++ {
+		if !slices.Contains(entries, c.Contexts[i]) {
+			e.addCheck(StatusCheckRef{Context: c.Contexts[i]}, by)
+		}
 	}
 }
 

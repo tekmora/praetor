@@ -24,10 +24,12 @@ const (
 	MergeQueueRule   = "merge_queue"
 	codeScanningRule = "code_scanning"
 	// Parameters of the merge_queue rule. GitHub requires all seven (REST reference, schema
-	// repository-rule-merge-queue, read 2026-10-08); these are its documented defaults, except
-	// that the merge method keeps a linear history linear (queueMergeMethod).
-	queueCheckTimeoutMinutes = 60
-	queueMaxEntriesToBuild   = 5
+	// repository-rule-merge-queue, read 2026-10-08). They are the starting values of a new queue,
+	// taken from one that runs suites of several hours (vidiko/vmafx, read 2026-12-24): GitHub's own
+	// defaults drop a group after 60 minutes and build five at once. The merge method keeps a linear
+	// history linear (queueMergeMethod).
+	queueCheckTimeoutMinutes = 360
+	queueMaxEntriesToBuild   = 2
 	queueMaxEntriesToMerge   = 5
 	queueMinEntriesToMerge   = 1
 	queueMinEntriesWaitMins  = 5
@@ -221,8 +223,8 @@ func queueMergeMethod(linearHistory bool) string {
 	return "MERGE"
 }
 
-// mergeQueueRuleOf is the merge_queue rule: all seven parameters GitHub requires, set to their
-// documented defaults.
+// mergeQueueRuleOf is the merge_queue rule: all seven parameters GitHub requires, at the starting
+// values above. A live queue keeps its own.
 func mergeQueueRuleOf(linearHistory bool) map[string]any {
 	return map[string]any{"type": MergeQueueRule, "parameters": map[string]any{
 		"check_response_timeout_minutes":    queueCheckTimeoutMinutes,
@@ -290,30 +292,6 @@ func (l *LiveBranchProtection) HasActiveRule(ruleType string) bool {
 	return false
 }
 
-// LiveMergeQueueFindings lists, for a branch protected live by a merge queue, the workflows of
-// the repository at repoPath that lack merge_group while one of their contexts is a status
-// check the branch requires: no group ever reports it, so every queued group waits for it until
-// the queue's check timeout. It is empty for a branch without an active merge_queue rule.
-func LiveMergeQueueFindings(ctx context.Context, repoPath string, live *LiveBranchProtection) ([]MergeQueueFinding, error) {
-	if live == nil || !live.HasActiveRule(MergeQueueRule) {
-		return nil, nil
-	}
-	enforcement, err := collectEnforcement(live)
-	if err != nil {
-		return nil, err
-	}
-	required := make([]string, 0, len(enforcement.checks))
-	for check := range enforcement.checks {
-		required = append(required, check)
-	}
-	slices.Sort(required)
-	findings, err := MergeQueueFindings(ctx, repoPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	return RequiredWithoutMergeGroup(findings, required), nil
-}
-
 // MergeQueueFailure is the audit failure for findings on a branch protected by a merge queue,
 // or "" when there are none. It names each workflow path and the trigger it lacks. subject
 // says what requires the contexts, such as "the committed ruleset".
@@ -336,6 +314,5 @@ func MergeQueueFailure(subject string, findings []MergeQueueFinding) string {
 // require checks no merge group reports. It names the branch and the remedy.
 func UndeclaredMergeQueueFailure(branch string) string {
 	return fmt.Sprintf("Live branch protection of %s carries an active merge_queue rule that the policy does not declare; "+
-		"declare `overrides.branch_protection.merge_queue: true` in .standards.yaml and run 'praetorctl sync --remote' "+
-		"so the required status checks are those of the workflows that trigger on %s", branch, mergeGroupEvent)
+		"%s, so the required status checks are those of the workflows that trigger on %s", branch, DeclareMergeQueue, mergeGroupEvent)
 }

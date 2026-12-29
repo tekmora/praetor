@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -829,4 +830,45 @@ func withoutDefaultSetupChecks(checks []any) []any {
 		}
 	}
 	return kept
+}
+
+// rulesetUnchanged reports whether writing merged over live would change nothing: live holds every
+// value of merged already, its rules in any order.
+func rulesetUnchanged(live, merged map[string]any) (bool, error) {
+	for key, want := range merged {
+		has, err := canonicalRulesetValue(key, live[key])
+		if err != nil {
+			return false, err
+		}
+		wanted, err := canonicalRulesetValue(key, want)
+		if err != nil {
+			return false, err
+		}
+		if has != wanted {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// canonicalRulesetValue spells one value of a ruleset document so that equal values read equal.
+func canonicalRulesetValue(key string, value any) (string, error) {
+	rules, listed := value.([]any)
+	if key != "rules" || !listed {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return "", fmt.Errorf("encode ruleset field %s: %w", key, err)
+		}
+		return string(data), nil
+	}
+	spelled := make([]string, 0, len(rules))
+	for i := 0; i < len(rules) && i < maxRulesetRules; i++ {
+		data, err := json.Marshal(rules[i])
+		if err != nil {
+			return "", fmt.Errorf("encode ruleset rule %d: %w", i, err)
+		}
+		spelled = append(spelled, string(data))
+	}
+	slices.Sort(spelled)
+	return fmt.Sprintf("%d %s", len(rules), strings.Join(spelled, ",")), nil
 }
