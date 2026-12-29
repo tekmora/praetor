@@ -36,6 +36,7 @@ func TestPortability_WorkflowDriver(t *testing.T) {
 	}
 }
 
+// replayDriverFetch checks that only a complete, nonempty workflow driver runs.
 func replayDriverFetch(t *testing.T, run string) {
 	t.Helper()
 	const stub = `set -euo pipefail
