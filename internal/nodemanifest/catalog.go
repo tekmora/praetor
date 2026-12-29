@@ -39,6 +39,14 @@ type pnpmLockCatalogs struct {
 	} `yaml:"catalogs"`
 }
 
+// WithoutPeers returns the manifest with only Dependencies and DevDependencies, for a reader that
+// judges nothing else. pnpm-lock.yaml may lack the catalog entry of a package that only
+// PeerDependencies names, so resolving that group would fail on a manifest pnpm installs.
+func (m Manifest) WithoutPeers() Manifest {
+	m.PeerDependencies, m.OptionalDependencies = nil, nil
+	return m
+}
+
 // UsesCatalogs reports whether a dependency of the manifest names a pnpm catalog.
 func (m Manifest) UsesCatalogs() bool {
 	for _, group := range m.Groups() {

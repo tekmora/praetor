@@ -220,12 +220,15 @@ func checkUIThresholdGap(manifest *config.Manifest) string {
 	return ""
 }
 
-// parseResolvedManifest parses a package.json of repoPath and reads the versions of its pnpm
-// catalogs from the lockfile, which must exist once the manifest names a catalog.
+// parseResolvedManifest parses the dependencies and devDependencies of a package.json of
+// repoPath and reads the versions of their pnpm catalogs from the lockfile, which must exist once the manifest names a catalog.
 func parseResolvedManifest(repoPath string, raw []byte) (nodemanifest.Manifest, error) {
 	pkg, err := nodemanifest.ParseManifest(raw)
-	if err != nil || !pkg.UsesCatalogs() {
-		return pkg, err
+	if err != nil {
+		return nodemanifest.Manifest{}, err
+	}
+	if pkg = pkg.WithoutPeers(); !pkg.UsesCatalogs() {
+		return pkg, nil
 	}
 	lock, exists, err := nodemanifest.ReadPnpmLock(repoPath)
 	if err != nil {

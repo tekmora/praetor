@@ -110,9 +110,10 @@ func TestAuditUIGates_Negative_ThresholdAndDependencyPin(t *testing.T) {
 	}
 }
 
-// A pin that names a pnpm catalog counts as exact only when the lockfile gives it one version.
+// A pin that names a pnpm catalog counts as exact only when the lockfile gives it one version. The
+// lockfile lacks the entry of the peer, which pnpm allows and the gate does not read.
 func TestAuditUIGates_CatalogPin(t *testing.T) {
-	uiDir := writeBaseSvelteDir(t, `{"name":"ui","devDependencies":{"@axe-core/playwright":"catalog:shared"}}`)
+	uiDir := writeBaseSvelteDir(t, `{"name":"ui","devDependencies":{"@axe-core/playwright":"catalog:shared"},"peerDependencies":{"vite":"catalog:shared"}}`)
 	renderUISpecFixture(t, uiDir)
 	writeMatrixFixture(t, uiDir, "{}", true)
 	manifest := &config.Manifest{UI: &config.UIPolicy{

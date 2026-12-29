@@ -237,3 +237,15 @@ func TestNodeAnalyzerRefusesAnUnknownCatalogEntry(t *testing.T) {
 		t.Fatalf("err = %v, want %q", err, want)
 	}
 }
+
+// Boundary: pnpm may leave out the catalog entry of a package only peerDependencies names. The
+// analyzer does not read that group, so the manifest stays readable.
+func TestNodeAnalyzerSkipsPeerCatalogRanges(t *testing.T) {
+	tempDir := t.TempDir()
+	writeFixture(t, tempDir, "package.json", `{"dependencies":{"svelte":"5.63.0"},"peerDependencies":{"vite":"catalog:shared"}}`)
+	writeFixture(t, tempDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+	manifest, err := readPackageJSON(filepath.Join(tempDir, "package.json"))
+	if err != nil || manifest.Dependencies["svelte"] != "5.63.0" {
+		t.Fatalf("manifest = %+v, err = %v; want svelte 5.63.0", manifest, err)
+	}
+}

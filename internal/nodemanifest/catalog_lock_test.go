@@ -30,11 +30,19 @@ func writeLockFixture(t *testing.T, root, rel, content string) {
 func TestReadPnpmLockFindsTheLockOfThePackage(t *testing.T) {
 	const own, shared, git = "repo/apps/web/pnpm-lock.yaml", "repo/pnpm-lock.yaml", "repo/.git/HEAD"
 	const workspace = "repo/pnpm-workspace.yaml"
+	// Text after "#" is the content of the file, by default its path as a comment.
+	const separate, stated = workspace + "#sharedWorkspaceLockfile: false", workspace + "#sharedWorkspaceLockfile: true"
 	for name, tc := range map[string]struct {
 		files []string
 		want  string
 	}{
-		"own lock":                          {[]string{own, shared, workspace, git}, own},
+		"own lock":                          {[]string{own, git}, own},
+		"own lock outside of a repository":  {[]string{own, shared, workspace}, own},
+		"leftover lock of a member":         {[]string{own, shared, workspace, git}, shared},
+		"leftover lock, none shared":        {[]string{own, workspace, git}, ""},
+		"one lock each":                     {[]string{own, shared, separate, git}, own},
+		"one lock each, none of its own":    {[]string{shared, separate, git}, ""},
+		"shared lock stated":                {[]string{own, shared, stated, git}, shared},
 		"workspace lock":                    {[]string{shared, workspace, git}, shared},
 		"nearest workspace":                 {[]string{"repo/apps/pnpm-lock.yaml", "repo/apps/pnpm-workspace.yaml", shared, workspace, git}, "repo/apps/pnpm-lock.yaml"},
 		"nearest workspace has none":        {[]string{"repo/apps/pnpm-workspace.yaml", shared, workspace, git}, ""},
@@ -47,10 +55,14 @@ func TestReadPnpmLockFindsTheLockOfThePackage(t *testing.T) {
 			root := t.TempDir()
 			writeLockFixture(t, root, "repo/apps/web/package.json", "{}")
 			for _, file := range tc.files {
-				writeLockFixture(t, root, file, file)
+				path, content, given := strings.Cut(file, "#")
+				if !given {
+					content = "# " + path
+				}
+				writeLockFixture(t, root, path, content)
 			}
 			lock, exists, err := ReadPnpmLock(filepath.Join(root, "repo", "apps", "web"))
-			if err != nil || string(lock) != tc.want || exists != (tc.want != "") {
+			if err != nil || strings.TrimPrefix(string(lock), "# ") != tc.want || exists != (tc.want != "") {
 				t.Fatalf("lock = %q, exists = %v, err = %v; want %q", lock, exists, err, tc.want)
 			}
 		})
@@ -93,6 +105,24 @@ func TestReadPnpmLockRefusesWhatItCannotRead(t *testing.T) {
 			tc.plant(t, filepath.Join(dir, PnpmLockFile))
 			if _, exists, err := ReadPnpmLock(dir); exists || !errors.Is(err, tc.want) {
 				t.Fatalf("exists = %v, err = %v; want %v", exists, err, tc.want)
+			}
+		})
+	}
+}
+
+// Negative: a workspace file that cannot be read does not say which lock applies.
+func TestReadPnpmLockRefusesABrokenWorkspace(t *testing.T) {
+	for name, content := range map[string]string{
+		"syntax":            "packages: [unclosed\n",
+		"setting of a type": "sharedWorkspaceLockfile: sometimes\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeLockFixture(t, root, ".git/HEAD", "")
+			writeLockFixture(t, root, "pnpm-workspace.yaml", content)
+			writeLockFixture(t, root, PnpmLockFile, "catalogs: {}\n")
+			if _, exists, err := ReadPnpmLock(root); exists || err == nil || !strings.Contains(err.Error(), "parse pnpm-workspace.yaml") {
+				t.Fatalf("exists = %v, err = %v; want a parse error", exists, err)
 			}
 		})
 	}
