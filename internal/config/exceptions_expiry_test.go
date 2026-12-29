@@ -36,6 +36,8 @@ func TestValidateExceptionsEnteredAfterToday(t *testing.T) {
 	}
 }
 
+// TestValidateExceptionsCategoryCaps holds each category to its interval from the entry date, or from today without one; the
+// category field wins over one that the reason names.
 func TestValidateExceptionsCategoryCaps(t *testing.T) {
 	today := time.Date(2026, 10, 21, 18, 0, 0, 0, time.UTC)
 	cases := []struct{ name, category, reason, entered, expires, want string }{
@@ -98,6 +100,7 @@ func TestExceptionWarningDaysReasonCategory(t *testing.T) {
 	}
 }
 
+// TestValidateExceptionsHISS18CategoryCutoff asks for a category from the cutoff date on, also for a workflow trigger exception.
 func TestValidateExceptionsHISS18CategoryCutoff(t *testing.T) {
 	today := time.Date(2026, 10, 21, 18, 0, 0, 0, time.UTC)
 	cases := []struct {

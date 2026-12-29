@@ -12,6 +12,8 @@ import (
 	"github.com/cordanaLLM/praetor/tools/secrets/rules"
 )
 
+// TestCategoryExpiryCaps holds the exceptions of the secret scan to the same intervals and refuses an entry date more than one
+// day ahead.
 func TestCategoryExpiryCaps(t *testing.T) {
 	cases := []struct{ name, category, entered, expires, want string }{
 		{"A stated", "A", "2026-10-18", "2027-01-16", ""},

@@ -186,6 +186,8 @@ func TestValidateExceptionsBoundary(t *testing.T) {
 	}
 }
 
+// TestValidateExceptionsCategories refuses an expiry beyond the interval of its category and keeps an expired entry valid: the
+// gate that owns it fails then.
 func TestValidateExceptionsCategories(t *testing.T) {
 	base := Exception{Rule: ExceptionRuleMutants, Path: ".cargo/mutants.toml", Reason: "unsupported generated code", Category: "D", Entered: "2026-10-16", Expires: "2027-02-13"}
 	if err := ValidateExceptions([]Exception{base}, time.Date(2026, 10, 16, 0, 0, 0, 0, time.UTC)); err != nil {
