@@ -9,10 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // MeasureReleasePublishers lists workflows that create, upload or publish GitHub releases.
@@ -52,6 +56,78 @@ func MeasureReleasePublishersForPrefix(ctx context.Context, repoPath, prefix str
 		return append(publishers, separate...), nil, nil
 	}
 	return publishers, separate, nil
+}
+
+// UncalledReusableWorkflows returns the workflows of paths that run only for other repositories: workflow_call is their
+// one trigger and no job here calls them. A call counts in either form of this repository (ghworkflow.LocalCall) and as
+// <owner>/<repo>/.github/workflows/<file>@<ref> with the owner and name in the address of the origin remote. Without a
+// readable origin any owner and name count, so a caller is never missed.
+func UncalledReusableWorkflows(ctx context.Context, repoPath string, paths []string) ([]string, error) {
+	if ctx == nil {
+		return nil, errors.New("reusable workflow measurement requires a context")
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	files, err := readWorkflowFiles(ctx, repoPath)
+	if err != nil {
+		return nil, fmt.Errorf("read reusable workflows: %w", err)
+	}
+	owner, repo, err := util.ResolveRemoteIdentity(ctx, repoPath)
+	if err != nil {
+		owner, repo = "", ""
+	}
+	calls := localCalls{owner: owner, repo: repo, reusable: map[string]bool{}, called: map[string]bool{}}
+	for i := 0; i < len(files) && i < ghworkflow.MaxFiles; i++ {
+		if err := calls.read(files[i]); err != nil {
+			return nil, err
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool { return !calls.reusable[path] || calls.called[path] }), nil
+}
+
+// localCalls records, by path, the workflows a call alone starts and those a job of this repository calls.
+type localCalls struct {
+	owner, repo      string
+	reusable, called map[string]bool
+}
+
+// read adds the triggers and the calls of one workflow file.
+func (c localCalls) read(file workflowFile) error {
+	spec, err := ghworkflow.Parse(file.Data)
+	if err != nil {
+		return fmt.Errorf("workflow %s/%s: %w", ghworkflow.Dir, file.Name, err)
+	}
+	c.reusable[ghworkflow.Dir+"/"+file.Name] = startedByCallAlone(&spec.On)
+	for _, id := range ghworkflow.SortedJobIDs(spec.Jobs) {
+		if path := c.localPath(spec.Jobs[id].Uses); path != "" {
+			c.called[path] = true
+		}
+	}
+	return nil
+}
+
+// localPath is the path of the workflow of this repository a job's uses: calls, "" for any other value.
+func (c localCalls) localPath(uses string) string {
+	if name, local := ghworkflow.LocalCall(uses); local {
+		return ghworkflow.Dir + "/" + name
+	}
+	target, _, _ := strings.Cut(strings.TrimSpace(uses), "@")
+	parts := strings.SplitN(target, "/", 3)
+	if len(parts) != 3 || !strings.HasPrefix(parts[2], ghworkflow.Dir+"/") {
+		return ""
+	}
+	if c.owner != "" && (!strings.EqualFold(parts[0], c.owner) || !strings.EqualFold(parts[1], c.repo)) {
+		return ""
+	}
+	return parts[2]
+}
+
+// startedByCallAlone reports whether workflow_call is the one trigger an "on" node declares.
+func startedByCallAlone(on *yaml.Node) bool {
+	return slices.Equal(triggerNames(on), []string{workflowCallEvent})
 }
 
 type publisherScope struct {

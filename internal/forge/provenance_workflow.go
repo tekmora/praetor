@@ -50,7 +50,7 @@ const (
 	// builder_go_slsa3.yml, ...); each name ends in slsaGeneratorSuffix.
 	slsaGeneratorWorkflows = "slsa-framework/slsa-github-generator/.github/workflows/"
 	slsaGeneratorSuffix    = "_slsa3.yml"
-	// localWorkflowPrefix starts a job's uses: that calls a reusable workflow of this repository.
+	// localWorkflowPrefix names a reusable workflow of this repository in a message (ghworkflow.LocalCall reads a call).
 	localWorkflowPrefix = "./" + ghworkflow.Dir + "/"
 	cosignBinary        = "cosign"
 	// workflowCallEvent is the trigger of a reusable workflow; one with no other trigger runs
@@ -156,7 +156,7 @@ func MeasureProvenance(ctx context.Context, repoPath string) (ProvenanceMeasurem
 	}
 	var measured ProvenanceMeasurement
 	for i := 0; i < len(workflows) && i < maxWorkflowFiles; i++ {
-		if slices.Equal(triggerNames(&workflows[i].spec.On), []string{workflowCallEvent}) {
+		if startedByCallAlone(&workflows[i].spec.On) {
 			continue
 		}
 		evidence, err := reader.joinJobs(&workflows[i].spec, reader.job)
@@ -280,7 +280,7 @@ func (r provenanceReader) job(job *workflowJob) (workflowEvidence, error) {
 		steps, err := r.steps(job.Steps)
 		return steps.evidence(), err
 	}
-	name, local := strings.CutPrefix(uses, localWorkflowPrefix)
+	name, local := ghworkflow.LocalCall(uses)
 	if !local {
 		return remoteReusableWorkflow(uses), nil
 	}
@@ -301,7 +301,7 @@ func (r provenanceReader) job(job *workflowJob) (workflowEvidence, error) {
 // SLSA generator; another one is not followed.
 func (r provenanceReader) calledJob(workflow string, job *workflowJob) (workflowEvidence, error) {
 	uses := strings.TrimSpace(job.Uses)
-	if strings.HasPrefix(uses, localWorkflowPrefix) {
+	if _, local := ghworkflow.LocalCall(uses); local {
 		return workflowEvidence{uncredited: []string{uses + ": a reusable workflow called from a reusable workflow is not followed"}}, nil
 	}
 	if uses != "" {

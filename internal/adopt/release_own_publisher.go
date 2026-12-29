@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,7 +24,8 @@ const (
 )
 
 // AuditOwnReleasePublisher requires release-please to leave release creation to an own publisher.
-// Repositories without a release-please configuration or publishing workflow skip the check and say so.
+// Repositories without a release-please configuration or publishing workflow skip the check and say so. So does one whose
+// publishers are all reusable workflows it never calls itself: they publish for their callers.
 func AuditOwnReleasePublisher(ctx context.Context, root string) (string, error) {
 	if ctx == nil {
 		return "", errors.New("[FAIL] release-own-publisher: the audit requires a context")
@@ -37,19 +39,48 @@ func AuditOwnReleasePublisher(ctx context.Context, root string) (string, error) 
 	if len(configs) == 0 {
 		return skipReleaseOwnNoConfig, nil
 	}
-	prefix := simpleReleasePrefix(configs)
-	publishers, separate, err := forge.MeasureReleasePublishersForPrefix(ctx, root, prefix)
+	measured, err := measureOwnPublishers(ctx, root, simpleReleasePrefix(configs))
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] %s: %w", releaseOwnPublisherRule, err)
 	}
-	if len(publishers) == 0 && len(separate) != 0 {
+	if len(measured.publishers) == 0 {
+		return measured.withoutPublisher(), nil
+	}
+	return judgeOwnReleaseConfigs(configs, measured.publishers)
+}
+
+// ownPublishers are the publishing workflows of a repository: those its release-please configuration has to leave room
+// for, those of a separate tag family, and those that run only for other repositories.
+type ownPublishers struct {
+	prefix                         string
+	publishers, separate, uncalled []string
+}
+
+func measureOwnPublishers(ctx context.Context, root, prefix string) (ownPublishers, error) {
+	publishers, separate, err := forge.MeasureReleasePublishersForPrefix(ctx, root, prefix)
+	if err != nil {
+		return ownPublishers{}, err
+	}
+	uncalled, err := forge.UncalledReusableWorkflows(ctx, root, slices.Concat(publishers, separate))
+	if err != nil {
+		return ownPublishers{}, err
+	}
+	elsewhere := func(path string) bool { return slices.Contains(uncalled, path) }
+	publishers, separate = slices.DeleteFunc(publishers, elsewhere), slices.DeleteFunc(separate, elsewhere)
+	return ownPublishers{prefix: prefix, publishers: publishers, separate: separate, uncalled: uncalled}, nil
+}
+
+// withoutPublisher is the verdict when no publisher has to be judged.
+func (p ownPublishers) withoutPublisher() string {
+	switch {
+	case len(p.separate) != 0:
 		return fmt.Sprintf("[PASS] %s: release-please component %q is disjoint from publishing workflow(s): %s.",
-			releaseOwnPublisherRule, prefix, strings.Join(separate, ", ")), nil
+			releaseOwnPublisherRule, p.prefix, strings.Join(p.separate, ", "))
+	case len(p.uncalled) != 0:
+		return fmt.Sprintf("[SKIP] %s not checked: a GitHub release is published only by workflow(s) other repositories call "+
+			"(workflow_call alone, no caller here): %s.", releaseOwnPublisherRule, strings.Join(p.uncalled, ", "))
 	}
-	if len(publishers) == 0 {
-		return skipReleaseOwnNoPublisher, nil
-	}
-	return judgeOwnReleaseConfigs(configs, publishers)
+	return skipReleaseOwnNoPublisher
 }
 
 var componentTagName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)

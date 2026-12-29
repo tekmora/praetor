@@ -171,7 +171,7 @@ func checkWorkflowRuns(ctx context.Context, file workflowFile, branch string, re
 		Expected: policy.Expectation(file.Name),
 		Today:    time.Now(),
 	}
-	if len(finding.Triggers) == 1 && finding.Triggers[0] == "workflow_call" {
+	if startedByCallAlone(&spec.On) {
 		finding.Health = WorkflowCalledOnly
 		return finding, nil
 	}
