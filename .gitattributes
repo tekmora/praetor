@@ -46,6 +46,9 @@ CLAUDE.md text eol=lf
 # devcontainer.json alone left it still failing; the base64 parts carry no line terminators
 # so this is a no-op for them, but the whole directory is one bootstrap unit (#135).
 .devcontainer/* text eol=lf
+# The source parts are base64 in one line each. A text diff prints every changed part twice, about 10 MB for a merge that carries a refreshed
+# bundle, and the ledger check binds at most 8 MiB (#2355). Without a text diff it binds the full object id of each part.
+.devcontainer/praetor-source.*.b64 -diff
 # The bundle recorded under the previous engine release is verified the same way, byte for
 # byte (TestPriorReleaseBundleVerifiesAgainstCurrentEngine); a Windows checkout would turn
 # its Dockerfile.praetor into CRLF.

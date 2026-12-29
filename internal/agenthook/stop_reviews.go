@@ -39,13 +39,21 @@ var stopReviewIdentity = resolveStopReviewIdentity
 // stopReviewNow permits deterministic cache-age boundary tests for #1894.
 var stopReviewNow = time.Now
 
+// observeStopReviewRecord reads the review record before a write; tests let a parallel stop write behind it.
+var observeStopReviewRecord = contextopt.ObserveSnapshot
+
+// stopReviewRecordWrites bounds the tries to write the record: a parallel stop can change it between read and write.
+const stopReviewRecordWrites = 3
+
 type stopReviewCache struct {
 	Complete   bool
 	Repository string
 	Head       string
 	CheckedAt  time.Time // Observation start; slow completions cannot refresh older state.
 	Verdict    Verdict
-	Branches   string `json:",omitempty"` // Mark of the local branches that made open threads foreign, "" when none were (#2319).
+	// DeferredSince starts the run of pacing deferrals that no completed read has ended yet.
+	DeferredSince time.Time `json:",omitzero"`
+	Branches      string    `json:",omitempty"` // Mark of the local branches that made open threads foreign, "" when none were (#2319).
 }
 
 type stopReviewReadError struct {
@@ -82,15 +90,7 @@ func evaluateStopReviewThreads(ctx context.Context, root string) Verdict {
 	result := readStopReviewsResult(ctx, inventoryCtx, stopReviewReader(root), owner, repo, now)
 	verdict := result.verdict
 	if !result.complete {
-		// The notice of another session's thread is no deferral, so it does not keep the last completed read back.
-		if result.read.class == reviewOrdinary && result.read.diagnostic.Notice == "" {
-			fallback := stopReviewFallback(ctx, cachePath, owner, stopReviewNow(), verdict, result.read.err)
-			if fallback.Notice == verdict.Notice {
-				return verdict
-			}
-			return mergeStopChecks(result.known, fallback)
-		}
-		return verdict // Incomplete reads and rate-limit deferrals must retry.
+		return settleIncompleteStopReview(ctx, cachePath, owner, stopReviewNow, result)
 	}
 	if err := result.completed(owner, now).publish(ctx, cachePath); err != nil {
 		return reviewCacheNotice(verdict, fmt.Errorf("write review cache: %w", err))
@@ -108,9 +108,26 @@ func (result stopReviewResult) completed(owner stopReviewOwner, now time.Time) s
 	return cache
 }
 
-// publish retains newer observations and compares bytes through the shared snapshot lock.
+// publish stores a completed read. A paced stop can write its deferral between the read of the record and the write,
+// so the write is tried again: a completed deny that is lost lets the next paced stop pass.
 func (cache stopReviewCache) publish(ctx context.Context, path string) error {
-	before, exists, err := contextopt.ObserveSnapshot(ctx, path)
+	return recordStopReview(ctx, func() error { return cache.publishOnce(ctx, path) })
+}
+
+// recordStopReview repeats a write of the review record within stopReviewRecordWrites. Every try reads the record anew
+// and starts from what a parallel stop wrote.
+func recordStopReview(ctx context.Context, write func() error) (err error) {
+	for range stopReviewRecordWrites {
+		if err = write(); err == nil || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
+}
+
+// publishOnce retains newer observations and compares bytes through the shared snapshot lock.
+func (cache stopReviewCache) publishOnce(ctx context.Context, path string) error {
+	before, exists, err := observeStopReviewRecord(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -118,6 +135,11 @@ func (cache stopReviewCache) publish(ctx context.Context, path string) error {
 	if exists && json.Unmarshal(before, &previous) == nil && previous.Repository == cache.Repository && !previous.CheckedAt.Before(cache.CheckedAt) {
 		return nil
 	}
+	return cache.write(ctx, path, before, exists)
+}
+
+// write replaces the observed cache bytes with this record.
+func (cache stopReviewCache) write(ctx context.Context, path string, before []byte, exists bool) error {
 	data, err := json.Marshal(cache)
 	if err != nil {
 		return fmt.Errorf("encode review cache: %w", err)
@@ -163,21 +185,37 @@ func readStopReviewCache(ctx context.Context, path, repo string, now time.Time, 
 	if err := json.Unmarshal(data, &cache); err != nil {
 		return stopReviewCache{}, false
 	}
+	return cache, cache.fresh(repo, now, maxAge)
+}
+
+// fresh reports a completed read of repo within a strict age bound.
+func (cache stopReviewCache) fresh(repo string, now time.Time, maxAge time.Duration) bool {
 	age := now.Sub(cache.CheckedAt)
 	complete := cache.Complete && (cache.Verdict.Outcome == Allow || cache.Verdict.Outcome == Deny) && cache.Verdict.Notice == ""
-	return cache, complete && cache.Repository == repo && age >= 0 && age < maxAge
+	return complete && cache.Repository == repo && age >= 0 && age < maxAge
+}
+
+// ownedAs reports whether the ownership this verdict was judged by still holds: an Allow that calls threads foreign
+// counts only at that commit and with those local branches (#2319).
+func (cache stopReviewCache) ownedAs(owner stopReviewOwner) bool {
+	return cache.Verdict.Outcome != Allow || cache.Branches == "" || (cache.Head == owner.head && cache.Branches == owner.mark())
 }
 
 // stopReviewFallback preserves recent completed verdicts, including named denials, after a live failure (#1894).
 // An Allow that calls threads foreign holds only while the local branches are the ones it was judged by (#2319).
 func stopReviewFallback(ctx context.Context, path string, owner stopReviewOwner, now time.Time, live Verdict, failure error) Verdict {
 	cache, valid := readStopReviewCache(ctx, path, owner.repository, now, stopReviewCacheStalenessCap)
-	if !valid || (cache.Verdict.Outcome == Allow && (cache.Head != owner.head || (cache.Branches != "" && cache.Branches != owner.mark()))) {
+	if !valid || !cache.ownedAs(owner) || (cache.Verdict.Outcome == Allow && cache.Head != owner.head) {
 		return live
 	}
+	return cache.standIn(owner.repository, now, failure)
+}
+
+// standIn answers for a live read with this completed one and states its age and the live failure (#1894).
+func (cache stopReviewCache) standIn(repo string, now time.Time, failure error) Verdict {
 	verdict := cache.Verdict
 	verdict.Notice = fmt.Sprintf("Own pull request review live read overran or failed; using newest completed read for %s, %s old; live failure: %s",
-		owner.repository, forge.ReviewAge(now, cache.CheckedAt), failure)
+		repo, forge.ReviewAge(now, cache.CheckedAt), failure)
 	return verdict
 }
 
@@ -304,12 +342,7 @@ func stopReviewLeafFailure(read stopReviewReadError, class stopReviewReadClass, 
 		return Verdict{Outcome: Allow, Notice: "review inventory deferred: " + read.diagnostic.Error()}
 	}
 	if class != reviewBudget {
-		reason := read.diagnostic.Error()
-		suffix := fmt.Sprintf(" (after %d tries)", read.tries)
-		if read.tries > 0 && !strings.HasSuffix(reason, suffix) {
-			reason += suffix
-		}
-		return Verdict{Outcome: Deny, Reason: prefix + reason}
+		return Verdict{Outcome: Deny, Reason: prefix + stopReviewLeafReason(read)}
 	}
 	limited := read.limited
 	var cause error = limited
@@ -326,6 +359,16 @@ func stopReviewLeafFailure(read stopReviewReadError, class stopReviewReadClass, 
 			limited.Bucket, limited.Remaining, limited.Limit, reset)
 	}
 	return Verdict{Outcome: Allow, Notice: notice}
+}
+
+// stopReviewLeafReason is a failed read's diagnostic with any missing retry count appended once.
+func stopReviewLeafReason(read stopReviewReadError) string {
+	reason := read.diagnostic.Error()
+	suffix := fmt.Sprintf(" (after %d tries)", read.tries)
+	if read.tries > 0 && !strings.HasSuffix(reason, suffix) {
+		reason += suffix
+	}
+	return reason
 }
 
 // stopReviewBatchDenies retains known findings while the shared scanner tracks completeness (#1894).

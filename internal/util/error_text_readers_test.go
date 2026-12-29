@@ -37,7 +37,7 @@ const (
 var errorTextReaders = map[string]string{
 	"internal/adopt/context_verify.go:prefixVerifyFailures":          "splits a joined error's text from its wrapper, both cut the same way; looks for nothing a command wrote",
 	"internal/adopt/context_write.go:earlierPersonaModelTierRemedy":  "a refusal of the context compiler (ErrPersonaModelTier), which names its file; no command",
-	"internal/agenthook/stop_reviews.go:stopReviewLeafFailure":       "looks for the retry suffix this package appends, at the end of the text, which a cut keeps",
+	"internal/agenthook/stop_reviews.go:stopReviewLeafReason":        "looks for the retry suffix this package appends, at the end of the text, which a cut keeps",
 	"internal/agenthook/stop_reviews_retry.go:classify":              "a forge read error, which quotes the start of gh's standard error through util.BodyPreview, not through TruncateOutput; this entry leaves that bound as it was",
 	"internal/compiler/caveman_gate.go:sanitizeControlError":         "asks whether the text holds control characters to escape; looks for no marker",
 	"internal/dogfood/public_snapshot.go:addFile":                    "the refusal of the file digest of this package (\"exceeds\"); no command",

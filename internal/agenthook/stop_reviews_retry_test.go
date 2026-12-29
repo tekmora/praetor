@@ -106,7 +106,7 @@ func TestStopReviewThrottleRecovery(t *testing.T) {
 	}
 }
 
-// TestStopReviewThrottleExhaustion denies typed local throttles even inside forge rate-limit wrappers.
+// TestStopReviewThrottleExhaustion denies an exit 75 that names no pacing, even inside forge rate-limit wrappers.
 func TestStopReviewThrottleExhaustion(t *testing.T) {
 	for _, inventory := range []bool{false, true} {
 		t.Run(fmt.Sprintf("inventory=%t", inventory), func(t *testing.T) {
@@ -189,7 +189,7 @@ func TestStopReviewThrottleRetryLimit(t *testing.T) {
 	}
 }
 
-// TestStopReviewJoinedThrottleExhaustion retains the attempt count on every named PR failure.
+// TestStopReviewJoinedThrottleExhaustion defers paced PR reads and names each one with its attempt count.
 func TestStopReviewJoinedThrottleExhaustion(t *testing.T) {
 	now, sleeps := installStopReviewRetryClock(t)
 	ctx, cancel := context.WithDeadline(t.Context(), now.Add(stopReviewBatchBudgetCap))
@@ -206,16 +206,17 @@ func TestStopReviewJoinedThrottleExhaustion(t *testing.T) {
 		return reader.ReadBatch(ctx, "example/widget", []int{7, 8})
 	})
 	got := result.diagnostic
-	if got.Outcome != Deny || got.Notice != "" || reader.tries != 4 || len(*sleeps) != 3 {
+	if got.Outcome != Allow || got.Reason != "" || result.class != reviewPaced || reader.tries != 4 || len(*sleeps) != 3 ||
+		!strings.HasPrefix(got.Notice, "review inventory deferred: ") {
 		t.Fatalf("verdict=%+v tries=%d sleeps=%v", got, reader.tries, *sleeps)
 	}
 	for _, number := range []int{7, 8} {
 		want := fmt.Sprintf("read example/widget#%d: read review batch: gh review read: exit status 75: %s (after 4 tries)", number, localCapMessage)
-		if !strings.Contains(got.Reason, want) {
+		if !strings.Contains(got.Notice, want) {
 			t.Errorf("named failure lost attempt count: verdict=%+v want=%q", got, want)
 		}
 	}
-	if strings.Count(got.Reason, "(after 4 tries)") != 2 {
+	if strings.Count(got.Notice, "(after 4 tries)") != 2 {
 		t.Errorf("attempt suffix missing or duplicated: %+v", got)
 	}
 }
@@ -461,7 +462,7 @@ func TestStopReviewCommandDeadline(t *testing.T) {
 	}
 }
 
-// TestStopReviewLockedAndThrottledPRs checks both named command paths in the same attempt.
+// TestStopReviewLockedAndThrottledPRs checks both named command paths in the same attempt: two deferrals.
 func TestStopReviewLockedAndThrottledPRs(t *testing.T) {
 	now, sleeps := installStopReviewRetryClock(t)
 	ctx, cancel := context.WithDeadline(t.Context(), now.Add(stopReviewBatchBudgetCap))
@@ -476,16 +477,18 @@ func TestStopReviewLockedAndThrottledPRs(t *testing.T) {
 		return 0, errors.Join(first, second)
 	})
 	const command = ": read review page: gh review read: exit status 75: "
-	const notice = "review inventory deferred: read example/widget#7" + command + lockedMessage
-	const reason = "batch: read example/widget#8" + command + localCapMessage + " (after 1 tries)"
+	const notice = "review inventory deferred: read example/widget#7" + command + lockedMessage +
+		"; review inventory deferred: read example/widget#8" + command + localCapMessage + " (after 1 tries)"
 	got := result.diagnostic
-	if reads != 1 || len(*sleeps) != 0 || got.Outcome != Deny || got.Notice != notice || got.Reason != reason {
+	if reads != 1 || len(*sleeps) != 0 || result.class != reviewPaced || got.Outcome != Allow || got.Notice != notice ||
+		got.Reason != "" {
 		t.Fatalf("reads=%d sleeps=%v got=%+v", reads, *sleeps, got)
 	}
 }
 
 // TestStopReviewThrottleBudgetMetadata distinguishes GitHub-budget pacing from the local minute cap.
 func TestStopReviewThrottleBudgetMetadata(t *testing.T) {
+	const listed = "review inventory deferred: list own pull requests in example/widget: gh review read: exit status 75: "
 	for _, tc := range []struct {
 		name, diagnostic string
 		class            stopReviewReadClass
@@ -495,10 +498,11 @@ func TestStopReviewThrottleBudgetMetadata(t *testing.T) {
 	}{
 		{"github-budget", "gh_guard: review paced (graphql 0 of 100), reset 22:45", reviewBudget, Allow, 1,
 			"review inventory deferred: graphql 0 of 100, reset 22:45"},
-		{"local-cap", localCapMessage, reviewThrottled, Deny, 2, ""},
+		{"local-cap", localCapMessage, reviewPaced, Allow, 2, listed + localCapMessage + " (after 2 tries)"},
+		{"budget-floor", floorMessage, reviewPaced, Allow, 2, listed + floorMessage + " (after 2 tries)"},
+		{"guard-slowdown", slowdownMessage, reviewPaced, Allow, 1, "review inventory deferred: graphql 1882 of 5000, reset unknown"},
 		{"guard-budget", "graphql 1882 of 5000 below 40% of the limit", reviewBudget, Allow, 1, "review inventory deferred: graphql 1882 of 5000, reset unknown"},
-		{"keyring", lockedMessage, reviewKeyring, Allow, 1,
-			"review inventory deferred: list own pull requests in example/widget: gh review read: exit status 75: " + lockedMessage},
+		{"keyring", lockedMessage, reviewKeyring, Allow, 1, listed + lockedMessage},
 		{"unclassified", "", reviewThrottled, Deny, 2, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -512,9 +516,6 @@ func TestStopReviewThrottleBudgetMetadata(t *testing.T) {
 			}}
 			result := readStopReviewsResult(t.Context(), ctx, reader, stopReviewOwner{}, "example/widget", time.Now())
 			got := result.verdict
-			if tc.name == "local-cap" && !strings.Contains(got.Reason, localCapMessage) {
-				t.Errorf("minute cap lost: %+v", got)
-			}
 			if got.Outcome != tc.outcome || got.Notice != tc.notice || calls != tc.tries || result.read.class != tc.class {
 				t.Fatalf("verdict=%+v calls=%d class=%d", got, calls, result.read.class)
 			}
@@ -604,7 +605,7 @@ func TestStopReviewRetryCacheFallback(t *testing.T) {
 	}
 }
 
-// TestStopReviewThrottleCacheCannotAllow refuses completed-cache fallback after local throttle exhaustion.
+// TestStopReviewThrottleCacheCannotAllow refuses completed-cache fallback after an exit 75 that names no pacing.
 func TestStopReviewThrottleCacheCannotAllow(t *testing.T) {
 	now, _ := installStopReviewRetryClock(t)
 	fixture := &rateLimitedStopReviews{stopReviewFixture: reviewFixture()}
@@ -619,7 +620,9 @@ func TestStopReviewThrottleCacheCannotAllow(t *testing.T) {
 }
 
 const (
-	localCapMessage = "gh_guard: uncached calls reached 100/60s across callers; wait 12s"
+	localCapMessage = "gh_guard: paced gh: uncached calls reached 100/60s across callers (allowed no wait); retry next run"
+	floorMessage    = "gh_guard: paced gh: graphql 630 < 800 until 08:20:15 (waits 330 s, allowed no wait)"
+	slowdownMessage = "gh_guard: paced gh: graphql 1882 of 5000 below 40% of the limit (waits 5 s, allowed no wait)"
 	lockedMessage   = "gh_guard: keyring locked: session locked; the login keyring must be unlocked by the operator"
 )
 
@@ -679,7 +682,7 @@ func testStopReviewScript(t *testing.T, script string) {
 	now, sleeps := installStopReviewRetryClock(t)
 	steps := map[byte]stopReviewRetryBatch{
 		'S': {snapshots: map[int]forge.ReviewSnapshot{7: {Number: 7, State: "OPEN"}}},
-		'T': {err: fmt.Errorf("%w: %s", stopReviewExit(75), localCapMessage)},
+		'T': {err: pacedStopReviewError(localCapMessage)},
 		'B': {err: &forge.ErrRateLimited{Bucket: "graphql", Remaining: "1882", Limit: "5000", Cause: stopReviewExit(75)}},
 		'K': {err: &forge.ErrRateLimited{Cause: fmt.Errorf("%w: %s", stopReviewExit(75), lockedMessage)}},
 		'O': {err: errors.New("connection failed")},
@@ -732,6 +735,7 @@ func wantStopReviewScript(last byte, tries int) (stopReviewReadClass, Verdict) {
 	const denied = "Own pull request review state not read for #7 within the stop budget Also failing: Own pull request review batch failed: "
 	const locked = "review inventory deferred: exit status 75: " + lockedMessage + "; unread: #7"
 	const budget = "review inventory deferred: graphql 1882 of 5000, reset unknown"
+	const paced = "review inventory deferred: exit status 75: " + localCapMessage
 	suffix := fmt.Sprintf(" (after %d tries)", tries)
 	switch last {
 	case 'S':
@@ -741,7 +745,8 @@ func wantStopReviewScript(last byte, tries int) (stopReviewReadClass, Verdict) {
 	case 'K':
 		return reviewKeyring, Verdict{Outcome: Allow, Notice: locked}
 	case 'M':
-		return reviewThrottled, Verdict{Outcome: Deny, Reason: stopReviewBatchPrefix + "exit status 75: " + localCapMessage + suffix, Notice: locked}
+		both := strings.TrimSuffix(locked, "; unread: #7") + "; " + paced + suffix + "; unread: #7"
+		return reviewPaced, Verdict{Outcome: Allow, Notice: both}
 	case 'N':
 		if tries > 1 {
 			return reviewThrottled, Verdict{Outcome: Deny, Reason: stopReviewBatchPrefix + "connection failed" + suffix, Notice: locked}
@@ -750,7 +755,7 @@ func wantStopReviewScript(last byte, tries int) (stopReviewReadClass, Verdict) {
 	case 'P':
 		return reviewKeyring, Verdict{Outcome: Allow, Notice: budget + "; " + locked}
 	case 'T':
-		return reviewThrottled, Verdict{Outcome: Deny, Reason: denied + "exit status 75: " + localCapMessage + suffix}
+		return reviewPaced, Verdict{Outcome: Allow, Notice: paced + suffix + "; unread: #7"}
 	default:
 		class := reviewOrdinary
 		reason := denied + "connection failed"
