@@ -271,8 +271,12 @@ its own `--wait`.
 A step that commits, pushes or lands a change goes before every other step of this release or a later one
 that waits for a local slot, since finished work that waits holds up more than work that starts. Admission knows `git commit`,
 `git push` and `gh pr merge` by their words, also behind a program such as `env` or `systemd-run`, so
-`echo git push` counts too. A script that does so says it with `--landing`. There is no aging: while pushes keep coming
-without a pause, a waiting build gets no slot.
+`echo git push` counts too. A script that does so says it with `--landing`.
+
+The lead lasts 30 minutes (`landingLead`). A step that has waited that long ranks with the pushes, by request time, so a
+steady line of pushes cannot hold it without end (`TestRankWaitTickets_AgedBuildRanksWithPushes`,
+`TestLocalQueue_AgedBuildPassesNewerPush`). A step of an earlier release does not age, because its waiter would not take
+the slot that a push leaves to it: update the installed `praetorctl` and start the step again.
 
 Such a step is held by the threads that run, not by the load average. The load average also counts
 threads that wait for a disk, and it follows a change slowly. Admission reads the number of threads
@@ -310,7 +314,7 @@ highest belongs to a waiter that the fair share keeps behind the line.
 
 ### Order of the queue
 
-Tickets of [pushes and landings](#pushes-and-landings-go-first) come before all others. Within both
+Tickets of [pushes and landings](#pushes-and-landings-go-first) and of steps that have waited 30 minutes come before all others. Within both
 groups the queue order has two fair-share tiers before request time: tickets of sessions that hold
 no local lease come first, every other ticket second, each tier in request order. A session
 is the client session the step runs in: `PRAETOR_SESSION_ID` when set, else the session

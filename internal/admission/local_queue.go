@@ -41,6 +41,10 @@ import (
 // Landing first (order engine-admit-pushes-before-builds-20261225): the ticket of a step that pushes or lands a change
 // (LandingStep) says so and ranks before every other ticket, whatever its session holds; among each other landing tickets
 // rank as above. An earlier release reads such a name as any other ticket.
+//
+// Aging (order engine-admit-queue-aging-20261229): while pushes kept coming, a build waited without end. A ticket that has
+// waited landingLead therefore ranks with the landing ones, in request order. Only a ticket that says so in its name ages:
+// the waiter of an earlier release does not know the rule, so it would leave the slot to a push that leaves it to the waiter.
 
 const (
 	waitTicketSuffix = ".wait"
@@ -108,8 +112,8 @@ func joinLocalQueue(ctx context.Context, now time.Time, limit int, landing bool)
 
 // createWaitTicket creates and locks a ticket file named <request time in ns>-<pid>-<random>-<limit>-<session>.wait, where
 // <limit> is ticketLimitPrefix and the waiter's builder limit, and <session> is ticketSessionPrefix and the hashed session
-// key, or unkeyedTicketSession; landingTicket stands before the limit of a landing step. The request time still leads, so name
-// order stays request order.
+// key, or unkeyedTicketSession; landingTicket stands before the limit of a landing step, agingTicket before that of any other.
+// The request time still leads, so name order stays request order.
 func createWaitTicket(root *os.Root, now time.Time, limit int, session string, landing bool) (*localTicket, error) {
 	if !validSessionKey(session) {
 		return nil, fmt.Errorf("executor %s: queue ticket: malformed session key", localExecutor)
@@ -122,11 +126,11 @@ func createWaitTicket(root *os.Root, now time.Time, limit int, session string, l
 	if session != "" {
 		segment = ticketSessionPrefix + session
 	}
-	random := hex.EncodeToString(token[:])
+	kind := agingTicket
 	if landing {
-		random += "-" + landingTicket
+		kind = landingTicket
 	}
-	base := fmt.Sprintf("%020d-%d-%s-%s%d-%s", now.UnixNano(), os.Getpid(), random, ticketLimitPrefix, limit, segment)
+	base := fmt.Sprintf("%020d-%d-%s-%s-%s%d-%s", now.UnixNano(), os.Getpid(), hex.EncodeToString(token[:]), kind, ticketLimitPrefix, limit, segment)
 	unlock, busy, err := util.LockPrivateFile(root, base+waitTicketSuffix, os.O_RDWR|os.O_CREATE|os.O_EXCL, "executor "+localExecutor+" queue")
 	if err != nil {
 		return nil, fmt.Errorf("executor %s: queue ticket: %w", localExecutor, err)
@@ -153,12 +157,37 @@ const (
 	// landingTicket is the name segment before that one in a ticket of a step that pushes or lands a change. The random
 	// segment, which stands there otherwise, has eight digits.
 	landingTicket = "land"
+	// agingTicket stands in the same place in the ticket of any other step whose waiter ranks by ticketAged.
+	agingTicket = "age"
 )
+
+// landingLead is how long landing steps go before a step that lands nothing. On 2026-12-29 such steps waited up to 1 h 54 min
+// and pushes up to 1 h 5 min for four slots.
+const landingLead = 30 * time.Minute
+
+// localQueueNow is the clock that ages tickets; tests with small request times replace it.
+var localQueueNow = time.Now
+
+// ticketKind returns landingTicket or agingTicket, or another text for a ticket of a release that wrote neither.
+func ticketKind(name string) string {
+	segments := strings.Split(name, "-")
+	if len(segments) <= 3 {
+		return ""
+	}
+	return segments[len(segments)-3]
+}
 
 // ticketLands reports whether a ticket belongs to a step that pushes or lands a change.
 func ticketLands(name string) bool {
-	segments := strings.Split(name, "-")
-	return len(segments) > 3 && segments[len(segments)-3] == landingTicket
+	return ticketKind(name) == landingTicket
+}
+
+// ticketAged reports whether a ticket that lands nothing has waited landingLead at now. A request time that cannot be read, or
+// one ahead of now, has not.
+func ticketAged(name string, now time.Time) bool {
+	request, _, _ := strings.Cut(name, "-")
+	at, err := strconv.ParseInt(request, 10, 64)
+	return err == nil && ticketKind(name) == agingTicket && now.Sub(time.Unix(0, at)) >= landingLead
 }
 
 // ticketLimit returns the builder limit a ticket name carries, or 0 for a ticket of a release that wrote none. Such a name
@@ -229,22 +258,22 @@ func ticketSession(name string) string {
 	return key
 }
 
-// rankWaitTickets orders waiting tickets: those of landing steps first, and within both groups in the two fair-share tiers,
+// rankWaitTickets orders waiting tickets: those of landing steps and those that aged first, and within both groups in the two fair-share tiers,
 // each in request (name) order: tickets whose session holds no local lease first, then tickets of sessions in held.
-func rankWaitTickets(waiting []string, held map[string]bool) []string {
+func rankWaitTickets(waiting []string, held map[string]bool, now time.Time) []string {
 	slices.SortStableFunc(waiting, func(a, b string) int {
-		return cmp.Or(cmp.Compare(ticketTier(a, held), ticketTier(b, held)), strings.Compare(a, b))
+		return cmp.Or(cmp.Compare(ticketTier(a, held, now), ticketTier(b, held, now)), strings.Compare(a, b))
 	})
 	return waiting
 }
 
-// ticketTier is 1 when the ticket's session holds a local lease, else 0, and 2 more for a step that lands nothing.
-func ticketTier(name string, held map[string]bool) int {
+// ticketTier is 1 when the ticket's session holds a local lease, else 0, and 2 more for a step that lands nothing and has not aged.
+func ticketTier(name string, held map[string]bool, now time.Time) int {
 	tier := 0
 	if key := ticketSession(name); key != "" && held[key] {
 		tier = 1
 	}
-	if !ticketLands(name) {
+	if !ticketLands(name) && !ticketAged(name, now) {
 		tier += 2
 	}
 	return tier
@@ -285,7 +314,7 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	if err != nil || count >= limit {
 		return count, 0, nil, err
 	}
-	place := slices.Index(rankWaitTickets(waiting, snapshot.sessions), ticket.name())
+	place := slices.Index(rankWaitTickets(waiting, snapshot.sessions, localQueueNow()), ticket.name())
 	if place < 0 {
 		place, waiting = len(waiting), append(waiting, ticket.name())
 	}

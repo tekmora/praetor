@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // sessionWaiter joins the local queue at request time at as session raw ("" joins without a session key); every
@@ -116,7 +117,7 @@ func TestTicketSession_3D(t *testing.T) {
 	waiting := []string{head + "-s" + key + waitTicketSuffix, "00000000000000000002-1-00-s" + other + waitTicketSuffix,
 		"00000000000000000003-1-00-u" + waitTicketSuffix, "00000000000000000004-1-00-s" + key + waitTicketSuffix}
 	want := []string{waiting[1], waiting[2], waiting[0], waiting[3]}
-	if got := rankWaitTickets(slices.Clone(waiting), held); !slices.Equal(got, want) {
+	if got := rankWaitTickets(slices.Clone(waiting), held, time.Unix(0, 0)); !slices.Equal(got, want) {
 		t.Fatalf("rankWaitTickets = %v, want the unheld tier first, each tier in request order: %v", got, want)
 	}
 }
@@ -145,7 +146,7 @@ func TestLocalQueue_EveryClientSharesFairly(t *testing.T) {
 			}
 			second := "00000000000000000001-1-00-s" + own + waitTicketSuffix
 			other := "00000000000000000002-1-00-s" + hashSessionKey("another-session") + waitTicketSuffix
-			if got := rankWaitTickets([]string{second, other}, map[string]bool{own: true}); got[0] != other {
+			if got := rankWaitTickets([]string{second, other}, map[string]bool{own: true}, time.Unix(0, 0)); got[0] != other {
 				t.Fatalf("a session that builds already goes first again: %v", got)
 			}
 		})

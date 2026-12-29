@@ -1,0 +1,2 @@
+type: fixed
+title: 'Local admission no longer lets a steady line of pushes hold a build or test without end: a step that has waited 30 minutes ranks with pushes and landings by request time; the limits for builders, load and memory are unchanged'
