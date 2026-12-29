@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: changed
+title: "Remote `praetorctl admit` holds a build machine whose work folder has less than 6 GiB of room (`--min-workspace-free-gib`; the size limit of the folder is the new optional inventory field `workspaceGiB`, and every `praetorctl` that reads a list with it needs this change). A status the step reported stands when the connection drops afterwards. BREAKING a step whose machine is lost says `machine lost` and ends with status 74, no longer 255, while a step that never started still ends with 75 (migration - treat 74 as not judged, check what the step already did, then run it again). BREAKING an executor list that names one host and port twice is refused (migration - give each machine one entry)"
+breaking: true

@@ -170,23 +170,23 @@ var memoryUseCounters = []string{"anon", "file", "kernel", "sock", "inactive_fil
 const lackingPrograms = `lacking=; command -v setsid >/dev/null 2>&1 || lacking="setsid (util-linux)"; ` +
 	`env --default-signal=INT,QUIT true 2>/dev/null || lacking="$lacking env --default-signal (GNU coreutils 8.31)"; echo "$lacking"; `
 
-// remoteProbeCommand constructs the shell command for reading load, memory, and cgroup metrics on a remote host, and the
-// programs it lacks.
-func remoteProbeCommand() string {
-	return "timeout --kill-after=1s 2s sh -c '" +
+// remoteProbeCommand constructs the shell command for reading load, memory, cgroup and work folder metrics of an
+// executor, and the programs it lacks; the floor says how much of the work folder is read.
+func remoteProbeCommand(e Executor, floor uint64) string {
+	return "timeout --kill-after=1s 8s sh -c '" +
 		`cgroup=${PRAETOR_ADMIT_CGROUP_DIR:-/sys/fs/cgroup}; ` +
 		`for f in /proc/loadavg /proc/meminfo "$cgroup/memory.max" "$cgroup/memory.current" "$cgroup/cpu.max" "$cgroup/cpu.pressure" "$cgroup/memory.stat"; do` +
 		` cat "$f" 2>/dev/null || echo __MISSING__; echo ` + cgroupSectionEnd +
-		` done; ` + lackingPrograms + `echo ` + cgroupSectionEnd + `'`
+		` done; ` + lackingPrograms + `echo ` + cgroupSectionEnd + workspaceProbeScript + `' praetor-probe ` + probeWords(e, floor)
 }
 
-// parseRemoteProbeSections splits probe output into sections for load, memory, and cgroup metrics.
+// parseRemoteProbeSections splits probe output into sections for load, memory, cgroup and work folder metrics.
 func parseRemoteProbeSections(out []byte) ([][]byte, error) {
 	chunks := bytes.Split(out, []byte(cgroupSectionEnd))
-	if len(chunks) < 9 {
+	if len(chunks) < 12 {
 		return nil, errorsMissing("remote probe output too short")
 	}
-	return chunks[:8], nil
+	return chunks[:11], nil
 }
 
 // parseCPUPressureSome reads the "some avg10=" share (percent of wall time some task of the pod waited for CPU) from

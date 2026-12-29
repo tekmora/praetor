@@ -34,16 +34,20 @@ type Policy struct {
 	// MaxLoad1 is the highest one-minute load average admitted, and the highest number of threads that run
 	// or wait for a CPU, where these are measured.
 	MaxLoad1 float64
+	// MinWorkspaceFreeBytes is the least room the work folder of a remote executor must have; 0 judges none.
+	MinWorkspaceFreeBytes uint64
 	// Landing marks a step that pushes or lands a change (LandingStep). It is judged by the running threads
 	// alone, and it goes before every other step that waits for a local slot: work that is done holds up
 	// more than work that starts.
 	Landing bool
 }
 
-// DefaultPolicy is the fleet's memory rule (12 GiB available, 15 GiB swap free) and a load bound
-// of 1.25 times the host's CPUs, the 40 on 32 cores the landing queue admits at.
+// DefaultPolicy is the fleet's memory rule (12 GiB available, 15 GiB swap free), a load bound
+// of 1.25 times the host's CPUs, the 40 on 32 cores the landing queue admits at, and 6 GiB of room
+// in the work folder of a remote executor.
 func DefaultPolicy() Policy {
-	return Policy{MinAvailableBytes: 12 * gib, MinSwapFreeBytes: 15 * gib, MaxLoad1: defaultMaxLoadPerCore * float64(runtime.NumCPU())}
+	return Policy{MinAvailableBytes: 12 * gib, MinSwapFreeBytes: 15 * gib, MaxLoad1: defaultMaxLoadPerCore * float64(runtime.NumCPU()),
+		MinWorkspaceFreeBytes: workspaceFloorBytes}
 }
 
 // HostCappedPolicy is the fleet's admission policy capped by the host it reads: at most a quarter of

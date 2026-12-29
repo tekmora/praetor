@@ -326,6 +326,7 @@ func runStep(t *testing.T, shell, script string, limit time.Duration, cancelled 
 			t.Error(err)
 		}
 	})
+	sendRunWord(t, lease)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	ctx, err = util.WithCommandEnvironment(ctx, env)
@@ -378,7 +379,7 @@ func limitFixture(t *testing.T, shell, fixture string, cancelled bool) []string 
 	}
 	env := util.FilterEnvironment(os.Environ(), func(name string) bool { return strings.HasPrefix(name, "GIT_") || name == "PATH" })
 	return append(env, "PATH="+fixture+string(os.PathListSeparator)+os.Getenv("PATH"), "PRAETOR_ADMIT_CGROUP_DIR="+fixture,
-		"FIXTURE_BASH="+bash, "FIXTURE_READY="+filepath.Join(fixture, "ready"), "FIXTURE_CANCEL="+closed)
+		"FIXTURE_BASH="+bash, "FIXTURE_READY="+filepath.Join(fixture, "ready"), "FIXTURE_CANCEL="+closed, "PRAETOR_ADMIT_GOCACHE_KIB=0")
 }
 
 // assertEnded fails for each process named in file that still runs, and ends it.

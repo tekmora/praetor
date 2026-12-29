@@ -71,7 +71,7 @@ func probeWithout(t *testing.T, without string) [][]byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := util.RunCommandBytes(ctx, "", filepath.Join(bin, "sh"), 64<<10, "-c", remoteProbeCommand())
+	out, err := util.RunCommandBytes(ctx, "", filepath.Join(bin, "sh"), 64<<10, "-c", remoteProbeCommand(Executor{WorkspaceRoot: t.TempDir()}, 0))
 	if err != nil {
 		t.Fatalf("probe: %v %s", err, out.Stderr)
 	}

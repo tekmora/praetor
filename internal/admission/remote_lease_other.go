@@ -20,6 +20,9 @@ func AdmitExecutorLease(_ context.Context, name string, _ int) (int, func() erro
 	return 0, nil, fmt.Errorf("executor %s: executor leases require Unix advisory file locks", name)
 }
 
+// runningExecutorSteps counts no step: none can hold a lease where AdmitExecutorLease refuses.
+func runningExecutorSteps(context.Context, string) (int, error) { return 0, nil }
+
 // localTicket has no queue on platforms without local admission.
 type localTicket struct{}
 

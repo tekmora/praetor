@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"path"
 	"path/filepath"
@@ -54,6 +55,8 @@ type Executor struct {
 	MemoryGiB     uint64 `json:"memory_gib"`
 	Class         string `json:"class"`
 	KnownHosts    string `json:"known_hosts,omitempty"`
+	// WorkspaceGiB is the limit of the work folder, 0 when the inventory declares none.
+	WorkspaceGiB uint64 `json:"workspace_gib,omitempty"`
 }
 
 // executorDocument is the published inventory (lusoris/k8s apps/dev/build-executor/executors.json, schemaVersion 1).
@@ -74,6 +77,7 @@ type publishedExecutor struct {
 	MemoryGiB     uint64 `json:"memoryGiB"`
 	Class         string `json:"class"`
 	KnownHosts    string `json:"knownHosts"`
+	WorkspaceGiB  uint64 `json:"workspaceGiB"`
 }
 
 // ReadExecutors reads a bounded executor list: the published schemaVersion 1 document (an object) or the bare
@@ -91,6 +95,7 @@ func ReadExecutors(filename string) ([]Executor, error) {
 		return nil, fmt.Errorf("executor list requires 1 to %d entries", maxExecutors)
 	}
 	names := make(map[string]bool, len(executors))
+	machines := make(map[string]string, len(executors))
 	for i := 0; i < len(executors) && i < maxExecutors; i++ {
 		e := executors[i]
 		if err := e.validate(); err != nil {
@@ -100,6 +105,12 @@ func ReadExecutors(filename string) ([]Executor, error) {
 			return nil, fmt.Errorf("duplicate executor name %q", e.Name)
 		}
 		names[e.Name] = true
+		// Leases are kept under the name: a second name for one machine would count its steps apart.
+		machine := net.JoinHostPort(strings.ToLower(strings.TrimSuffix(e.SSHHost, ".")), strconv.Itoa(effectiveSSHPort(e.SSHPort)))
+		if other := machines[machine]; other != "" {
+			return nil, fmt.Errorf("executors %q and %q name the same host and port %s: give a machine one entry", other, e.Name, machine)
+		}
+		machines[machine] = e.Name
 	}
 	return executors, nil
 }
@@ -108,7 +119,7 @@ func ReadExecutors(filename string) ([]Executor, error) {
 func decodeExecutors(raw []byte) ([]Executor, error) {
 	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
 		var executors []Executor
-		options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 2, MaxTokens: 20*maxExecutors + 2, RejectNull: true}
+		options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 2, MaxTokens: 22*maxExecutors + 2, RejectNull: true}
 		if err := strictjson.Decode(raw, &executors, options); err != nil {
 			return nil, err
 		}
@@ -129,7 +140,8 @@ func decodeExecutors(raw []byte) ([]Executor, error) {
 			return nil, fmt.Errorf("executor %q: published port must be 1 to %d", p.Name, maxSSHPort)
 		}
 		executors = append(executors, Executor{Name: p.Name, SSHHost: p.Host, SSHPort: p.Port, SSHUser: p.User,
-			WorkspaceRoot: p.WorkspaceRoot, Cores: p.Cores, MemoryGiB: p.MemoryGiB, Class: p.Class, KnownHosts: p.KnownHosts})
+			WorkspaceRoot: p.WorkspaceRoot, Cores: p.Cores, MemoryGiB: p.MemoryGiB, Class: p.Class, KnownHosts: p.KnownHosts,
+			WorkspaceGiB: p.WorkspaceGiB})
 	}
 	return executors, nil
 }
@@ -157,7 +169,7 @@ func (e Executor) validateDestination() error {
 	return nil
 }
 
-// validateResources checks the workspace, cores, memory and class of the executor.
+// validateResources checks the workspace and its limit, cores, memory and class of the executor.
 func (e Executor) validateResources() error {
 	switch {
 	case !validWorkspaceRoot(e.WorkspaceRoot):
@@ -166,6 +178,8 @@ func (e Executor) validateResources() error {
 		return fmt.Errorf("cores must be 1 to %d", maxExecutorCores)
 	case e.MemoryGiB < 1 || e.MemoryGiB > maxExecutorMemoryGiB:
 		return fmt.Errorf("memory_gib must be 1 to %d", maxExecutorMemoryGiB)
+	case e.WorkspaceGiB > maxExecutorMemoryGiB:
+		return fmt.Errorf("workspace_gib must be at most %d", maxExecutorMemoryGiB)
 	case e.Class != "cpu-offload":
 		return fmt.Errorf("unknown executor class %q", e.Class)
 	}

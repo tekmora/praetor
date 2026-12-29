@@ -20,7 +20,7 @@ import (
 
 // admitUsage is the usage line `admit` prints on a malformed call.
 const admitUsage = "usage: praetorctl admit [--local | --remote] [--landing] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
-	"[--min-swap-free-gib 15] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
+	"[--min-swap-free-gib 15] [--min-workspace-free-gib 6] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
 const admitExecutorsEnv = "PRAETOR_ADMIT_EXECUTORS"
@@ -360,6 +360,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	policy := admission.DefaultPolicy()
 	minAvail := fs.Uint64("min-available-gib", policy.MinAvailableBytes>>30, "least MemAvailable, in GiB, the host must report")
 	minSwap := fs.Uint64("min-swap-free-gib", policy.MinSwapFreeBytes>>30, "least SwapFree, in GiB, the host must report")
+	minRoom := fs.Uint64("min-workspace-free-gib", policy.MinWorkspaceFreeBytes>>30, "least room, in GiB, the work folder of a remote executor must have; 0 judges none")
 	maxLoad := fs.Float64("max-load", policy.MaxLoad1, "highest one-minute load average and number of running threads admitted (default 1.25 per CPU); a landing step is judged by the threads")
 	argv, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -368,7 +369,7 @@ func parseAdmit(args []string) (admitOptions, error) {
 	if len(argv) == 0 {
 		return admitOptions{}, errors.New(admitUsage)
 	}
-	policy, err = admitPolicy(*minAvail, *minSwap, *maxLoad)
+	policy, err = admitPolicy(*minAvail, *minSwap, *minRoom, *maxLoad)
 	if err != nil {
 		return admitOptions{}, err
 	}
@@ -411,11 +412,12 @@ func localBuilderDefault() string {
 }
 
 // admitPolicy constructs an admission policy from GiB thresholds and load average, refusing values exceeding maxAdmitGiB or negative loads.
-func admitPolicy(minAvail, minSwap uint64, maxLoad float64) (admission.Policy, error) {
-	if minAvail > maxAdmitGiB || minSwap > maxAdmitGiB || maxLoad < 0 || math.IsNaN(maxLoad) || math.IsInf(maxLoad, 0) {
-		return admission.Policy{}, fmt.Errorf("--min-available-gib and --min-swap-free-gib must be at most %d, --max-load finite and at least 0", maxAdmitGiB)
+func admitPolicy(minAvail, minSwap, minRoom uint64, maxLoad float64) (admission.Policy, error) {
+	if max(minAvail, minSwap, minRoom) > maxAdmitGiB || maxLoad < 0 || math.IsNaN(maxLoad) || math.IsInf(maxLoad, 0) {
+		return admission.Policy{}, fmt.Errorf("--min-available-gib, --min-swap-free-gib and --min-workspace-free-gib must be at most %d, --max-load finite and at least 0", maxAdmitGiB)
 	}
-	return admission.Policy{MinAvailableBytes: minAvail << 30, MinSwapFreeBytes: minSwap << 30, MaxLoad1: maxLoad}, nil
+	return admission.Policy{MinAvailableBytes: minAvail << 30, MinSwapFreeBytes: minSwap << 30, MaxLoad1: maxLoad,
+		MinWorkspaceFreeBytes: minRoom << 30}, nil
 }
 
 // validate checks that durations are positive, timeout does not exceed MaxRemoteStepTimeout, and resource limits are valid.

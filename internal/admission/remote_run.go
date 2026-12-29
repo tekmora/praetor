@@ -6,6 +6,7 @@ package admission
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -171,22 +172,23 @@ func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapsh
 	ctx, cancel := context.WithTimeout(ctx, timeout+remoteOverhead+time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return remoteRunFailure(ctx, executor.Name, false, err)
+		return remoteRunFailure(ctx, executor.Name, &remoteStepStderr{}, err)
 	}
 	input, lease, err := os.Pipe()
 	if err != nil {
 		return 0, fmt.Errorf("executor %s: open SSH input: %w", executor.Name, err)
 	}
+	word := rand.Text() // names this run in its end line
 	transfer := make(chan error, 1)
 	go func() {
-		_, copyErr := io.Copy(lease, bundle)
+		_, copyErr := io.Copy(lease, io.MultiReader(strings.NewReader(word+"\n"), bundle))
 		if copyErr != nil {
 			copyErr = errors.Join(copyErr, closeLease(lease))
 		}
 		transfer <- copyErr
 	}()
 	command := remoteCommand(executor, step, snapshot, timeout, jobs, memoryMaxBytes)
-	stepErr := &remoteStepStderr{inner: step.Stderr}
+	stepErr := newRemoteStepStderr(step.Stderr, word)
 	args, err := executor.sshArgs(ctx, command)
 	if err != nil {
 		return 0, errors.Join(err, input.Close(), closeLease(lease), <-transfer)
@@ -196,11 +198,11 @@ func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapsh
 	sshErr = errors.Join(sshErr, finishSSH())
 	closeErr := errors.Join(input.Close(), closeLease(lease))
 	copyErr := <-transfer
-	if sshErr != nil {
-		code, err := remoteRunFailure(ctx, executor.Name, stepErr.stepFinished, sshErr)
-		return code, errors.Join(err, closeErr)
+	if sshErr == nil && !stepErr.stepFinished {
+		return 0, errors.Join(copyErr, closeErr)
 	}
-	return 0, errors.Join(copyErr, closeErr)
+	code, err := remoteRunFailure(ctx, executor.Name, stepErr, sshErr)
+	return code, errors.Join(err, closeErr, noteUnlisted(step, executor.Name, sshErr != nil && code == 0 && err == nil))
 }
 
 // remoteSSHContext keeps SSH open briefly after the step context ends so the remote watcher
@@ -279,6 +281,9 @@ func timeoutSeconds(d time.Duration) string {
 	return strconv.FormatFloat(d.Seconds(), 'f', 9, 64) + "s"
 }
 
+// goCacheCapKiB is what the Go build cache of an executor may hold before a step trims it: 8 GiB, in the KiB find counts.
+const goCacheCapKiB = "8388608"
+
 // One SSH session owns the directory. The pod cgroup is the memory barrier; the step does not
 // run in a systemd user scope on the executor.
 const remoteWorkspaceScript = `
@@ -288,6 +293,10 @@ execname=$1 root=$2 size=$3 format=$4 head=$5 tree=$6 prefix=$7 want=$8 jobs=$9
 shift 9
 writes=$1 limit=$2
 shift 2
+# The first line of the input is the word of this run for its end line, ahead of the bundle. Read here, it is in no
+# argument and no variable the step gets, so nothing the step prints, a run it starts at the same commit too, passes for
+# that line. A step that reads the memory of this shell still can.
+IFS= read -r word
 bundle_fail() {
     head -c "$size" >/dev/null 2>&1 || :
 }
@@ -411,8 +420,13 @@ cleanup() {
     if [ -n "$runner" ]; then
         wait "$runner" 2>/dev/null || :
     fi
-    if ! rm -rf -- "$run"; then
-        if [ "$rc" -eq 0 ]; then rc=1; fi
+    # A step can leave folders nobody may write into, as the Go module cache does. Then the owner of each folder gets the
+    # rights back and the run folder is removed once more. find follows no link, and no file changes.
+    if ! rm -rf -- "$run" 2>/dev/null; then
+        find "$run" -type d ! -perm -u+rwx -exec chmod u+rwx {} \; 2>/dev/null || :
+        if ! rm -rf -- "$run"; then
+            if [ "$rc" -eq 0 ]; then rc=1; fi
+        fi
     fi
     exit "$rc"
 }
@@ -463,6 +477,20 @@ git init -q --bare --template= --object-format="$format" "$check"
 mkdir -p "$check/info" "$check/objects/info"
 printf '%s\n' "$physical/.git/objects" >"$check/objects/info/alternates"
 echo '* -text !eol -ident -filter !working-tree-encoding' >"$check/info/attributes"
+# One Go build cache serves every run, since a cold one costs each step minutes. Before the step its oldest entries go until
+# it holds at most the cap. Only files named as entries go, and none that was read within the last hour: Go sets the time of
+# an entry it reads when that is over an hour old, so two hours leave room for it.
+trim_go_cache() {
+    [ "$1" -gt 0 ] || return 0
+    cache=$(cd / && GOTOOLCHAIN=local go env GOCACHE 2>/dev/null) || return 0
+    case $cache in /*) ;; *) return 0 ;; esac
+    find "$cache" -mindepth 2 -maxdepth 2 -type f -name '*-[ad]' -printf '%T@ %k %p\n' 2>/dev/null | sort -n |
+        awk -v cap="$1" -v old="$(($(date +%s) - 7200))" '
+            { at[NR] = $1; size[NR] = $2; held += $2; sub(/^[^ ]+ [^ ]+ /, ""); path[NR] = $0 }
+            END { for (i = 1; i <= NR && held > cap && at[i] < old; i++) { held -= size[i]; print path[i] } }' |
+        tr '\n' '\0' | xargs -0 -r rm -f --
+}
+trim_go_cache "${PRAETOR_ADMIT_GOCACHE_KIB:-` + goCacheCapKiB + `}" || echo "executor $execname: the Go build cache could not be trimmed" >&2
 before=$(listing </dev/null) || before=
 exec 3<&0
 parent=$$
@@ -485,6 +513,12 @@ rc=0
 wait "$runner" || rc=$?
 ran=yes
 runner=
+# The status leaves as soon as the step ended: the listing takes time, and a connection that drops then must not lose it.
+# A green step can still turn red below. One that may be refused for what it wrote waits for the listing before it is
+# told. One whose folder cannot be removed ends this script with another status, which admission takes over a green line.
+tell_status() { printf 'praetor-admit-step-complete %s %s\n' "$word" "$rc" >&2 || :; }
+late=
+if [ "$rc" -eq 0 ] && [ "$writes" = refuse ]; then late=yes; else tell_status; fi
 changed=unreadable
 if [ -n "$before" ] && after=$(listing); then
     changed=$(as_is diff-tree -r --name-only --no-renames "$before" "$after") || changed=unreadable
@@ -493,6 +527,6 @@ if [ -n "$changed" ]; then
     echo "executor $execname: the step wrote into the checkout ($(printf '%s\n' "$changed" | grep -c '') files), and nothing written here comes back; run it with --local" >&2 || :
     if [ "$writes" = refuse ] && [ "$rc" -eq 0 ]; then rc=1; fi
 fi
-printf 'praetor-admit-step-complete %s\n' "$rc" >&2 || :
+if [ -n "$late" ]; then tell_status; fi
 exit "$rc"
 `

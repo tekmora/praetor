@@ -60,6 +60,7 @@ func (cancel cancelOnSSHReady) Write(p []byte) (int, error) {
 }
 
 const cancelLeaseSSH = `#!/bin/sh
+IFS= read -r word || exit 3
 printf 'ready\n'
 if IFS= read -r unexpected; then exit 2; fi
 printf 'remote cleanup complete\n' >&2
@@ -143,6 +144,28 @@ func TestRemoteWorkspace_ClosedStderrRemovesWorkspace(t *testing.T) {
 					t.Fatalf("exit status %d with stderr closed, %d with it open", got, want)
 				}
 			})
+		}
+	})
+}
+
+// TestRemoteWorkspace_StatusBeforeListing stops the wrapper where it lists the checkout after the step, as a connection
+// that drops then does. The status is out already, except that of a green step that may still be refused.
+func TestRemoteWorkspace_StatusBeforeListing(t *testing.T) {
+	const listing = `if [ -n "$before" ] && after=$(listing); then`
+	eachWorkspaceShell(t, func(t *testing.T) {
+		for _, tc := range []struct{ name, writes, step, want string }{
+			{"red step", "report", "exit 1", "praetor-admit-step-complete head 1\n"},
+			{"green step", "report", "exit 0", "praetor-admit-step-complete head 0\n"},
+			{"red step that must not write", "refuse", "exit 1", "praetor-admit-step-complete head 1\n"},
+			{"green step that must not write", "refuse", "exit 0", ""},
+		} {
+			script := replaceWorkspaceLine(t, remoteWorkspaceScript, listing, "kill -TERM $$\n"+listing)
+			script = replaceWorkspaceLine(t, script, "writes=$1", "writes="+tc.writes)
+			output, err := runWorkspaceWrapper(t, script, tc.step, nil)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 143 || output != tc.want {
+				t.Errorf("%s: %v, output %q, want %q", tc.name, err, output, tc.want)
+			}
 		}
 	})
 }
@@ -239,6 +262,15 @@ func runWorkspaceFixture(t *testing.T, script, step string) {
 	}
 }
 
+// sendRunWord sends the word of a run ahead of its bundle, as the client does: here "head", which the end lines of these
+// fixtures name.
+func sendRunWord(t *testing.T, lease *os.File) {
+	t.Helper()
+	if _, err := lease.WriteString("head\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // runWorkspaceWrapper runs the real workspace wrapper with stub Git and a live stdin lease and requires the workspace
 // gone. A nil stderr goes into the returned output.
 func runWorkspaceWrapper(t *testing.T, script, step string, stderr io.Writer) (string, error) {
@@ -257,13 +289,14 @@ func runWorkspaceWrapper(t *testing.T, script, step string, stderr io.Writer) (s
 			t.Error(err)
 		}
 	})
+	sendRunWord(t, lease)
 	env := util.FilterEnvironment(os.Environ(), func(name string) bool {
 		return strings.HasPrefix(strings.ToUpper(name), "GIT_")
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	ctx, err = util.WithCommandEnvironment(ctx, append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
-		"PRAETOR_ADMIT_CGROUP_DIR="+fixture, "FIXTURE_CHILD_PID="+filepath.Join(fixture, "child.pid")))
+		"PRAETOR_ADMIT_CGROUP_DIR="+fixture, "FIXTURE_CHILD_PID="+filepath.Join(fixture, "child.pid"), "PRAETOR_ADMIT_GOCACHE_KIB=0"))
 	if err != nil {
 		t.Fatal(err)
 	}

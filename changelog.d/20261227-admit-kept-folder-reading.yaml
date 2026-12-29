@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Remote `praetorctl admit` no longer holds a build machine for good because `du` of a large work folder takes longer than the probe: the reading runs detached, is kept on the machine and used for up to 10 minutes. A hold names the three largest folders, a machine may publish the limit of its work folder in `/etc/praetor-admit/workspace-gib`, the run folder also goes where a step left folders nobody may write into, and the Go build cache of a machine is trimmed to 8 GiB before a step"
