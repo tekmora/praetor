@@ -12,14 +12,15 @@ import (
 // commitNotVerified says of a call that nobody can tell its commit from one of a fork: no forge read was made and the engine does not list it.
 const commitNotVerified = "commit not verified, needs token"
 
-// reviewedWorkflowCommits names, for each shared workflow the engine mirrors, the commits its embedded definition serves: the pin, and the former
+// reviewedWorkflowCommits names, for each shared workflow the engine mirrors, the commits its embedded definition serves: the pin, and the other
 // pins whose file has the same trigger, inputs and job names. A call at one of them is compared with or without a forge token. A commit is added only
 // after someone has read the file at it, on the default branch of its repository, and compared its inputs and job names with the definition: no test
 // reads it. A definition that changes drops every commit whose file no longer matches. Each commit is written out: naming the pin constant would
 // follow a raise nobody has read (TestPinnedWorkflowCommitsAreReviewed, which the Compliance job runs on the update bot's pull request too).
 // #nosec G101 -- public commit ids of public workflows, no credential
 var reviewedWorkflowCommits = map[string][]string{
-	PluranoHoristesLicenceAction:       {"e429c986e0a0b9db975894f63936cb8e72fc2eed", "5a2700ef8898bc377f0f9d13d5c95abf54f0fa4c"},
+	// Licence at bd6b5c75 and e429c986 shares blob 9d8f0807 (read on main, 2026-12-29).
+	PluranoHoristesLicenceAction:       {"bd6b5c75541a85fec9785a37ee5ca6192ae45a03", "e429c986e0a0b9db975894f63936cb8e72fc2eed", "5a2700ef8898bc377f0f9d13d5c95abf54f0fa4c"},
 	PluranoHoristesSecretScanAction:    {"c736fac69552061fb795ac49951c5284a3f5d041"},
 	PluranoHoristesReleasePleaseAction: {"c9632c6f9a06ccd560ffe4e1637649bcf19221db"},
 	PluranoHoristesHookCopyAction:      {"c9632c6f9a06ccd560ffe4e1637649bcf19221db"},

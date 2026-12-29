@@ -217,14 +217,14 @@ func TestEngineTexts_Remedy_3D(t *testing.T) {
 	repo := adoptedGoRepo(t, "remedy")
 	source := newAdoptLockSource(t)
 	check := engineTextsOf(t, repo)
-	for _, rel := range []string{".github/workflows/ci.yml", ".github/workflows/praetor-docs.yml", reuseWorkflowFile, engineLauncherFile} {
+	for _, rel := range []string{".github/workflows/ci.yml", ".github/workflows/praetor-docs.yml", reuseWorkflowFile, engineLauncherFile, "tools/secrets/gate/main.go"} {
 		edited := mustRead(t, filepath.Join(repo, filepath.FromSlash(rel))) + "# one line of the repository\n"
 		if got := verdictOf(t, check, rel, edited); got != (engineVerdict{}) {
 			t.Errorf("%s: %+v, want the repository's own without a note", rel, got)
 		}
 	}
 	const command = "delete it, then run `praetorctl adopt`"
-	for _, rel := range []string{"tools/secrets/gate/main.go", "lua/standards.lua", ".nvim.lua"} {
+	for _, rel := range []string{"lua/standards.lua", ".nvim.lua"} {
 		full := filepath.Join(repo, filepath.FromSlash(rel))
 		edited := mustRead(t, full) + "\n// one line of the repository\n"
 		got := verdictOf(t, check, rel, edited)

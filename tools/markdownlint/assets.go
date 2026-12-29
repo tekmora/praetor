@@ -114,6 +114,9 @@ jobs:
 // every digest from it. internal/managedasset/testdata/shipped/markdown.sha256 records every
 // text ever shipped, and TestShippedTextLedger fails until each outgoing text is listed here.
 var priorDigests = map[string]string{
+	// Before the canonical holder spelling (#2356).
+	"14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a": Directory + "/verify.mjs",
+	"73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07": Directory + "/no-private-scratch-links.mjs",
 	"854dde1037c7065c232e7bb318322d1565eab78f79c84e283d2ee1c9c343834c": WorkflowFile, // before review events shared the PR concurrency group
 	"64d422947ee8e3ec474fd2f9b11597cfe5d27aed5c826fdb0b92308bea49d09f": WorkflowFile, // before review events shared the PR concurrency group
 	// Emitted sources before complete docstring coverage and explained suppressions.

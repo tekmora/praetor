@@ -399,11 +399,11 @@ func (s *adoptSession) scaffoldActiveReuseGate(ctx context.Context, branch strin
 	return err
 }
 
-// reuseRequirementsDigests computes pins from both reproducible renderings, preserving the
-// headerless lock as earlier output without maintaining hand-written hashes.
+// reuseRequirementsDigests computes pins from reproducible renderings, preserving both the
+// headerless lock and the earlier holder spelling without maintaining hand-written hashes.
 func reuseRequirementsDigests() (map[string]string, error) {
-	digests := make(map[string]string, 2)
-	for _, text := range []string{reuseRequirementsBody, reuseRequirementsTxt} {
+	digests := make(map[string]string, 3)
+	for _, text := range []string{reuseRequirementsBody, priorRequirementsSPDX + reuseRequirementsBody, reuseRequirementsTxt} {
 		digest, _, err := util.CanonicalTextDigest([]byte(text))
 		if err != nil {
 			return nil, fmt.Errorf("digest REUSE requirements: %w", err)

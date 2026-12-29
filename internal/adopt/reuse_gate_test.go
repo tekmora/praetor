@@ -335,20 +335,24 @@ func TestPriorReuseWorkflowDigests_Boundary_CurrentRenderingRecorded(t *testing.
 	}
 }
 
+// TestReuseRequirementsSPDXHeader checks both SPDX lines before the first package.
 func TestReuseRequirementsSPDXHeader(t *testing.T) {
-	for _, want := range []string{"# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>", "# SPDX-License-Identifier: EUPL-1.2"} {
+	for _, want := range []string{"# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>", "# SPDX-License-Identifier: EUPL-1.2"} {
 		if !strings.Contains(strings.SplitN(reuseRequirementsTxt, "attrs==", 2)[0], want) {
 			t.Errorf("rendered requirements lack %q", want)
 		}
 	}
 }
 
+// TestAdoptReuseRequirementsRefreshesHeaderlessRendering checks shipped locks and protects local edits.
 func TestAdoptReuseRequirementsRefreshesHeaderlessRendering(t *testing.T) {
 	for _, tc := range []struct {
 		name, text string
 		refresh    bool
 	}{
 		{"prior LF", reuseRequirementsBody, true},
+		{"prior holder", priorRequirementsSPDX + reuseRequirementsBody, true},
+		{"edited holder lock", priorRequirementsSPDX + reuseRequirementsBody + "# local\n", false},
 		{"prior CRLF", crlfText(reuseRequirementsBody), true},
 		{"current", reuseRequirementsTxt, false},
 		{"edited", reuseRequirementsBody + "# adopter edit\n", false},

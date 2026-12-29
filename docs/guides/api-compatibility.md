@@ -35,6 +35,11 @@ every workflow it writes (`adoptedWorkflowFiles` in `internal/adopt/harness_ci.g
 runner `praetor-api.yml` runs on is declared exactly while adoption emits the gate
 (`TestActionlintLabelsFollowTheAPICompatibilityGate` in `internal/adopt/actionlint_test.go`).
 
+If audit flags an earlier copyright line in the Go gate or its placeholder,
+run `praetorctl adopt` before editing the header. Praetor checks the whole file
+against the versions it shipped at that path. Review any remaining diff before
+replacing a locally edited file.
+
 ## When the workflow runs
 
 A newer push to a pull request cancels its older **Go API Compatibility** run, and the checkout drops the job token after cloning ([concurrency and checkout credentials](workflow-triggers.md#workflows-praetor-writes-and-runs)).

@@ -11,8 +11,8 @@ file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8
 file tools/markdownlint/package.json sha256:c4a4f14ef66b7c97378626a39d2106be83bd101e1f46b439a6a981fe5bd527a8
 file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
-file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
-file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07
+file tools/markdownlint/verify.mjs sha256:ad0d0c787b11e8c6625983f21058e1a5a5eca769b40f659f5a273d020c05dffa
+file tools/markdownlint/no-private-scratch-links.mjs sha256:8a2e4fe405611f1adb3cbd6812f27be5a42c0399ff82b5927f4557f5ff0dfed2
 file .gitignore "bin/\n*.test\n*.out\n.DS_Store\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
 file .prettierignore absent
 == rerun
@@ -28,8 +28,8 @@ file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8
 file tools/markdownlint/package.json sha256:c4a4f14ef66b7c97378626a39d2106be83bd101e1f46b439a6a981fe5bd527a8
 file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
-file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
-file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07
+file tools/markdownlint/verify.mjs sha256:ad0d0c787b11e8c6625983f21058e1a5a5eca769b40f659f5a273d020c05dffa
+file tools/markdownlint/no-private-scratch-links.mjs sha256:8a2e4fe405611f1adb3cbd6812f27be5a42c0399ff82b5927f4557f5ff0dfed2
 file .gitignore "bin/\n*.test\n*.out\n.DS_Store\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
 file .prettierignore absent
 == drift without force
@@ -45,8 +45,8 @@ file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8
 file tools/markdownlint/package.json sha256:ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356
 file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
-file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
-file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07
+file tools/markdownlint/verify.mjs sha256:ad0d0c787b11e8c6625983f21058e1a5a5eca769b40f659f5a273d020c05dffa
+file tools/markdownlint/no-private-scratch-links.mjs sha256:8a2e4fe405611f1adb3cbd6812f27be5a42c0399ff82b5927f4557f5ff0dfed2
 file .gitignore "bin/\n*.test\n*.out\n.DS_Store\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
 file .prettierignore absent
 == drift with force
@@ -62,8 +62,8 @@ file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8
 file tools/markdownlint/package.json sha256:c4a4f14ef66b7c97378626a39d2106be83bd101e1f46b439a6a981fe5bd527a8
 file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
-file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
-file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07
+file tools/markdownlint/verify.mjs sha256:ad0d0c787b11e8c6625983f21058e1a5a5eca769b40f659f5a273d020c05dffa
+file tools/markdownlint/no-private-scratch-links.mjs sha256:8a2e4fe405611f1adb3cbd6812f27be5a42c0399ff82b5927f4557f5ff0dfed2
 file .gitignore "bin/\n*.test\n*.out\n.DS_Store\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
 file .prettierignore absent
 == disable without force
@@ -73,8 +73,8 @@ file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8
 file tools/markdownlint/package.json sha256:c4a4f14ef66b7c97378626a39d2106be83bd101e1f46b439a6a981fe5bd527a8
 file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
-file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
-file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07
+file tools/markdownlint/verify.mjs sha256:ad0d0c787b11e8c6625983f21058e1a5a5eca769b40f659f5a273d020c05dffa
+file tools/markdownlint/no-private-scratch-links.mjs sha256:8a2e4fe405611f1adb3cbd6812f27be5a42c0399ff82b5927f4557f5ff0dfed2
 file .gitignore "bin/\n*.test\n*.out\n.DS_Store\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
 file .prettierignore absent
 == disable with force
@@ -118,7 +118,7 @@ file .github/workflows/praetor-docs.yml sha256:4fd5c0776345353b4265c8cf0f317cbc8
 file tools/markdownlint/package.json sha256:c4a4f14ef66b7c97378626a39d2106be83bd101e1f46b439a6a981fe5bd527a8
 file tools/markdownlint/package-lock.json sha256:2d44132051e329b7690c484fad0cf16fab556cb378f1fddda55515f3133a4c13
 file tools/markdownlint/markdownlint-cli2.yaml sha256:42060c67164def939447628db4fab88d58a2c706ea6cb1204e36afb1aa25eef3
-file tools/markdownlint/verify.mjs sha256:14dca640b78da39e7dbbfcd388cf86736fe116d0ef7639383cab1a918537106a
-file tools/markdownlint/no-private-scratch-links.mjs sha256:73a69096db090123ba0285999d9fa6acb7154e2652011e52a4e2de1fd083fe07
+file tools/markdownlint/verify.mjs sha256:ad0d0c787b11e8c6625983f21058e1a5a5eca769b40f659f5a273d020c05dffa
+file tools/markdownlint/no-private-scratch-links.mjs sha256:8a2e4fe405611f1adb3cbd6812f27be5a42c0399ff82b5927f4557f5ff0dfed2
 file .gitignore "bin/\n*.test\n*.out\n.DS_Store\n\n# BEGIN praetor private artifacts (praetorctl adopt)\n.workingdir/\n.workingdir2/\n/.standards/worktrees/\n/.agents/mcp_config.json\n/.standards/cache/\n/.claude/settings.local.json\n/.standards-receipt.json\n/.codacy/\n.github/instructions/codacy.instructions.md\n.cursor/rules/codacy.mdc\n# END praetor private artifacts\n"
 file .prettierignore absent
