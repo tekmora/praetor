@@ -17,6 +17,7 @@ import (
 func writeLockFixture(t *testing.T, root, rel, content string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(rel))
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +77,7 @@ func TestReadPnpmLockRefusesWhatItCannotRead(t *testing.T) {
 		"link out of the directory": {link(outside), util.ErrPathEscapesRoot},
 		"link to nowhere":           {link("gone.yaml"), os.ErrNotExist},
 		"directory": {func(t *testing.T, lock string) {
+			// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
 			if err := os.Mkdir(lock, 0o700); err != nil {
 				t.Fatal(err)
 			}
