@@ -167,6 +167,22 @@ func TestLandedMerge_Negative_UnknownIsSaid(t *testing.T) {
 	}
 }
 
+// TestLandedMerge_Negative_AncestryUnread: a failed read of whether the old head holds a merge base is named and is no "it does not".
+// The old head is a ref that goes away while the default branch is asked for, so the reads before it succeed.
+func TestLandedMerge_Negative_AncestryUnread(t *testing.T) {
+	r := newLandedRepo(t)
+	const old = "refs/heads/old-head"
+	runGitCmd(t, r.dir, "update-ref", old, r.pushed)
+	vanishing := func() (docstrings.DefaultRef, error) {
+		runGitCmd(t, r.dir, "update-ref", "-d", old)
+		return knownDefault()
+	}
+	landed, note := docstrings.LandedMerge(t.Context(), r.dir, "origin", old, r.merged, vanishing)
+	if landed.Old != "" || landed.Defaults != nil || !strings.Contains(note, "whether "+r.defaultHead+" is in "+old+" not read") {
+		t.Fatalf("got %+v note %q, want no landed merge and a note that names the read", landed, note)
+	}
+}
+
 // TestCheck_Negative_MergeThatCannotBeCompared: a side that cannot be read is named in the report, and the changed lines are counted. It
 // is never read as a side without files.
 func TestCheck_Negative_MergeThatCannotBeCompared(t *testing.T) {
