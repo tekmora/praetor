@@ -195,7 +195,7 @@ func TestValidateExceptionsCategories(t *testing.T) {
 		t.Fatalf("an expired declaration must remain valid for its owning gate to fail: %v", err)
 	}
 	base.Category, base.Expires = "C", "2026-10-27"
-	if err := ValidateExceptions([]Exception{base}, exceptionsToday); err == nil || !strings.Contains(err.Error(), "category C requires expires on or before 2026-10-26") {
+	if err := ValidateExceptions([]Exception{base}, readDay(base.Entered, exceptionsToday)); err == nil || !strings.Contains(err.Error(), "category C requires expires on or before 2026-10-26") {
 		t.Fatalf("category C with a mismatched expiry = %v", err)
 	}
 	base = validException()
@@ -211,7 +211,7 @@ func TestValidateExceptionsCategories(t *testing.T) {
 		t.Fatalf("category A stated expiry inside 90 days refused: %v", err)
 	}
 	mutantsUncat := Exception{Rule: ExceptionRuleMutants, Path: ".cargo/mutants.toml", Reason: "unsupported generated code", Entered: "2026-10-29", Expires: "2027-01-04"}
-	if err := ValidateExceptions([]Exception{mutantsUncat}, exceptionsToday); err != nil {
+	if err := ValidateExceptions([]Exception{mutantsUncat}, readDay(mutantsUncat.Entered, exceptionsToday)); err != nil {
 		t.Fatalf("uncategorized mutants exception refused: %v", err)
 	}
 }

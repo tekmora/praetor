@@ -1,0 +1,2 @@
+type: fixed
+title: 'An exception whose entered date lies more than one day after today is refused, since the expiry cap counts from that date'
