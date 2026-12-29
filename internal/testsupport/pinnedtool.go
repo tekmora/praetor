@@ -42,7 +42,7 @@ func buildPinnedTool(ctx context.Context, dir, name, pkg string) (string, error)
 	bounded, cancel := context.WithTimeout(ctx, buildTimeout)
 	defer cancel()
 	environ := os.Environ()
-	if modCache := systemGoModCache(); modCache != "" {
+	if modCache := systemGoModCache(bounded); modCache != "" {
 		environ = append(environ, "GOMODCACHE="+modCache)
 	}
 	buildCtx, err := util.WithCommandEnvironment(bounded, environ)
@@ -57,8 +57,9 @@ func buildPinnedTool(ctx context.Context, dir, name, pkg string) (string, error)
 	return output, nil
 }
 
-func systemGoModCache() string {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// systemGoModCache is the module cache that go itself names, empty when it names none within ten seconds.
+func systemGoModCache(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out, err := util.RunCommand(ctx, "", "go", "env", "GOMODCACHE")
 	if err == nil {
