@@ -1,0 +1,2 @@
+type: changed
+title: The console takes the versions of its web tools from one shared set; the credits, needs and UI checks read pnpm catalog versions from the lockfile

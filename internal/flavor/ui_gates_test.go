@@ -110,6 +110,34 @@ func TestAuditUIGates_Negative_ThresholdAndDependencyPin(t *testing.T) {
 	}
 }
 
+// A pin that names a pnpm catalog counts as exact only when the lockfile gives it one version. The
+// lockfile lacks the entry of the peer, which pnpm allows and the gate does not read.
+func TestAuditUIGates_CatalogPin(t *testing.T) {
+	uiDir := writeBaseSvelteDir(t, `{"name":"ui","devDependencies":{"@axe-core/playwright":"catalog:shared"},"peerDependencies":{"vite":"catalog:shared"}}`)
+	renderUISpecFixture(t, uiDir)
+	writeMatrixFixture(t, uiDir, "{}", true)
+	manifest := &config.Manifest{UI: &config.UIPolicy{
+		InputLatencyMs:     100,
+		InputLatencySource: validUISourceFixture,
+		Routes:             []string{"/"},
+		ScreenMatrix:       "screen-matrix.json",
+	}}
+	if _, err := flavor.AuditUIGates(uiDir, manifest); err == nil || !strings.Contains(err.Error(), "there is no pnpm-lock.yaml") {
+		t.Fatalf("catalog pin without a lock err = %v, want the missing lock named", err)
+	}
+	for specifier, exact := range map[string]bool{"4.14.1": true, "^4.14.1": false} {
+		// Longer than a setting file may be: a lockfile has a bound of its own.
+		lock := "catalogs:\n  shared:\n    '@axe-core/playwright': {specifier: " + specifier + ", version: 4.14.1}\n" + strings.Repeat("#", 1<<20)
+		if err := os.WriteFile(filepath.Join(uiDir, "pnpm-lock.yaml"), []byte(lock), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := flavor.AuditUIGates(uiDir, manifest)
+		if exact && err != nil || !exact && (err == nil || !strings.Contains(err.Error(), "must be pinned to an exact version")) {
+			t.Fatalf("specifier %s: err = %v, want accepted %v", specifier, err, exact)
+		}
+	}
+}
+
 func TestValidateUISpecTexts_Negative(t *testing.T) {
 	if err := flavor.ValidateUIA11ySpecText("import AxeBuilder from '@axe-core/playwright';\nconst tags = ['wcag2a'];\n"); err == nil || !strings.Contains(err.Error(), "wcag22aa") {
 		t.Fatalf("ValidateUIA11ySpecText missing tags err = %v, want wcag22aa", err)

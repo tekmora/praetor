@@ -281,7 +281,7 @@ accessible polite live status, and authoritative server-confirmed settlement.
 			{/if}
 
 			{#each question.choices as c, i (c.id)}
-				{@const base = `${uid}-c${i}`}
+				{const base = $derived(`${uid}-c${i}`)}
 				<label class="choice">
 					<input
 						type="radio"
@@ -296,8 +296,9 @@ accessible polite live status, and authoritative server-confirmed settlement.
 					<span class="body">
 						<span class="name" id="{base}-l"><bdi>{c.label}</bdi></span>
 						{#if c.recommended}<span class="badge" id="{base}-r">Recommended</span>{/if}
-						{#if c.description}<span class="desc" id="{base}-d">{c.description}</span
-							>{/if}
+						{#if c.description}<span class="desc" id="{base}-d">
+								{c.description}
+							</span>{/if}
 					</span>
 				</label>
 			{/each}

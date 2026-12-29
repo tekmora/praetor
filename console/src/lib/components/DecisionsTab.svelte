@@ -83,8 +83,10 @@ status.json, oldest first, with who sent them and when.
 					type="button"
 					class="dismiss"
 					aria-describedby="{uid}-rejected"
-					onclick={() => questions.dismissRejection()}>Dismiss</button
+					onclick={() => questions.dismissRejection()}
 				>
+					Dismiss
+				</button>
 			</div>
 		{/if}
 		{#each questions?.notices ?? [] as n, i (n.id)}
@@ -97,8 +99,10 @@ status.json, oldest first, with who sent them and when.
 					type="button"
 					class="dismiss"
 					aria-describedby="{uid}-n{i}"
-					onclick={() => questions?.dismissNotice(n.id)}>Dismiss</button
+					onclick={() => questions?.dismissNotice(n.id)}
 				>
+					Dismiss
+				</button>
 			</div>
 		{/each}
 	</div>
@@ -182,9 +186,10 @@ status.json, oldest first, with who sent them and when.
 					<span class={`kind kind-${d.kind}`}>{d.kind}</span>
 					<code class="id">{d.id}</code>
 					<span class="from"><span class="label">From</span> {d.from ?? 'unknown'}</span>
-					<span class="at"
-						><span class="label">Sent</span> {d.at ? formatUtc(d.at) : 'unknown'}</span
-					>
+					<span class="at">
+						<span class="label">Sent</span>
+						{d.at ? formatUtc(d.at) : 'unknown'}
+					</span>
 				</li>
 			{:else}
 				<li class="none">{emptyLine}</li>

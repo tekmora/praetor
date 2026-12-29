@@ -14,6 +14,7 @@ import (
 
 	"github.com/cordanaLLM/praetor/internal/compiler"
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/nodemanifest"
 	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
 
@@ -248,6 +249,73 @@ func TestReadCreditPathTextsKeepsConsoleManifestCase(t *testing.T) {
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Fatalf("%s: err = %v; want %q", detail, err, want)
 		}
+	}
+}
+
+// Positive and negative: a console pin that names a pnpm catalog is compared at the version the
+// lockfile beside the manifest gives it, and a lock without that entry is refused.
+func TestCreditsReadConsoleCatalogPins(t *testing.T) {
+	lock := "catalogs:\n  shared:\n    '@sveltejs/kit': {specifier: 3.7.0, version: 3.7.0}\n"
+	for name, tc := range map[string]struct{ detail, lock, want string }{
+		"current claim": {"kit 3.7.0", lock, ""},
+		"stale claim":   {"kit 3.1.1", lock, "names @sveltejs/kit 3.1.1; console/package.json pins 3.7.0"},
+		"no lock":       {"kit 3.7.0", "", `no entry for @sveltejs/kit in catalog "shared"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			testsupport.InitGitRepoWithOrigin(t, root, "")
+			writeRepoFile(t, root, consoleManifestFile, `{"devDependencies":{"@sveltejs/kit":"catalog:shared"}}`)
+			if tc.lock != "" {
+				writeRepoFile(t, root, consoleLockFile, tc.lock)
+			}
+			credits := Credits{Entries: []CreditEntry{{
+				Name: "SvelteKit", Detail: tc.detail, Paths: []string{consoleManifestFile}, Packages: []string{"npm:@sveltejs/kit"},
+			}}}
+			_, manifests, err := readCreditPathTexts(t.Context(), root, credits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = checkConsoleCreditVersions(UpstreamCreditSources{Credits: credits, ManifestTexts: manifests})
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("err = %v; want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// Positive and negative: the console lockfile is read only for a manifest that names a catalog,
+// up to the bound of a lockfile, and one that cannot be read is an error.
+func TestAddConsoleLock(t *testing.T) {
+	const catalog = `{"devDependencies":{"@sveltejs/kit":"catalog:shared"}}`
+	const exact = `{"devDependencies":{"@sveltejs/kit":"3.7.0"}}`
+	long := strings.Repeat("#", 2<<20)
+	for name, tc := range map[string]struct {
+		manifest, lock, want string
+		wantErr              bool
+	}{
+		"catalog, long lock":        {catalog, long, long, false},
+		"catalog, lock too long":    {catalog, strings.Repeat("#", nodemanifest.MaxPnpmLockBytes+1), "", true},
+		"exact pins, lock too long": {exact, strings.Repeat("#", nodemanifest.MaxPnpmLockBytes+1), "", false},
+		"catalog, no lock":          {catalog, "", "", false},
+		"broken manifest":           {"{", long, "", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeRepoFile(t, root, consoleManifestFile, tc.manifest)
+			if tc.lock != "" {
+				writeRepoFile(t, root, consoleLockFile, tc.lock)
+			}
+			manifests := map[string]string{consoleManifestFile: tc.manifest}
+			err := addConsoleLock(root, manifests)
+			got, named := manifests[consoleLockFile]
+			if (err != nil) != tc.wantErr || got != tc.want || named != (tc.want != "") {
+				t.Fatalf("err = %v, lock of %d bytes, named %v; want error %v, %d bytes", err, len(got), named, tc.wantErr, len(tc.want))
+			}
+		})
+	}
+	manifests := map[string]string{}
+	if err := addConsoleLock(t.TempDir(), manifests); err != nil || len(manifests) != 0 {
+		t.Fatalf("no console manifest: err = %v, added %d texts; want none", err, len(manifests))
 	}
 }
 

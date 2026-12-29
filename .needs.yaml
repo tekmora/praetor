@@ -125,7 +125,7 @@ dependencies:
       status: gap
       notes: YAML parser and serializer (maintained continuation of gopkg.in/yaml.v3)
     - package: '@axe-core/playwright'
-      version: 4.14.0
+      version: 4.14.1
       language: typescript
       ecosystem: npm
       capability: ui.external.axe_core_playwright
@@ -139,28 +139,28 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: '@playwright/test'
-      version: 1.64.1
+      version: 1.66.1
       language: typescript
       ecosystem: npm
       capability: ui.external.playwright_test
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: '@sveltejs/adapter-static'
-      version: 4.0.1
+      version: 4.0.2
       language: typescript
       ecosystem: npm
       capability: ui.external.sveltejs_adapter_static
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: '@sveltejs/kit'
-      version: 3.1.1
+      version: 3.7.0
       language: typescript
       ecosystem: npm
       capability: ui.framework
       status: gap
       notes: SvelteKit application framework
     - package: '@sveltejs/vite-plugin-svelte'
-      version: 7.3.1
+      version: 7.4.0
       language: typescript
       ecosystem: npm
       capability: ui.external.sveltejs_vite_plugin_svelte
@@ -195,7 +195,7 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: '@types/node'
-      version: 26.6.6
+      version: 26.6.12
       language: typescript
       ecosystem: npm
       capability: ui.external.types_node
@@ -209,21 +209,21 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: axe-core
-      version: 4.14.0
+      version: 4.14.1
       language: typescript
       ecosystem: npm
       capability: ui.external.axe_core
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: eslint
-      version: 10.13.0
+      version: 10.17.0
       language: typescript
       ecosystem: npm
       capability: ui.external.eslint
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: eslint-plugin-svelte
-      version: 3.23.1
+      version: 3.24.1
       language: typescript
       ecosystem: npm
       capability: ui.external.eslint_plugin_svelte
@@ -237,35 +237,35 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: jsdom
-      version: 30.1.3
+      version: 31.3.0
       language: typescript
       ecosystem: npm
       capability: ui.external.jsdom
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: prettier
-      version: 3.9.10
+      version: 3.10.3
       language: typescript
       ecosystem: npm
       capability: ui.external.prettier
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: prettier-plugin-svelte
-      version: 4.1.1
+      version: 4.2.0
       language: typescript
       ecosystem: npm
       capability: ui.external.prettier_plugin_svelte
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: svelte
-      version: 5.57.3
+      version: 5.63.0
       language: typescript
       ecosystem: npm
       capability: ui.framework
       status: gap
       notes: Core Svelte reactive UI framework
     - package: svelte-check
-      version: 4.7.7
+      version: 4.8.2
       language: typescript
       ecosystem: npm
       capability: ui.external.svelte_check
@@ -293,14 +293,14 @@ dependencies:
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: vite
-      version: 8.4.4
+      version: 8.4.5
       language: typescript
       ecosystem: npm
       capability: ui.external.vite
       status: gap
       notes: External npm dependency requiring a target framework adapter or evaluation
     - package: vitest
-      version: 5.0.5
+      version: 5.1.2
       language: typescript
       ecosystem: npm
       capability: ui.external.vitest
@@ -711,4 +711,4 @@ readiness:
     total_third_party_deps: 85
     covered_deps: 0
     gap_deps: 85
-updated_at: 2026-12-21T17:32:39.216902414Z
+updated_at: 2026-12-28T23:18:21.869419484Z

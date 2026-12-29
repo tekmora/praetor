@@ -1,6 +1,17 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
 # SPDX-License-Identifier: EUPL-1.2
 
+# One version set for the web tools our repositories share (Svelte, Vite, Vitest, ESLint and
+# others). package.json names it as `catalog:sveltesentio`; one version number here moves all.
+configDependencies:
+  '@sveltesentio/versions': 0.1.0
+include:
+  '@sveltesentio/versions':
+    - catalogs.sveltesentio
+# pnpm holds back releases younger than a day. Our own web packages passed their own gates and need
+# no wait; without this line the lockfile step of a set update fails on its first day.
+minimumReleaseAgeExclude:
+  - '@sveltesentio/*'
 # pnpm 11+ reads these settings only from pnpm-workspace.yaml.
 saveExact: true
 engineStrict: true

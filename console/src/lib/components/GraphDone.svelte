@@ -32,13 +32,15 @@ Recent completions in producer order, with local times, and daily counts by UTC 
 	<h2 id="done-trend-h">Done over 14 days (UTC)</h2>
 	<ol class="trend" aria-label="Done per UTC day">
 		{#each trend as day (day.day)}
-			{@const hasClosed = day.closed !== undefined}
-			{@const label = hasClosed
-				? `+${day.closed} / -${day.reopened ?? 0} = ${day.done}`
-				: `${day.done} done`}
-			<li class:negative={day.done < 0} aria-label={label}>
+			{const hasClosed = $derived(day.closed !== undefined)}
+			{const label = $derived(
+				hasClosed
+					? `+${day.closed} / -${day.reopened ?? 0} = ${day.done}`
+					: `${day.done} done`
+			)}
+			<li class={{ negative: day.done < 0 }} aria-label={label}>
 				<time datetime={day.day}>{day.day}</time>
-				<span class:negative={day.done < 0} aria-label={label}>{label}</span>
+				<span class={{ negative: day.done < 0 }} aria-label={label}>{label}</span>
 			</li>
 		{/each}
 	</ol>

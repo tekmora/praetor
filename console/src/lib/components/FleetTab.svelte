@@ -33,8 +33,8 @@ Agent sessions (repository, state, idle minutes, memory, latest line) and the ho
 				{#each keyed(slot.data.holds, (x) => x.id) as { key, item: h } (key)}
 					<li>
 						<code>{h.id}</code>{#if h.since}<span class="label">
-								since {formatUtc(h.since)}</span
-							>{/if}
+								since {formatUtc(h.since)}
+							</span>{/if}
 					</li>
 				{/each}
 			</ul>
@@ -51,10 +51,10 @@ Agent sessions (repository, state, idle minutes, memory, latest line) and the ho
 						{s.state}
 					</span>
 					<span class="num"><span class="label">Idle</span> {s.idle_min ?? '–'} min</span>
-					<span class="num"
-						><span class="label">Memory</span>
-						{s.gb === undefined ? '–' : `${s.gb.toFixed(1)} GB`}</span
-					>
+					<span class="num">
+						<span class="label">Memory</span>
+						{s.gb === undefined ? '–' : `${s.gb.toFixed(1)} GB`}
+					</span>
 					<span class="latest">{s.latest ?? 'No output yet'}</span>
 				</li>
 			{:else}

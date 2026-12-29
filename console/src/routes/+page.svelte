@@ -164,8 +164,10 @@
 				type="button"
 				class="palette-btn"
 				aria-disabled={refreshing ? 'true' : undefined}
-				onclick={() => void refreshNow()}>Refresh</button
+				onclick={() => void refreshNow()}
 			>
+				Refresh
+			</button>
 			<button
 				type="button"
 				class="palette-btn"
@@ -189,8 +191,9 @@
 	</div>
 	{#if app.signinRequired}
 		<p class="signin" role="alert" aria-label="Sign-in required">
-			Signed out: <a href={location.href.split('#')[0]} data-sveltekit-reload>sign in again</a
-			>
+			Signed out: <a href={location.href.split('#')[0]} data-sveltekit-reload>
+				sign in again
+			</a>
 		</p>
 	{/if}
 	<nav aria-label="Sections">

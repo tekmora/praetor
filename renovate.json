@@ -40,7 +40,15 @@
       "/^templates/.+\\.yml\\.tmpl$/"
     ]
   },
+  "postUpdateOptions": ["pnpmDedupe"],
   "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The shared web version set of the console: configDependencies in console/pnpm-workspace.yaml, which the npm manager does not read. console/package.json names its versions as catalog:sveltesentio, so Renovate proposes one update for the set instead of one per package. The pnpmDedupe option writes the new set into console/pnpm-lock.yaml: Renovate runs no pnpm install for a pin its npm manager does not read. The set also decides the TypeScript major, which the console's linters limit.",
+      "managerFilePatterns": ["/^console/pnpm-workspace\\.yaml$/"],
+      "matchStrings": ["'(?<depName>@sveltesentio/versions)': (?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\\n"],
+      "datasourceTemplate": "npm"
+    },
     {
       "customType": "regex",
       "description": "REUSE gate action: ReuseActionVersion and ReuseActionCommit in internal/supplychain/reuse_lint.go. Renovate looks up fsfe/reuse-action tags, keeping the version and full commit SHA synchronized.",
@@ -287,12 +295,6 @@
       "matchFileNames": ["internal/clientschema/upstream/manifest.json"],
       "matchDepNames": ["modelcontextprotocol/modelcontextprotocol"],
       "allowedVersions": "/^2025-11-25$/"
-    },
-    {
-      "description": "Hold TypeScript 7 in console until its linters support it: typescript-eslint 8.72.0 peers typescript <6.1.0 and svelte-check 4.7.7 peers ^5 || ^6 (measured 2026-10-25); TypeScript 7.0.2 broke console lint and check on main.",
-      "matchFileNames": ["console/package.json"],
-      "matchPackageNames": ["typescript"],
-      "allowedVersions": "<7.0.0"
     },
     {
       "description": "Shared workflow pins of the engine: a commit of a branch carries no release date, so the preset's three-day minimum release age would hold the update for ever. A branch of their own, because the Compliance job of the bot's pull request and the takeover pull request stay red until someone has read the raised workflow files.",
