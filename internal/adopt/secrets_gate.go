@@ -151,6 +151,7 @@ var priorSecretsGateDigests = map[string]map[string]string{
 	secretsassets.Directory + "/" + secretsassets.RulesGenFile:    {"0d2994613070c2766a7a3acfb3a8a6a1cf9942a345c27c25af13589fb0950870": "earlier holder spelling"},
 }
 
+// scaffoldSecretsGateAssets installs the current program and refreshes recognized earlier files.
 func (s *adoptSession) scaffoldSecretsGateAssets(ctx context.Context) error {
 	for _, rel := range secretsGatePaths() {
 		data, err := secretsassets.Read(strings.TrimPrefix(rel, secretsassets.Directory+"/"))
