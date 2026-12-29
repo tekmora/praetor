@@ -8,8 +8,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cordanaLLM/praetor/internal/adopt"
+	"github.com/cordanaLLM/praetor/internal/secretscan"
 )
 
 // resolvedFlags is the limits a run with the given --verification-max-* values walks under in a
@@ -144,5 +146,17 @@ func TestRegisterVerificationLimitFlags_NamesMatchAdopt(t *testing.T) {
 	got := limitFlags.limits()
 	if got == nil || got.MaxEntries != 10 || got.MaxFiles != 11 || got.MaxDepth != 12 {
 		t.Fatalf("parsed flags = %+v; want entries 10, files 11, depth 12", got)
+	}
+}
+
+// TestAdoptTimeoutCoversScan (Order: engine-adopt-windsurf-cap-vmafx-20261229): the scan of a full history may use its own bound and
+// leaves the other steps their time. Under a run bound of two minutes the scan of a long history was stopped.
+func TestAdoptTimeoutCoversScan(t *testing.T) {
+	started := time.Now()
+	ctx, cancel := adoptContext()
+	defer cancel()
+	ends, bounded := ctx.Deadline()
+	if rest := ends.Sub(started) - secretscan.ScanTimeout; !bounded || rest < 2*time.Minute || rest > 3*time.Minute {
+		t.Fatalf("an adoption run has %v beside a scan of %v, want 2m", rest, secretscan.ScanTimeout)
 	}
 }
