@@ -9,6 +9,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +109,71 @@ func TestPythonInterpreterSkipsWithoutAnInterpreterOnPath(t *testing.T) {
 	})
 	if !skipped {
 		t.Error("an empty PATH did not skip the test")
+	}
+}
+
+// pythonLauncher stands in for a version manager's python3: it runs the interpreter named by
+// PRAETOR_TEST_REAL_PYTHON and fails without that variable, as a launcher does in an
+// environment that lacks its settings.
+const pythonLauncher = `package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+)
+
+func main() {
+	real := os.Getenv("PRAETOR_TEST_REAL_PYTHON")
+	if real == "" {
+		fmt.Fprintln(os.Stderr, "launcher: no interpreter is configured")
+		os.Exit(1)
+	}
+	cmd := exec.Command(real, os.Args[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		os.Exit(1)
+	}
+}
+`
+
+// TestPythonInterpreterLooksThroughALauncher puts a launcher first on PATH: the interpreter
+// returned is the one the launcher runs, and it still starts once the launcher's variable is
+// gone, where the launcher itself fails.
+func TestPythonInterpreterLooksThroughALauncher(t *testing.T) {
+	interpreter := PythonInterpreter(t)
+	dir := t.TempDir()
+	launcher := BuildExecutable(t, dir, "python3", pythonLauncher)
+	t.Setenv("PRAETOR_TEST_REAL_PYTHON", interpreter)
+	t.Setenv("PATH", dir)
+	var got string
+	t.Run("lookup", func(t *testing.T) { got = PythonInterpreter(t) })
+	if got == "" {
+		// A skip here would pass as "ok": the interpreter found first needed more than its path.
+		t.Fatalf("no interpreter found behind the launcher; %s does not start with a narrowed PATH", interpreter)
+	}
+	if strings.EqualFold(got, launcher) {
+		t.Fatalf("got the launcher %s, want the interpreter it runs", got)
+	}
+	t.Setenv("PRAETOR_TEST_REAL_PYTHON", "")
+	if _, err := PythonExecutable(t.Context(), launcher); err == nil {
+		t.Error("the launcher started without its variable, so the case proves nothing")
+	}
+	if _, err := PythonExecutable(t.Context(), got); err != nil {
+		t.Errorf("the interpreter needs the launcher's environment: %v", err)
+	}
+}
+
+// TestPythonExecutableRefusesAProgramThatNamesNoInterpreter: a program that exits 0 without
+// printing an absolute path is not taken for an interpreter.
+func TestPythonExecutableRefusesAProgramThatNamesNoInterpreter(t *testing.T) {
+	for name, source := range map[string]string{
+		"silent":   "package main\n\nfunc main() {}\n",
+		"relative": "package main\n\nimport \"os\"\n\nfunc main() { os.Stdout.WriteString(\"python3\") }\n",
+	} {
+		stub := BuildExecutable(t, t.TempDir(), "python3", source)
+		if got, err := PythonExecutable(t.Context(), stub); err == nil {
+			t.Errorf("%s: %q passed as an interpreter", name, got)
+		}
 	}
 }
