@@ -272,7 +272,7 @@ func TestStopReviewDeferralNoticeSurvivesMerge(t *testing.T) {
 func TestStopReviewDeferralCacheRejected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "praetor-stop-reviews.json")
 	now := time.Now()
-	cache := stopReviewCache{Repository: "example/widget", Head: "same-head", CheckedAt: now,
+	cache := stopReviewCache{Repository: "example/widget", Account: fixtureStopReviewAccount, Head: "same-head", CheckedAt: now,
 		Verdict: Verdict{Outcome: Allow, Notice: "review inventory deferred: graphql 0 of 100, reset 00:00"}}
 	writeStopReviewCache(t, path, cache)
 	if _, hit := loadStopReviewCache(t.Context(), path, cache.Repository, cache.Account, cache.Head, now); hit {

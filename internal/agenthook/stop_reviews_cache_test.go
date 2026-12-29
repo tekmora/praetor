@@ -64,6 +64,15 @@ func TestStopReviewCacheKeyAndTTL(t *testing.T) {
 // writeStopReviewCache serializes and atomically writes a test stopReviewCache entry to disk.
 func writeStopReviewCache(t *testing.T, path string, cache stopReviewCache) {
 	t.Helper()
+	if cache.Account == "" {
+		cache.Account = fixtureStopReviewAccount
+	}
+	writeStopReviewRecord(t, path, cache)
+}
+
+// writeStopReviewRecord stores a complete verdict with the account as given, also with none.
+func writeStopReviewRecord(t *testing.T, path string, cache stopReviewCache) {
+	t.Helper()
 	cache.Complete = true
 	data, err := json.Marshal(cache)
 	if err != nil {

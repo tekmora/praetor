@@ -25,6 +25,9 @@ func signInStopReviewAccount(t *testing.T, hosts string) string {
 	return dir
 }
 
+// fixtureStopReviewAccount is the account that TestMain signs gh in with for every test of the package.
+const fixtureStopReviewAccount = "user:fixture"
+
 const secondAccountHosts = "github.com:\n    users:\n        first:\n        second:\n    user: second\nghe.example.com:\n    user: elsewhere\n"
 
 // TestReadStopReviewAccount names the account as gh picks it: a token of the environment, then the signed-in user.
@@ -120,6 +123,7 @@ func TestStopReviewOtherAccount(t *testing.T) {
 		{"other account", "user:first", secondAccountHosts, false},
 		{"stored without an account", "", secondAccountHosts, false},
 		{"unread account", stopReviewAccountUnread, "github.com: [", false},
+		{"stored without an account while gh is signed out", "", "", false},
 	} {
 		for _, outcome := range []Outcome{Allow, Deny} {
 			t.Run(fmt.Sprintf("%s/deny=%t", tc.name, outcome == Deny), func(t *testing.T) {
@@ -139,7 +143,7 @@ func checkStopReviewAccount(t *testing.T, account string, outcome Outcome, decid
 	if outcome == Deny {
 		stored.Verdict.Reason = thread
 	}
-	writeStopReviewCache(t, path, stored)
+	writeStopReviewRecord(t, path, stored)
 	if got := evaluateStopReviewThreads(t.Context(), root); !decides {
 		assertStopReviewDeferred(t, got)
 	} else if got.Outcome != outcome || !strings.Contains(got.Notice, "newest completed read") {
@@ -148,7 +152,7 @@ func checkStopReviewAccount(t *testing.T, account string, outcome Outcome, decid
 	live := Verdict{Outcome: Skip, Reason: "live failure"}
 	owner := stopReviewOwner{repository: "example/widget", head: "same-head", account: readStopReviewAccount("elsewhere")}
 	stored.CheckedAt = *now
-	writeStopReviewCache(t, path, stored)
+	writeStopReviewRecord(t, path, stored)
 	if got := stopReviewFallback(t.Context(), path, owner, *now, live, os.ErrDeadlineExceeded); (got.Outcome != Skip) != decides {
 		t.Fatalf("fallback after a failed read: %+v", got)
 	}
@@ -173,11 +177,11 @@ func TestStopReviewAccountPublished(t *testing.T) {
 	}
 }
 
-// TestStopReviewAccountKeepsRecord leaves the record of another account alone when the account that stops cannot be read or
-// changes while the read runs: no later stop could use what would replace it.
+// TestStopReviewAccountKeepsRecord leaves the record of another account alone when the account that stops cannot be read,
+// is none or changes while the read runs: no later stop could use what would replace it.
 func TestStopReviewAccountKeepsRecord(t *testing.T) {
 	for name, hosts := range map[string][2]string{
-		"unread": {"github.com: [", "github.com: ["}, "switched during the read": {secondAccountHosts, "github.com:\n    user: third\n"},
+		"signed out": {"", ""}, "unread": {"github.com: [", "github.com: ["}, "switched during the read": {secondAccountHosts, "github.com:\n    user: third\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := signInStopReviewAccount(t, hosts[0])

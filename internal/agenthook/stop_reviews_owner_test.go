@@ -200,10 +200,11 @@ func TestStopReviewOwner_Boundary_FallbackNeedsItsBranches(t *testing.T) {
 	_, root, passed := foreignStopFallback(t)
 	path, live := filepath.Join(root, "praetor-stop-reviews.json"), Verdict{Outcome: Deny, Reason: "live"}
 	owner := readStopReviewOwner(t.Context(), root, "example/widget", "fixture-head")
+	owner.account = fixtureStopReviewAccount
 	if verdict := stopReviewFallback(t.Context(), path, owner, stopReviewNow(), live, context.DeadlineExceeded); !passed(verdict, 0, 0) {
 		t.Errorf("fallback without a live inventory: %+v", verdict)
 	}
-	unread := stopReviewOwner{repository: "example/widget", head: "fixture-head", err: context.Canceled}
+	unread := stopReviewOwner{repository: "example/widget", account: fixtureStopReviewAccount, head: "fixture-head", err: context.Canceled}
 	if unread.mark() != "" || (stopReviewOwner{}).mark() == "" {
 		t.Error("unread branches count like no branches")
 	}

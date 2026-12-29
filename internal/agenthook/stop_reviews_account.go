@@ -16,7 +16,8 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// stopReviewAccountUnread marks an account whose name could not be read. It equals no account, itself included.
+// stopReviewAccountUnread marks an account whose name could not be read. It equals no account, itself included, and
+// neither does the empty name of a gh that is not signed in to github.com (sameStopReviewAccount).
 const stopReviewAccountUnread = "unread"
 
 // ghDefaultHost is the host gh asks when nothing names another.
@@ -108,7 +109,8 @@ func ghConfigDir() (string, error) {
 	return filepath.Join(home, ".config", "gh"), err
 }
 
-// sameStopReviewAccount reports that a stored verdict judged the pull requests of the account that stops now.
+// sameStopReviewAccount reports that a stored verdict judged the pull requests of the account that stops now. An empty name
+// matches nothing, itself included: a record of an older engine holds none, and gh may since have signed out.
 func sameStopReviewAccount(stored, current string) bool {
-	return stored == current && current != stopReviewAccountUnread
+	return stored == current && current != "" && current != stopReviewAccountUnread
 }

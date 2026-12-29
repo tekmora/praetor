@@ -252,7 +252,7 @@ func TestStopReviewDeferralRecord(t *testing.T) {
 			writeStopReviewCache(t, path, completed)
 			result := stopReviewResult{verdict: Verdict{Outcome: Allow, Notice: "review inventory deferred: planted"},
 				read: stopReviewReadResult{class: reviewPaced, err: errors.New("planted pacing")}}
-			got := settlePacedStopReview(t.Context(), path, stopReviewOwner{repository: "example/widget"}, fixedClock(now), result)
+			got := settlePacedStopReview(t.Context(), path, stopReviewOwner{repository: "example/widget", account: fixtureStopReviewAccount}, fixedClock(now), result)
 			cache := storedStopReviewCache(t, path)
 			if got.Outcome != tc.outcome || !cache.DeferredSince.Equal(tc.want) || cache.Repository != "example/widget" {
 				t.Fatalf("verdict=%+v cache=%+v want since %s", got, cache, tc.want)
@@ -269,7 +269,7 @@ func TestStopReviewDeferralRecord(t *testing.T) {
 func TestStopReviewDeferralFindsCompletedRead(t *testing.T) {
 	const known = "Own pull request example/widget#7: main.go:9 by review-bot"
 	now := time.Date(2026, 11, 12, 18, 0, 0, 0, time.UTC)
-	owner := stopReviewOwner{repository: "example/widget", head: "same-head", branches: map[string]bool{"fix/own": true}}
+	owner := stopReviewOwner{repository: "example/widget", account: fixtureStopReviewAccount, head: "same-head", branches: map[string]bool{"fix/own": true}}
 	for _, tc := range []struct {
 		name    string
 		cache   stopReviewCache
@@ -446,7 +446,7 @@ func TestStopReviewParallelFirstDeferral(t *testing.T) {
 			group.Go(func() {
 				<-gate
 				at := now.Add(-time.Duration(i) * time.Millisecond)
-				verdicts[i] = settlePacedStopReview(t.Context(), path, stopReviewOwner{repository: "example/widget"}, fixedClock(at), result)
+				verdicts[i] = settlePacedStopReview(t.Context(), path, stopReviewOwner{repository: "example/widget", account: fixtureStopReviewAccount}, fixedClock(at), result)
 			})
 		}
 		close(gate)
@@ -484,8 +484,8 @@ func writeBehindRecord(t *testing.T, count int, write func(path string, n int)) 
 // the read of the record and the write, up to the bound of tries; a newer completed read stays.
 func TestStopReviewCompletedReadOutlastsDeferral(t *testing.T) {
 	now := time.Date(2026, 11, 12, 18, 0, 0, 0, time.UTC)
-	owner := stopReviewOwner{repository: "example/widget"}
-	deny := stopReviewCache{Complete: true, Repository: owner.repository, CheckedAt: now, Verdict: Verdict{Outcome: Deny, Reason: "main.go:9 by review-bot"}}
+	owner := stopReviewOwner{repository: "example/widget", account: fixtureStopReviewAccount}
+	deny := stopReviewCache{Complete: true, Repository: owner.repository, Account: owner.account, CheckedAt: now, Verdict: Verdict{Outcome: Deny, Reason: "main.go:9 by review-bot"}}
 	for _, tc := range []struct {
 		name   string
 		races  int
@@ -520,7 +520,7 @@ func TestStopReviewCompletedReadOutlastsDeferral(t *testing.T) {
 // a parallel stop checked and stored it meanwhile. A time that is still ahead of the clock decides nothing.
 func TestStopReviewDeferralReadsTheClockAfterTheRecord(t *testing.T) {
 	start := time.Date(2026, 11, 12, 18, 0, 0, 0, time.UTC)
-	owner := stopReviewOwner{repository: "example/widget"}
+	owner := stopReviewOwner{repository: "example/widget", account: fixtureStopReviewAccount}
 	result := stopReviewResult{verdict: Verdict{Outcome: Allow, Notice: "review inventory deferred: planted"},
 		read: stopReviewReadResult{class: reviewPaced, err: errors.New("planted pacing")}}
 	for _, tc := range []struct {
