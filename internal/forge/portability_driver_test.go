@@ -22,9 +22,9 @@ func TestPortability_WorkflowDriver(t *testing.T) {
 	}
 	for _, name := range []string{"harness", "windows-shard"} {
 		job := spec.Jobs[name]
-		loader, ok := findJobStep(job, "Stage Workflow Test Driver")
-		checkout, found := findJobStep(job, "Checkout Source Code")
-		if !ok || !found || loader.RunLine >= checkout.UsesLine || checkout.With["persist-credentials"] != false ||
+		i, j := driverStepIndices(t, job)
+		loader, checkout := job.Steps[i], job.Steps[j]
+		if i >= j || checkout.With["persist-credentials"] != false ||
 			checkout.With["ref"] != "${{ github.event.pull_request.head.sha || github.sha }}" {
 			t.Fatalf("%s needs the workflow driver before a credential-free topic checkout", name)
 		}
@@ -33,7 +33,20 @@ func TestPortability_WorkflowDriver(t *testing.T) {
 			t.Fatalf("%s must use the staged driver", name)
 		}
 		replayDriverFetch(t, loader.Run)
+		// Moving an alias leaves its reported source line at the anchor.
+		job.Steps[i], job.Steps[j] = job.Steps[j], job.Steps[i]
+		if moved, source := driverStepIndices(t, job); moved < source {
+			t.Errorf("%s accepted a loader moved after checkout", name)
+		}
 	}
+}
+
+// driverStepIndices returns the execution positions of the loader and checkout.
+func driverStepIndices(t *testing.T, job workflowJob) (int, int) {
+	t.Helper()
+	loader := mustStepIndex(t, job, func(s workflowStep) bool { return s.Name == "Stage Workflow Test Driver" })
+	checkout := mustStepIndex(t, job, func(s workflowStep) bool { return s.Name == "Checkout Source Code" })
+	return loader, checkout
 }
 
 // replayDriverFetch checks that only a complete, nonempty workflow driver runs.

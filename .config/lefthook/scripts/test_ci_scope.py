@@ -285,7 +285,9 @@ GO_STUB = r"""go() {
     BASH, "no bash on PATH: the workflow's bash steps cannot be replayed on this host"
 )
 class WorkflowCommandsTests(unittest.TestCase):
-    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/portability.yml"
+    github = Path(__file__).resolve().parents[3] / ".github"
+    workflow = github / "workflows/portability.yml"
+    driver = github / "scripts/portability_isolated.sh"
 
     def step_section(self, name):
         workflow_header, jobs = self.workflow.read_text(encoding="utf-8").split(
@@ -379,6 +381,12 @@ class WorkflowCommandsTests(unittest.TestCase):
         env=None,
     ):
         root = Path(temp)
+        if step == "Test Every Package":
+            # The runner stages this file outside the topic checkout.
+            shutil.copyfile(
+                self.driver,
+                root / "portability_isolated.sh",
+            )
         # LF like ci_scope.py writes it: text mode writes CRLF on Windows, and bash `read -r`
         # would keep the carriage return in each package name.
         (root / "portability-packages.txt").write_text(
