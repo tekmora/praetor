@@ -79,32 +79,32 @@ func sharesOneLock(root string) (bool, error) {
 
 // workspaceRoot returns the nearest directory from packageDir upward that holds
 // pnpm-workspace.yaml, which is how pnpm finds the workspace of a member, or "" when there is
-// none. The climb ends at the root of the Git repository: a file above the repository is not the
-// repository's. A tree without .git, such as a source archive, has no such end.
+// none. The climb ends at the root of the Git repository, because a file above it is not the
+// repository's, and at the root of the file system for a tree without .git. More directories
+// than maxWorkspaceDepth are an error: the workspace may be above them.
 func workspaceRoot(packageDir string) (string, error) {
-	dir, err := filepath.Abs(packageDir)
+	start, err := filepath.Abs(packageDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve %q: %w", packageDir, err)
 	}
-	found := ""
+	dir := start
 	for range maxWorkspaceDepth {
-		isRoot, err := entryExists(filepath.Join(dir, pnpmWorkspaceFile))
-		if err != nil {
+		if isRoot, err := entryExists(filepath.Join(dir, pnpmWorkspaceFile)); err != nil {
 			return "", err
-		}
-		if isRoot && found == "" {
-			found = dir
+		} else if isRoot {
+			return dir, nil
 		}
 		isRepository, err := entryExists(filepath.Join(dir, ".git"))
 		if err != nil {
 			return "", err
 		}
-		if isRepository {
-			return found, nil
+		parent := filepath.Dir(dir)
+		if isRepository || parent == dir {
+			return "", nil
 		}
-		dir = filepath.Dir(dir)
+		dir = parent
 	}
-	return found, nil
+	return "", fmt.Errorf("find %s of %q: no end within %d directories", pnpmWorkspaceFile, start, maxWorkspaceDepth)
 }
 
 // entryExists reports whether path names a directory entry. It does not follow a link, so a

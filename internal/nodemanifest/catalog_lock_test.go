@@ -48,6 +48,7 @@ func TestReadPnpmLockFindsTheLockOfThePackage(t *testing.T) {
 		"nearest workspace":                 {[]string{"repo/apps/pnpm-lock.yaml", "repo/apps/pnpm-workspace.yaml", shared, workspace, git}, "repo/apps/pnpm-lock.yaml"},
 		"nearest workspace has none":        {[]string{"repo/apps/pnpm-workspace.yaml", shared, workspace, git}, ""},
 		"lock above without a workspace":    {[]string{shared, git}, ""},
+		"workspace above a linked worktree": {[]string{"pnpm-lock.yaml", "pnpm-workspace.yaml", "repo/.git#gitdir: elsewhere"}, ""},
 		"workspace above the repository":    {[]string{"pnpm-lock.yaml", "pnpm-workspace.yaml", git}, ""},
 		"workspace outside of a repository": {[]string{shared, workspace}, shared},
 		"no lock":                           {[]string{workspace, git}, ""},
@@ -67,6 +68,35 @@ func TestReadPnpmLockFindsTheLockOfThePackage(t *testing.T) {
 				t.Fatalf("lock = %q, exists = %v, err = %v; want %q", lock, exists, err, tc.want)
 			}
 		})
+	}
+}
+
+// Boundary: the search reads maxWorkspaceDepth directories and says so when it needs more.
+func TestWorkspaceRootStopsAtItsBound(t *testing.T) {
+	root, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLockFixture(t, root, pnpmWorkspaceFile, "")
+	last := filepath.Join(root, strings.Repeat("d/", maxWorkspaceDepth-1))
+	if got, err := workspaceRoot(last); err != nil || got != root {
+		t.Fatalf("workspaceRoot = %q, %v; want %q", got, err, root)
+	}
+	if got, err := workspaceRoot(filepath.Join(last, "d")); err == nil || got != "" {
+		t.Fatalf("workspaceRoot = %q, %v; want an error", got, err)
+	}
+}
+
+// Boundary: without a workspace and a repository the search ends at the root of the file system.
+func TestWorkspaceRootEndsAtTheFileSystemRoot(t *testing.T) {
+	root := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
+	for _, name := range []string{pnpmWorkspaceFile, ".git"} {
+		if present, err := entryExists(filepath.Join(root, name)); err != nil || present {
+			t.Skipf("%s in %s: present %v, %v", name, root, present, err)
+		}
+	}
+	if got, err := workspaceRoot(root); err != nil || got != "" {
+		t.Fatalf("workspaceRoot = %q, %v; want no workspace", got, err)
 	}
 }
 
