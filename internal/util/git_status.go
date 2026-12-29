@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,6 +82,23 @@ func RunGitTreeProbe(ctx context.Context, dir string, maxBytes int, timeout time
 	argv = append(argv, "-c", gitProbeAutocrlf)
 	argv = append(argv, args...)
 	return RunGitProbeWithin(ctx, dir, maxBytes, timeout, argv...)
+}
+
+// StreamGitTreeProbe runs the inspection RunGitTreeProbe runs and copies its output to stdout as
+// it arrives, for output that grows with the change set: timeout bounds it, no size does. It
+// returns git's own diagnostic beside the error.
+func StreamGitTreeProbe(ctx context.Context, dir string, stdout io.Writer, timeout time.Duration, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		return nil, fmt.Errorf("git probe bound must be positive, got %v", timeout)
+	}
+	probeCtx, err := WithGitProbeEnvironment(ctx)
+	if err != nil {
+		return nil, err
+	}
+	probeCtx, cancel := context.WithTimeout(probeCtx, timeout)
+	defer cancel()
+	argv := append([]string{"-c", gitProbeAutocrlf}, args...)
+	return RunCommandStream(probeCtx, dir, "git", nil, stdout, MaxCommandOutputBytes, GitProbeArgs(argv...)...)
 }
 
 // gitFilterQuery is what RefuseGitStatusFilters asks: which keys define a driver, and of which view of the
