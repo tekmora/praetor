@@ -23,6 +23,12 @@ from checkpoint_base import (
     _unmoved,
 )
 
+try:
+    import ctypes
+except ModuleNotFoundError:
+    # Minimal Python lacks ctypes. Only Windows reads a command line through it.
+    ctypes = None
+
 
 def _public(path):
     """Report whether a path belongs to the public checkpoint batch."""
@@ -213,6 +219,11 @@ def _worktree_base_ahead(path, cfg, budget):
 
 GATE_SCRATCH_RE = re.compile(r"gate-([1-9][0-9]{0,9})-[0-9]{1,20}")
 MAX_GATE_CMDLINE = 16 * 1024
+# The command's two names: a gate started with `go run ./cmd/standardsctl` has the second.
+GATE_PROGRAMS = ("praetorctl", "standardsctl")
+# OpenProcess access right and NtQueryInformationProcess class for reading a command line.
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_COMMAND_LINE = 60
 
 
 def _gate_scratch_pid(resolved, worktree_paths=None):
@@ -231,20 +242,75 @@ def _gate_scratch_pid(resolved, worktree_paths=None):
     return None
 
 
-def _live_gate_pid(pid):
-    """Require bounded /proc command identity; a reused or unreadable PID fails closed."""
+def _proc_argv(pid):
+    """Read a process's arguments from /proc; none when unreadable or over the bound."""
     try:
         with Path(f"/proc/{pid}/cmdline").open("rb") as stream:
             raw = stream.read(MAX_GATE_CMDLINE + 1)
     except OSError:
-        return False
+        return []
     if not raw or len(raw) > MAX_GATE_CMDLINE:
-        return False
-    argv = raw.rstrip(b"\0").split(b"\0")
+        return []
+    return [os.fsdecode(word) for word in raw.rstrip(b"\0").split(b"\0")]
+
+
+def _windows_command_line(pid):
+    """Read a process's command line from Windows, which has no /proc; empty when unreadable."""
+    if ctypes is None:
+        return ""
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    query = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+    query.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+    )
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        # A UNICODE_STRING, whose first field is the text's length in bytes, then the text.
+        header = 2 * ctypes.sizeof(ctypes.c_void_p)
+        answer = ctypes.create_string_buffer(header + MAX_GATE_CMDLINE)
+        if query(handle, PROCESS_COMMAND_LINE, answer, len(answer), None) != 0:
+            return ""
+    finally:
+        kernel32.CloseHandle(handle)
+    end = header + int.from_bytes(answer.raw[:2], "little")
+    return answer.raw[header:end].decode("utf-16-le", "replace")
+
+
+def _windows_argv(pid):
+    """Split a process's command line as Windows itself does."""
+    line = _windows_command_line(pid)
+    if not line:
+        return []
+    split = ctypes.WinDLL("shell32").CommandLineToArgvW
+    split.argtypes = (ctypes.c_wchar_p, ctypes.c_void_p)
+    split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int()
+    words = split(line, ctypes.byref(count))
+    if not words:
+        return []
+    try:
+        return words[: count.value]
+    finally:
+        free = ctypes.WinDLL("kernel32").LocalFree
+        free.argtypes = (ctypes.c_void_p,)
+        free(words)
+
+
+def _live_gate_pid(pid):
+    """Require bounded command identity; a reused or unreadable PID fails closed."""
+    argv = _windows_argv(pid) if os.name == "nt" else _proc_argv(pid)
     return (
         len(argv) >= 2
-        and Path(os.fsdecode(argv[0])).name == "praetorctl"
-        and argv[1] == b"gate"
+        and Path(argv[0]).name.removesuffix(".exe") in GATE_PROGRAMS
+        and argv[1] == "gate"
     )
 
 

@@ -1737,6 +1737,36 @@ class CheckpointTests(unittest.TestCase):
         self.assertIsNone(checkpoint_tree._gate_scratch_pid(path, {self.root / "foreign"}))
         self.assertIsNone(checkpoint_tree._gate_scratch_pid(path.parent / "gate-x", {self.root}))
 
+    def test_gate_identity_needs_the_program_and_its_gate_command(self):
+        """Either name of the command owns a scratch worktree; any other command line does not (#2170)."""
+        reader = "_windows_argv" if os.name == "nt" else "_proc_argv"
+        for argv, live in (
+            (["/usr/bin/praetorctl", "gate", "run"], True),
+            (["/tmp/go-build1/b001/exe/standardsctl", "gate", "run"], True),
+            (["praetorctl.exe", "gate"], True),
+            (["praetorctl"], False),
+            (["praetorctl", "state", "gate"], False),
+            (["praetorctl-old", "gate"], False),
+            (["go", "gate"], False),
+            ([], False),
+        ):
+            with self.subTest(argv=argv), patched("checkpoint", reader, return_value=argv):
+                self.assertIs(checkpoint_tree._live_gate_pid(1), live)
+
+    @unittest.skipUnless(os.name == "nt", "reads a command line from Windows")
+    def test_windows_command_line_is_read_and_bounded(self):
+        """Another process's arguments arrive split; an unused pid or one over the bound has none."""
+        words = ["-c", "import sys; sys.stdin.read()", "two words", "gr\u00fcn"]
+        with subprocess.Popen([sys.executable, *words], stdin=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(checkpoint_tree._windows_argv(child.pid)[1:], words)
+                with patched("checkpoint", "MAX_GATE_CMDLINE", 16):
+                    self.assertEqual(checkpoint_tree._windows_argv(child.pid), [])
+            finally:
+                child.stdin.close()
+                child.wait(timeout=30)
+        self.assertEqual(checkpoint_tree._windows_argv(2147483647), [])
+
     def test_stop_dead_gate_scratch_worktree_blocks_even_when_unowned(self):
         (self.root / ".gitignore").write_text("/.standards/worktrees/\n")
         git(self.root, "add", ".gitignore")
@@ -3661,17 +3691,18 @@ class MinimalPythonBundle(unittest.TestCase):
     in parallel without concurrent.futures."""
 
     def bundle_imports(self, name):
-        """Return the modules a bundled script imports, without the optional shlex import."""
+        """Return the modules a bundled script imports, without the optional shlex and ctypes imports."""
         tree = ast.parse((Path(__file__).parent / name).read_text())
-        # Only the optional migration hint can run without shlex. Exercise its
-        # refusal below, and still reject any unconditional import of shlex.
+        # Only the optional migration hint can run without shlex, and only the command line
+        # Windows gives without ctypes. Exercise both below, and still reject any
+        # unconditional import of either.
         optional = {
             node.body[0]
             for node in tree.body
             if isinstance(node, ast.Try)
             and len(node.body) == 1
             and isinstance(node.body[0], ast.Import)
-            and [alias.name for alias in node.body[0].names] == ["shlex"]
+            and [alias.name for alias in node.body[0].names] in (["shlex"], ["ctypes"])
             and any(
                 isinstance(handler.type, ast.Name)
                 and handler.type.id == "ModuleNotFoundError"
@@ -3706,6 +3737,16 @@ class MinimalPythonBundle(unittest.TestCase):
                 self.assertEqual(
                     str(failure.exception), "configured remote does not match repository"
                 )
+
+    def test_minimal_python_reads_no_windows_command_line(self):
+        """Without ctypes the module loads, and a pid only Windows could name stays unproven."""
+        path = Path(__file__).with_name("checkpoint_tree.py")
+        spec = importlib.util.spec_from_file_location("minimal_tree", path)
+        tree = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"ctypes": None}):
+            spec.loader.exec_module(tree)
+        self.assertIsNone(tree.ctypes)
+        self.assertEqual(tree._windows_argv(os.getpid()), [])
 
     def test_ordered_map_keeps_order_and_bounds_threads(self):
         seen = []

@@ -1,0 +1,3 @@
+type: fixed
+title: The Stop hook recognises a live `gate run` on Windows, and one started from source as `standardsctl`.
+issue: '#2170'
