@@ -19,6 +19,7 @@ func TestForgeText_CheckMessageForeign(t *testing.T) {
 	}
 }
 
+// TestForgeText_CheckMessageOwn passes references to own repositories in a signed-off message and refuses foreign ones.
 func TestForgeText_CheckMessageOwn(t *testing.T) {
 	dir := t.TempDir()
 	env := initGitFixture(t, dir)
@@ -28,7 +29,7 @@ func TestForgeText_CheckMessageOwn(t *testing.T) {
 	t.Setenv("GITHUB_REPOSITORY", "")
 	writeFixtureFile(t, dir, ".standards.yaml", "forge:\n  own_organizations: [partners]\n")
 	for _, text := range []string{"ACME/tool#12", "partners/tool!7", "#12", "`foreign-org/tool#12`"} {
-		path := writeFixtureFile(t, dir, "message", "fix: keep own references\n\nSee "+text+".\n")
+		path := writeFixtureFile(t, dir, "message", "fix: keep own references\n\nSee "+text+".\n\n"+fixtureSignoff)
 		if err := dispatchCommand("forge", []string{"check-message", "--repo=" + dir, path}); err != nil {
 			t.Fatal(err)
 		}
@@ -56,11 +57,12 @@ func TestForgeText_ValidatePR(t *testing.T) {
 	}
 }
 
+// TestForgeText_OwnerEnvironmentAndInvalidManifest takes the own owner from GITHUB_REPOSITORY and refuses an invalid manifest.
 func TestForgeText_OwnerEnvironmentAndInvalidManifest(t *testing.T) {
 	dir := t.TempDir()
 	initGitFixture(t, dir)
 	t.Setenv("GITHUB_REPOSITORY", "acme/tool")
-	path := writeFixtureFile(t, dir, "message", "fix: own reference\n\nSee ACME/tool#12.\n")
+	path := writeFixtureFile(t, dir, "message", "fix: own reference\n\nSee ACME/tool#12.\n\n"+fixtureSignoff)
 	args := []string{"check-message", "--repo=" + dir, path}
 	if err := dispatchCommand("forge", args); err != nil {
 		t.Fatal(err)

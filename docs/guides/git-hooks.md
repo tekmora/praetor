@@ -182,8 +182,9 @@ configuration, as an adopter's rules read them, and to one program start with on
 suppression on it ([below](#the-hook-scripts-themselves-run-on-windows)).
 
 The gate also lints the two hook files adoption renders from templates in
-`internal/adopt/hooks.go`: the root `lefthook.yml` (`buildLefthookYAMLFor`) and
-`.config/agent/hooks/block_evasion.py` (`blockEvasionTemplate`). Their renderings are
+`internal/adopt/hooks.go`, the root `lefthook.yml` (`buildLefthookYAMLFor`) and
+`.config/agent/hooks/block_evasion.py` (`blockEvasionTemplate`), and the two shell scripts it writes,
+`.config/lefthook/engine.sh` and `.lefthook/commit-msg/praetor-message.sh`. Their renderings are
 committed under `internal/adopt/testdata/emitted`, at the paths adoption writes them, and
 `TestEmittedHookFixturesMatchTheRendering` fails when a fixture differs from the rendering.
 After a template change, regenerate them with
@@ -530,6 +531,8 @@ Every governance job of the generated `lefthook.yml` and the fallback `pre-commi
 `sh .config/lefthook/engine.sh <arguments>` instead of a `praetorctl` found on `PATH`
 (`lefthookGovernedCommand` in `internal/adopt/hooks.go`; the script is
 `engineLauncherScript` in `internal/adopt/engine_launcher_script.go`, installed by `praetorctl adopt`).
+The `commit-msg` job reaches it through its script (`commitMessageScript` in
+`internal/adopt/commit_message_script.go`).
 A newer binary on `PATH` therefore never judges a repository that pins an older engine: the hook runs the engine
 the repository declares, the one its hosted Standards job installs.
 
@@ -916,11 +919,50 @@ reshape lands in its own behaviour-preserving commit before the change that need
 when to split one off; the assertion lock and the suite check are this repository's own.
 
 The commit-msg hook and CI share one implementation of the message policy, `forge.AnalyzeCommit`
-(`internal/forge/commit_message.go`). The hook runs `praetorctl forge check-message <file>` on the
-message file Git hands it, which first drops what Git removes before it records the message: the
+(`internal/forge/commit_message.go`). The hook of this repository runs `praetorctl forge check-message
+<file>` on the message file Git hands it. The command also asks for the DCO sign-off. A message is
+free of that when its subject is one that `git merge` writes for a branch, a tag or a commit, or that
+of GitHub's merge button. Another one that starts with `Merge` is not, as the one of
+`git pull <address>` (`TestForgeCheckMessage_Signoff`). `fixup!`, `squash!` and `Reapply` subjects are
+refused like any other form the policy does not list. The command first drops what
+Git removes before it records the message: the
 lines that start with `#`, and the scissors line with everything after it. A message file over
 1 MiB, or of more than 100000 lines before the scissors line, is refused, not checked in part
 (`TestCleanCommitMessage_Boundary_LineBound`). Commit body lines must wrap at 72 columns under the fleet text rule; widths count Unicode characters (runes), not bytes. A refusal names the line number and its width. Subjects, `Token: value` trailers (including `Signed-off-by:` and `Co-authored-by:`), fenced code blocks, lines containing a single URL, path or command without spaces, and quoted lines starting with `>` followed by a space are exempt from the width check. The boundary and exception tests live in `internal/forge/commit_message_test.go`; `TestForgeCheckMessage_BodyWidth` exercises the hook command. Pull request bodies keep each paragraph on one physical line instead.
+
+**In an adopted repository** the `commit-msg` job of the generated `lefthook.yml` is a script job,
+`.lefthook/commit-msg/praetor-message.sh`, below Lefthook's default source folder. Lefthook hands the
+script what Git hands the hook, and the script passes that one file to the engine the repository pins
+(`sh .config/lefthook/engine.sh forge check-message "$1"`). The file judged is so the one Git names,
+for `git commit`, `git merge` and `git gui` alike (`TestAdoptedCommitMessageHook`,
+`TestAdoptedCommitMessageHook_GitGuiFile`), and an engine of an earlier release, which takes exactly
+one file, keeps working (`TestAdoptedCommitMessageHook_OlderEngine`). Such an engine does not ask for
+the sign-off. A configuration of your own keeps its jobs: adoption writes the script beside it and
+names the job it lacks. `praetorctl audit` fails while a `lefthook.yml` runs the script and Lefthook
+would find none (`TestAuditGitHookConfig_CommitMessageScript`).
+
+Limits of that job:
+
+- A `source_dir` of your own, set in `lefthook.yml` or `lefthook-local.yml`, takes `.lefthook/` out of
+  the folders Lefthook reads, and it then refuses every commit with `script does not exist`. Adoption
+  names the conflict until the script also stands in `<source_dir>/commit-msg/`
+  (`TestCommitMessageScript_OwnSourceDir`). A `source_dir` that `extends` brings in counts as Lefthook
+  reads it (`TestLefthookScriptFolders_Extends`); one that `remotes` bring in is not read.
+- Lefthook before 2.2.4 passes the file to a script without quotes. In a linked worktree Git hands an
+  absolute path below the main repository's `.git/worktrees/`. The script puts a path that was cut at
+  single blanks together again (`TestCommitMessageScript_PathInParts`). A path with a parenthesis, a quote,
+  `&`, `;`, `$` or two blanks in a row still has every commit refused there; Lefthook 2.2.4 removes that limit.
+- `git cherry-pick`, `git revert` (both also with `-e`) and `git rebase --continue` after a conflict
+  make their commit without running the `commit-msg` hook (seen with Git 2.56.1), so this job does not
+  judge those messages.
+- Where Lefthook is absent, or its install fails before it wrote a `pre-commit` hook, the hook
+  adoption installs instead covers `pre-commit` alone.
+
+`lefthook install` moves a hook of another writer to `<hook>.old`, and adoption warns about each one
+it moved; a dry run does not (`TestActivateGitHooks_RetiredHookWarning`). When that name is taken,
+`lefthook install` fails, and it may have installed some hooks and not others: adoption reports its
+words as an error, and only `pre-commit` is sure to run until one of the two files is gone
+(`TestActivateGitHooks_FailedInstallIsNamed`, `TestActivateGitHooks_PartialInstall`).
 
 The policy also enforces the fleet attribution rule:
 it refuses any `Co-authored-by` trailer naming an AI model, coding tool, or bot (`claude`, `anthropic`,
@@ -1126,6 +1168,7 @@ in its own line endings. An edited one is kept, `--force` included, with a warni
 | `.config/agent/hooks/block_evasion.py` | refreshed to the current rendering (`priorEvasionHookDigests`, `testdata/evasion`) | kept | `TestAdopt_Positive_PriorEvasionHookRefreshedOnPlainRun`, `TestAdopt_Negative_EditedEvasionHookKeptUnderForce` |
 | `.config/lefthook/scripts/checkpoint.py` and `common.py`, the modules they import, and `.config/lefthook/python.sh` | refreshed to the `--lock-source-root` bundle (`priorCheckpointDigests`, `testdata/checkpoint`) | kept; the checkpoint lifecycle is unavailable and no other bundle file is written | `TestReconcileCheckpointBundle_Positive_PriorScriptRefreshedOnPlainRun`, `TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile`, `TestAdopt_Boundary_ForceKeepsDriftedCheckpointScriptLifecycleUnavailable` |
 | `.config/lefthook/engine.sh` ([the engine the hooks run](#the-engine-the-hooks-run)) | refreshed to the current text (`priorEngineLauncherDigests`) | kept | `TestAdopt_EngineLauncher_InstalledAndRefreshed`, `TestAdopt_EngineLauncher_EditedCopyKept`, `TestPriorEngineLauncherDigests_Boundary_CurrentTextRecorded`, `TestEngineMakefile_Positive_KeptCustomLefthookInstallsLauncherAndEngineMk`, `TestEngineMakefile_Boundary_KeptCustomLefthookKeepsEditedLauncherWithWarning` |
+| `.lefthook/commit-msg/praetor-message.sh` (the script of the `commit-msg` job, written executable) | refreshed to the current text (`priorCommitMessageScriptDigests`); a lost mode is set again | kept | `TestAdopt_CommitMessageScript_Installed`, `TestAdopt_CommitMessageScript_EarlierTextRefreshed`, `TestAdopt_CommitMessageScript_OwnScriptsKept`, `TestPriorCommitMessageScriptDigests_Boundary_CurrentTextRecorded` |
 | the `pre-commit` hook in the directory git reports, written only when lefthook cannot install | not applicable | a hook praetor did not write is kept; the audit accepts it only when lefthook or the pre-commit framework wrote it ([the hook runner the audit accepts](#the-hook-runner-the-audit-accepts)) | `TestAdopt_Hooks_ForeignPreCommitKeptWithAndWithoutForce` |
 
 Beside a `lefthook.yml` that extends the canonical policy, the interceptor and the checkpoint

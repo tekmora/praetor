@@ -46,13 +46,14 @@ func scanStrict(t *testing.T, files map[string]string) []hiss.InvariantViolation
 
 // TestVendoredCheckpointSourcesFitStrictAdopterLOC keeps the scripts adoption writes clean
 // under the strictest limit the public dogfood suite adopts with: the checkpoint scripts it
-// vendors, the evasion interceptor and the engine launcher it renders. Black formatting once
+// vendors, the evasion interceptor, the engine launcher and the commit-msg script it renders. Black formatting once
 // stretched six of the checkpoint functions past it, and every public adoption under that
 // policy failed on files Praetor itself had written; the launcher's install_pinned later did
 // the same at 37 lines.
 func TestVendoredCheckpointSourcesFitStrictAdopterLOC(t *testing.T) {
 	engineRoot := filepath.Join("..", "..")
-	files := map[string]string{evasionHookFile: buildBlockEvasionPY(), engineLauncherFile: engineLauncherScript}
+	files := map[string]string{evasionHookFile: buildBlockEvasionPY(), engineLauncherFile: engineLauncherScript,
+		commitMessageScriptFile: commitMessageScript}
 	for _, name := range checkpointBundle {
 		if !isBundleScript(name) {
 			continue

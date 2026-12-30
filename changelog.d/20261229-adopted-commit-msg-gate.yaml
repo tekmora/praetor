@@ -1,0 +1,3 @@
+type: added
+title: Adoption writes a commit-msg job for Lefthook with its script .lefthook/commit-msg/praetor-message.sh, so a commit with a body line over 72 columns, another subject form or no DCO sign-off is refused when it is made; praetorctl forge check-message asks for the sign-off, and praetorctl audit fails where the job finds no script
+breaking: true

@@ -160,12 +160,46 @@ func TestForgeCheckMessage_Positive_CleansTheHookMessage(t *testing.T) {
 	}
 }
 
+// fixtureSignoff is the last line of a message that git commit -s made.
+const fixtureSignoff = "Signed-off-by: Test <test@example.invalid>\n"
+
+// TestForgeCheckMessage_Signoff asks for the DCO sign-off of every message but the one git writes for a merge.
+func TestForgeCheckMessage_Signoff(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, message string
+		passes        bool
+	}{
+		{"signed off", "fix: a\n\n" + fixtureSignoff, true},
+		{"signed off with carriage returns", "fix: a\r\n\r\nSigned-off-by: Test <test@example.invalid>\r\n", true},
+		{"merge by git", "Merge branch 'main' into topic\n", true},
+		{"merge of two branches", "Merge branches 'a' and 'b'\n", true},
+		{"merge of a remote branch", "Merge remote-tracking branch 'origin/main' into topic\n", true},
+		{"merge of a tag", "Merge tag 'v1.2.3'\n", true},
+		{"merge of a commit", "Merge commit '0123abc' into topic\n", true},
+		{"merge by the forge", "Merge pull request #12 from acme/topic\n", true},
+		{"planted: no merge by its subject", "Merge stuff\n", false},
+		{"planted: a merge quoted in the body is none", "fix: a\n\nMerge branch 'x' was wrong.\n", false},
+		{"planted: nor one that names a branch in prose", "Merge branch handling into one place\n", false},
+		{"none", "fix: a\n", false},
+		{"in a comment line", "fix: a\n\n# " + fixtureSignoff, false},
+		{"without an address", "fix: a\n\nSigned-off-by: Test\n", false},
+		{"quoted in a sentence", "fix: a\n\nIt lacked Signed-off-by: Test <test@example.invalid>\n", false},
+		{"revert by git", "Revert \"fix: a\"\n\nThis reverts commit 0123456789abcdef0123456789abcdef01234567.\n", false},
+	} {
+		err := dispatchCommand("forge", []string{"check-message", "--repo=" + dir, writeFixtureFile(t, dir, "COMMIT_EDITMSG", tc.message)})
+		if tc.passes && err != nil || !tc.passes && (err == nil || !strings.Contains(err.Error(), "lacks a DCO sign-off")) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}
+
 // TestForgeCheckMessage_BodyWidth refuses planted 73-column prose through the hook command.
 func TestForgeCheckMessage_BodyWidth(t *testing.T) {
 	dir := t.TempDir()
 	for _, width := range []int{72, 73} {
 		body := "A " + strings.Repeat("x", width-2)
-		path := writeFixtureFile(t, dir, "COMMIT_EDITMSG", "fix: wrap body\n\n"+body+"\n")
+		path := writeFixtureFile(t, dir, "COMMIT_EDITMSG", "fix: wrap body\n\n"+body+"\n\n"+fixtureSignoff)
 		err := dispatchCommand("forge", []string{"check-message", "--repo=" + dir, path})
 		if width == 72 && err != nil {
 			t.Fatalf("72-column body: %v", err)
@@ -176,8 +210,10 @@ func TestForgeCheckMessage_BodyWidth(t *testing.T) {
 	}
 }
 
+// TestForgeCheckMessage_Positive_BareClosingReferenceWarnsOffline passes a signed-off message with a bare closing reference
+// and warns about it, without the forge.
 func TestForgeCheckMessage_Positive_BareClosingReferenceWarnsOffline(t *testing.T) {
-	path := writeFixtureFile(t, t.TempDir(), "COMMIT_EDITMSG", "fix(hooks): close the issue\n\nCloses #28\n")
+	path := writeFixtureFile(t, t.TempDir(), "COMMIT_EDITMSG", "fix(hooks): close the issue\n\nCloses #28\n\n"+fixtureSignoff)
 	out, err := captureStdout(t, func() error {
 		return dispatchCommand("forge", []string{"check-message", path})
 	})
@@ -217,7 +253,8 @@ func TestForgeCheckMessage_Boundary_EmptyAndOversizedMessages(t *testing.T) {
 		t.Fatalf("comments only: %v", err)
 	}
 	subject := "fix: at the bound\n"
-	exact := writeFixtureFile(t, dir, "exact", subject+strings.Repeat("x", maxCommitMessageBytes-len(subject)))
+	end := "\n\n" + fixtureSignoff
+	exact := writeFixtureFile(t, dir, "exact", subject+strings.Repeat("x", maxCommitMessageBytes-len(subject)-len(end))+end)
 	if err := dispatchCommand("forge", []string{"check-message", exact}); err != nil {
 		t.Fatalf("a message of exactly the bound: %v", err)
 	}

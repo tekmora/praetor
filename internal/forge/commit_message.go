@@ -36,6 +36,23 @@ const maxCommitMessageLines = 100000
 // maxCommitBodyColumns enforces Fleet rules, Text: commit message bodies wrap at 72 columns.
 const maxCommitBodyColumns = 72
 
+// commitSignoffRegex recognises the DCO sign-off that git commit -s writes.
+var commitSignoffRegex = regexp.MustCompile(`(?m)^Signed-off-by: [^<>\n]+ <[^<>\s]+@[^<>\s]+>[ \t\r]*$`)
+
+// mergeSubjectRegex recognises the subjects git merge and the forge's merge button write.
+var mergeSubjectRegex = regexp.MustCompile(`^Merge (?:(?:branch(?:es)?|remote-tracking branch(?:es)?|tags?|commits?) '|pull request #[0-9]+ from )`)
+
+// CommitSignoffError says that a message lacks the DCO sign-off, "" when it has one. A merge with the subject git writes for it is
+// free of it: git merge adds none, and the merged commits carry their own. Any other subject, one that only starts with "Merge"
+// included, needs it. The message alone does not prove a merge. The commit-msg hook asks this (check-message); CI reads
+// the commits of a pull request with a gate of its own.
+func CommitSignoffError(message string) string {
+	if mergeSubjectRegex.MatchString(strings.TrimSpace(message)) || commitSignoffRegex.MatchString(message) {
+		return ""
+	}
+	return "commit message lacks a DCO sign-off (Signed-off-by: Name <address>); read the change, then use git commit -s"
+}
+
 // commitTrailerLineRegex recognises Token: value lines, whose values must remain intact.
 // It also matches BREAKING CHANGE: footers following Conventional Commits 1.0.0.
 var commitTrailerLineRegex = regexp.MustCompile(`^(?:[A-Za-z0-9][A-Za-z0-9-]*|BREAKING CHANGE):[ \t]+\S`)

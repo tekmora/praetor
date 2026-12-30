@@ -128,7 +128,7 @@ type scaffold struct {
 	rel     string      // repository-relative path
 	perm    os.FileMode // file mode
 	content []byte      // payload written when the file is created
-	// verifiedExecutable requests the exact script mode for a verified checkpoint source.
+	// verifiedExecutable requests the exact script mode: a verified checkpoint source, the commit-msg script.
 	verifiedExecutable bool
 	// auditLocked marks a file whose bytes praetorctl audit compares with the scaffold: the
 	// managed asset families (managed_family.go) and the branch ruleset while the policy
@@ -412,7 +412,7 @@ func (s *adoptSession) recordExistingScaffold(ctx context.Context, full string, 
 	return scaffoldDrifted, nil
 }
 
-// verifyScaffoldMode repairs a matching checkpoint script using its observed checkout bytes.
+// verifyScaffoldMode repairs a matching executable script using its observed checkout bytes.
 // Windows has no POSIX execute bit to reconcile.
 func (s *adoptSession) verifyScaffoldMode(ctx context.Context, sc scaffold, actual []byte) (scaffoldState, error) {
 	if sc.verifiedExecutable {
@@ -446,7 +446,7 @@ func (s *adoptSession) repairScaffoldMode(ctx context.Context, sc scaffold, actu
 		return false, err
 	}
 	if !before.Mode().IsRegular() {
-		return false, errors.New("checkpoint script must be a regular file")
+		return false, errors.New("an executable scaffold must be a regular file")
 	}
 	if before.Mode().Perm() == sc.perm {
 		return false, nil

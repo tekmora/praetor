@@ -32,7 +32,7 @@ func TestEngineTexts_3D(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, rel := range []string{
-		engineLauncherFile, evasionHookFile,
+		engineLauncherFile, evasionHookFile, messageScriptRel,
 		"tools/markdownlint/verify.mjs", "tools/markdownlint/no-private-scratch-links.mjs",
 		".github/workflows/praetor-docs.yml", ".github/workflows/praetor-api.yml",
 	} {
