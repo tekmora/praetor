@@ -226,8 +226,10 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_COMMAND_LINE = 60
 # 1970 in the 100 ns steps since 1601 that Windows counts.
 WINDOWS_UNIX_EPOCH = 116444736000000000
-# How far the clock behind a process's start may lie from the one that named its worktree.
-GATE_START_SLACK_NS = 2 * 10**9
+# How far the clock behind a process's start may lie from the one that named its worktree. Linux
+# reckons a start from the time of boot, which moves when the clock is set. Windows keeps the start
+# as it was, and gives the number of an ended process out again soon, so it has no slack.
+GATE_START_SLACK_NS = 0 if os.name == "nt" else 2 * 10**9
 
 
 def _gate_scratch_owner(resolved, worktree_paths=None):

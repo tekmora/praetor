@@ -115,7 +115,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"25e5297c5cac2480eb3c42f5bac0e694aac21775d5c2e4c5793692584d694500": "scripts split into modules below 500 lines of code",
 	},
 	checkpointTree: {
-		"3aaab3bf787e3dd6cb42b7b1cba1ab50984815cfac678d194e4ac85fde91610d": "live gate identity on Windows and under both command names",
+		"ad30fce04c7bf969150cbcdfbe84344f9fd3799f5754474d7bbe031736f13d31": "live gate identity on Windows and under both command names",
 		"ff2b92cb3d517cfefd53d6a8e786f5d9330a9e051d11524995a12d8d90cebf08": "scripts split into modules below 500 lines of code",
 	},
 	checkpointLanded: {

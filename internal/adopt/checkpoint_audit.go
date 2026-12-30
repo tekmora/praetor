@@ -29,7 +29,7 @@ var currentCheckpointDigests = map[string]string{
 	checkpointCommonSession: "0672d8b9b8e3c159a7769aeb30c4b940b034210956d2132a617c0353884138d1",
 	checkpointBase:          "a7d2b43730c01b5fe71d1016a6e2a186302cbf60d1692f27e8e1ad64a7186b56",
 	checkpointPolicyModule:  "25e5297c5cac2480eb3c42f5bac0e694aac21775d5c2e4c5793692584d694500",
-	checkpointTree:          "3aaab3bf787e3dd6cb42b7b1cba1ab50984815cfac678d194e4ac85fde91610d",
+	checkpointTree:          "ad30fce04c7bf969150cbcdfbe84344f9fd3799f5754474d7bbe031736f13d31",
 	checkpointLanded:        "090424a9d0aa5a2074176e6f42f82a60bb59d9c675e0cc94dfef8f4006d289c1",
 	checkpointPublication:   "e785978a672d56366d5b36bf42a742a0da78cf94dfd67237a171baea4ae4036e",
 }

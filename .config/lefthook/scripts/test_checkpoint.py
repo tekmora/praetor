@@ -1772,6 +1772,7 @@ class CheckpointTests(unittest.TestCase):
         """A child started now carries this moment; the bound holds on either side of the slack."""
         reader = "_read_windows_process" if os.name == "nt" else "_proc_start_ns"
         slack = checkpoint_tree.GATE_START_SLACK_NS
+        self.assertEqual(slack, 0 if os.name == "nt" else 2 * 10**9)
         for start, ran in ((100, True), (100 + slack, True), (101 + slack, False), (0, False)):
             with self.subTest(start=start), patched("checkpoint", reader, return_value=start):
                 self.assertIs(checkpoint_tree._started_by(1, 100), ran)
@@ -1781,7 +1782,7 @@ class CheckpointTests(unittest.TestCase):
         with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
             try:
                 self.assertTrue(checkpoint_tree._started_by(child.pid, time.time_ns()))
-                self.assertFalse(checkpoint_tree._started_by(child.pid, before - 2 * slack))
+                self.assertFalse(checkpoint_tree._started_by(child.pid, before - 4 * 10**9))
             finally:
                 child.communicate(b"\n", timeout=30)
 
