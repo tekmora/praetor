@@ -44,6 +44,18 @@ func TestGateRun_Negative_AdmitUnsupportedIsOptIn(t *testing.T) {
 	}
 }
 
+// The flag a hook passes for the repository's own verification reaches the pipeline, beside --admit-unsupported too, and stays unset
+// without it.
+func TestGateRun_Positive_RequireDeclaredVerifyReachesPipeline(t *testing.T) {
+	flagged := " --" + gating.RequireDeclaredVerifyFlag
+	for line, want := range map[string]bool{gating.RepoRunCommand + flagged: true, admitLine + flagged: true, admitLine: false} {
+		call := recordPipeline(t)
+		if ok, err := dispatchGateCommand(t, line); !ok || err != nil || !call.called || call.requireDeclaredVerify != want {
+			t.Fatalf("%q: dispatched=%v err=%v call=%+v, want %v", line, ok, err, *call, want)
+		}
+	}
+}
+
 // Boundary: the report ends with the admission note only for a run the pipeline admitted
 // unverified, never for a signed or a dry run, so an admitted push never reads as verified.
 func TestPrintGatingReport_Boundary_AdmittedUnverifiedNote(t *testing.T) {

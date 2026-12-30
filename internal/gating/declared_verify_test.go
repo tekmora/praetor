@@ -120,6 +120,93 @@ func TestRunGatedPipeline_Boundary_DeclaredVerifyLeavesTheTreeAlone(t *testing.T
 	}
 }
 
+// requireDeclared are the options of a hook that has no other job for the repository's own verification.
+var requireDeclared = RunOptions{AdmitUnsupported: true, RequireDeclaredVerify: true}
+
+// assertDeclaredRequired runs dir with requireDeclared and checks that the last stage refuses it with want in its reason.
+func assertDeclaredRequired(t *testing.T, dir, stage, want string, opts RunOptions) {
+	t.Helper()
+	rep := gatedRun(t, dir, opts)
+	got := rep.Stages[len(rep.Stages)-1]
+	if rep.Status != StatusRejected || got.Name != stage || got.Status != StageFailed || !strings.Contains(got.Message, want) {
+		t.Fatalf("status %s, last stage %s %s %q; want rejected at %s with %q", rep.Status, got.Name, got.Status, got.Message, stage, want)
+	}
+}
+
+// Under RequireDeclaredVerify a run is admitted when verify-all ran and passed, and in no other case.
+func TestRunGatedPipeline_RequireDeclaredVerify(t *testing.T) {
+	requireMake(t)
+	t.Run("passed", func(t *testing.T) {
+		if rep := gatedRun(t, declaredVerifyRepo(t, "@exit 0"), requireDeclared); rep.Status != StatusAdmitted || stageNamed(t, rep, stageDeclaredVerify).Status != StagePassed {
+			t.Fatalf("status %s: %+v", rep.Status, rep.Stages)
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		assertDeclaredRequired(t, declaredVerifyRepo(t, "@exit 1"), stageDeclaredVerify, "make verify-all exited 2", requireDeclared)
+	})
+	for _, name := range []string{"MAKEFLAGS", "GNUMAKEFLAGS"} { // i drops the failure, n runs no recipe
+		for _, flags := range []string{"i", "n", "-j2 -i"} {
+			t.Run("failed under "+name+"="+flags, func(t *testing.T) {
+				t.Setenv(name, flags)
+				assertDeclaredRequired(t, declaredVerifyRepo(t, "@exit 1"), stageDeclaredVerify, "make verify-all exited 2", requireDeclared)
+			})
+		}
+	}
+	t.Run("missing", func(t *testing.T) {
+		assertDeclaredRequired(t, declaredVerifyRepo(t, ""), stageDeclaredVerify, "it did not run: no verification command declared", requireDeclared)
+	})
+	t.Run("dry run", func(t *testing.T) {
+		opts := requireDeclared
+		opts.DryRun = true
+		assertDeclaredRequired(t, declaredVerifyRepo(t, "@exit 0"), stageDeclaredVerify, "it did not run: dry run", opts)
+	})
+	t.Run("inside verify-all", func(t *testing.T) {
+		t.Setenv(DeclaredVerifyGuardEnv, "1")
+		assertDeclaredRequired(t, declaredVerifyRepo(t, "@exit 0"), stageDeclaredVerify, "it did not run: running inside", requireDeclared)
+	})
+	t.Run("HEAD moved", func(t *testing.T) {
+		dir := declaredVerifyRepo(t, "")
+		move := "@git -C '" + filepath.ToSlash(dir) + "' -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false commit -q --allow-empty -m moved"
+		writeFile(t, filepath.Join(dir, "Makefile"), "verify-all:\n\t"+move+"\n")
+		treeGit(t, dir, "add", "Makefile")
+		treeGit(t, dir, "commit", "-q", "-m", "a check during which HEAD moves")
+		assertDeclaredRequired(t, dir, stageReceipt, "HEAD", requireDeclared)
+	})
+}
+
+// Of the flags for make only the number of jobs is handed on.
+func TestDeclaredVerifyEnvironment(t *testing.T) {
+	for flags, want := range map[string]string{
+		"": "", "-j4": "-j4", " -j12 -i": "-j12", "n": "", "ij4": "", "-j": "", " --jobserver-auth=fifo:/x -j8": "-j8", "-- X=-j4": "",
+	} {
+		if got := declaredVerifyEnvironment(flags); !slices.Equal(got, []string{DeclaredVerifyGuardEnv + "=1", "MAKEFLAGS=" + want, "MFLAGS=", "GNUMAKEFLAGS=", "MAKEFILES="}) {
+			t.Errorf("%q: %q, want the jobs %q alone", flags, got, want)
+		}
+	}
+}
+
+// Without make, and where a toolchain stage verifies the repository instead, the declared command did not run either.
+func TestRunDeclaredVerifyStage_Negative_RequiredButIdle(t *testing.T) {
+	for name, tc := range map[string]struct {
+		markers []string
+		want    string
+	}{
+		"no make":   {[]string{"pyproject.toml"}, "make is not on PATH"},
+		"toolchain": {[]string{"Cargo.lock"}, "the toolchain stages verify this repository"},
+	} {
+		cfg := declaredStageConfig(t, "verify-all:\n\t@exit 0\n", tc.markers...)
+		cfg.lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+		var idle *stageSkip
+		if _, err := runDeclaredVerifyStage(t.Context(), cfg); !errors.As(err, &idle) {
+			t.Errorf("%s: not required: %v, want a stage that ran nothing", name, err)
+		}
+		cfg.requireDeclaredVerify = true
+		if _, err := runDeclaredVerifyStage(t.Context(), cfg); err == nil || errors.As(err, &idle) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: required: %v, want a failure with %q", name, err, tc.want)
+		}
+	}
+}
+
 // declaredStageConfig is a stage configuration over a directory holding markers and, when
 // makefile is set, a Makefile with that body. It is not a repository: it reaches only the checks
 // before the worktree.

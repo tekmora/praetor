@@ -28,6 +28,9 @@ const (
 	// AdmitUnsupportedFlag names the `gate run` flag (RunOptions.AdmitUnsupported) the pre-push
 	// hook adoption renders passes (internal/adopt/hooks.go), so a rename changes both.
 	AdmitUnsupportedFlag = "admit-unsupported"
+	// RequireDeclaredVerifyFlag names the `gate run` flag (RunOptions.RequireDeclaredVerify) a hook passes that has no other
+	// job for the repository's own verification.
+	RequireDeclaredVerifyFlag = "require-declared-verify"
 	// admittedUnsupportedNote ends the receipt stage's reason when admitUnsupported applies.
 	admittedUnsupportedNote = "admitted without a receipt (--" + AdmitUnsupportedFlag +
 		"): verify these languages with the repository's own entry point, such as make verify-all"
@@ -47,6 +50,10 @@ type RunOptions struct {
 	// runner for (Meson, CMake, npm, Python) is not refused on every push (#648); a caller that
 	// needs a receipt, such as CI or the gatekeeper, leaves it unset.
 	AdmitUnsupported bool
+	// RequireDeclaredVerify refuses the run unless the declared-verification stage ran the repository's own verify-all on this
+	// HEAD and it passed: a stage that was skipped or not applicable fails, whatever the reason. A hook that passes it needs no
+	// second job for the same command. Unset, a run in which that command did not run is judged as before.
+	RequireDeclaredVerify bool
 	// RacePackages limits the root Go module to exact packages supplied by the hook.
 	// Nil keeps the full suite in every module; nonnil empty means no affected Go package.
 	RacePackages []string

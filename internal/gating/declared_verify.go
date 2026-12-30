@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -46,12 +47,36 @@ var makefileNames = []string{"GNUmakefile", "makefile", "Makefile"}
 // declaredVerifyCommand is the command line the stage runs and every reason names.
 var declaredVerifyCommand = "make " + declaredVerifyTarget
 
+// makeJobs finds the one flag of an inherited MAKEFLAGS that the stage hands on: how much make runs at once.
+var makeJobs = regexp.MustCompile(`(?:^| )(-j[0-9]+)(?: |$)`)
+
+// declaredVerifyEnvironment is what the stage sets on top of the inherited environment. Flags that make takes from it could keep the
+// recipe from running (-n, -t, -q) or drop its failure (-i, -k), and a makefile it names could replace the target, so none is handed on.
+func declaredVerifyEnvironment(makeFlags string) []string {
+	jobs := ""
+	if found := makeJobs.FindStringSubmatch(makeFlags); found != nil {
+		jobs = found[1]
+	}
+	return []string{DeclaredVerifyGuardEnv + "=1", "MAKEFLAGS=" + jobs, "MFLAGS=", "GNUMAKEFLAGS=", "MAKEFILES="}
+}
+
 // runDeclaredVerifyStage runs `make verify-all` when the root holds no toolchain marker and its
 // makefile declares the target. Like the test suites it runs in an isolated worktree of HEAD
 // under the race stage's bound (inStageWorktree), so it checks what is pushed and leaves the
 // working tree as it was. A non-zero exit fails the stage, which refuses the push and names the
-// command and its exit code; exit 0 passes it. It does not count toward a receipt.
+// command and its exit code; exit 0 passes it. It does not count toward a receipt. Under
+// RunOptions.RequireDeclaredVerify a stage that ran nothing fails with its reason. That HEAD did not
+// move meanwhile is what the receipt stage checks (confirmTreeUnchanged).
 func runDeclaredVerifyStage(ctx context.Context, cfg *stageConfig) (string, error) {
+	message, err := declaredVerifyStage(ctx, cfg)
+	var idle *stageSkip
+	if cfg.requireDeclaredVerify && errors.As(err, &idle) {
+		return "", fmt.Errorf("--%s asks for a %s that ran and passed on this HEAD, and it did not run: %s", RequireDeclaredVerifyFlag, declaredVerifyCommand, idle.reason)
+	}
+	return message, err
+}
+
+func declaredVerifyStage(ctx context.Context, cfg *stageConfig) (string, error) {
 	reason, err := declaredVerifyNotApplicable(ctx, cfg)
 	if err != nil {
 		return "", err
@@ -97,7 +122,7 @@ func declaredVerifyNotApplicable(ctx context.Context, cfg *stageConfig) (string,
 		return "a tracked " + strings.Join(markers, " and ") + " is present: the toolchain stages verify this repository", nil
 	}
 	if !declaresVerifyTarget(cfg.repoDir) {
-		return "no verification command declared: the makefile has no " + declaredVerifyTarget + " target", nil
+		return "no verification command declared: the makefile itself has no " + declaredVerifyTarget + " target (one in an included file is not seen)", nil
 	}
 	return "", nil
 }

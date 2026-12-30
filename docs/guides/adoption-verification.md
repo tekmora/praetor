@@ -1561,6 +1561,32 @@ Tests:
 which runs the acceptance fixtures (a `pyproject.toml` root whose `verify-all` exits 1, exits 0, or
 is not declared) through the real pipeline with GNU Make.
 
+### A hook can ask for proof that `verify-all` passed
+
+`gate run --admit-unsupported` also admits a push when the declared `verify-all` did not run: no `make` on the
+host, no such target, a toolchain stage that applies instead. A hook that relies on the gate alone would then
+check nothing, so some hooks run `make verify-all` a second time as a job of its own. With
+`--require-declared-verify` beside `--admit-unsupported` the gate job proves that the command passed:
+
+```sh
+praetorctl gate run --path=. --admit-unsupported --require-declared-verify
+```
+
+| `make verify-all` in this run | Verdict |
+| --- | --- |
+| ran and passed | admitted |
+| failed or ran out of time | rejected, as without the flag |
+| skipped, not declared, not applicable, or a dry run | rejected; the reason says why it did not run |
+| passed, but `HEAD` or the tree changed meanwhile | rejected by the receipt stage, as without the flag |
+
+Drop the second job only together with the flag, and only in a repository without a `go.mod`, a `Cargo.lock` or a
+`package.json` with a lockfile: there the toolchain stages take the place of `verify-all`, and the flag rejects
+every run. The gate runs the command in a worktree of `HEAD`, so a check of files that git ignores, such as the
+private ledger, finds none there: keep a job for it if the push depends on one. Of the flags in `MAKEFLAGS` only
+`-jN` reaches the command, since others can hide its failure. The hook adoption writes does not pass the flag.
+(`TestRunGatedPipeline_RequireDeclaredVerify`, `TestRunDeclaredVerifyStage_Negative_RequiredButIdle` in
+`internal/gating/declared_verify_test.go`.)
+
 ### A receipt is signed only by the pinned key
 
 When `.standards.yaml` pins `receipt.public_key`, the receipt stage signs only with that key's

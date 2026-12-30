@@ -248,6 +248,8 @@ type stageConfig struct {
 	// declaredVerified is set when the declared-verification stage ran the repository's own
 	// verification command and it passed (runDeclaredVerifyStage). It signs no receipt.
 	declaredVerified bool
+	// requireDeclaredVerify is RunOptions.RequireDeclaredVerify (runDeclaredVerifyStage).
+	requireDeclaredVerify bool
 	// goos and goarch are the host platform the devcontainer plan is made for. Production uses
 	// runtime.GOOS and runtime.GOARCH; tests set others to reach the Windows refusal and the
 	// Node platforms on every host.
@@ -382,6 +384,7 @@ func RunGatedPipeline(ctx context.Context, repoDir string, opts RunOptions) (*Pi
 	cfg.racePackages = opts.RacePackages
 	rep.RacePackages = opts.RacePackages
 	cfg.admitUnsupported = opts.AdmitUnsupported
+	cfg.requireDeclaredVerify = opts.RequireDeclaredVerify
 	return runPipeline(ctx, cfg, start), nil
 }
 
