@@ -174,7 +174,7 @@ func lintCanonicalSkillFiles(ctx context.Context, rootDir string, list lintNameL
 	if err != nil {
 		return 0, sanitizeControlError(err)
 	}
-	policy, err := config.LoadSkillsPolicy(resolvedRoot)
+	policy, err := config.LoadSkillsPolicyContext(ctx, resolvedRoot)
 	if err != nil {
 		return 0, sanitizeControlError(err)
 	}
