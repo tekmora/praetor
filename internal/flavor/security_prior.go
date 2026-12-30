@@ -7,6 +7,7 @@ package flavor
 // priorGoSecurityDigests records every earlier text of go/security-go.yml.tmpl. A plain flavor
 // apply or adoption refreshes an unedited copy and keeps an edited workflow for the adopter.
 var priorGoSecurityDigests = map[string]string{
+	"3e0301ba321c881b19674133cbb4d83a2f08ee5ab11ac1bfe2ffa9f35bee8c9f": "the Go Security Scan fallback rendering with gosec v2.30.0",
 	"1d744da1f865ffb98f2229893679a34049fb77223ac193f87479cdc568d35449": "the Go Security Scan CI job before digest-pinned actions (#1409)",
 	"412bfbae69a51eba18d1b81c76be093508419a7c2ae4cbc74e56580729ea6046": "the Go Security Scan CI job before digest-pinned actions (#1409)",
 	"95d0fbe784f2bbd4dbc60361adc88bd21a9280367f444d74b778afffc386b414": "the Go Security Scan tools-module rendering before review runs shared the pull request group",

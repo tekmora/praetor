@@ -54,11 +54,11 @@ func TestGosecOutput_Negative_UnloadedPackageIsAScannerError(t *testing.T) {
 // error is no load error.
 func TestGosecOutput_Boundary_LoadErrorKinds(t *testing.T) {
 	dir := t.TempDir()
-	_, err := parseGosecOutput(dir, dir, `{"Golang errors": {"b.go": [{"line": 1, "column": 1, "error": "expected 'package'"}]}, "Issues": []}`)
+	_, err := parseGosecOutput(dir, dir, gosecScanner, `{"Golang errors": {"b.go": [{"line": 1, "column": 1, "error": "expected 'package'"}]}, "Issues": []}`)
 	if err == nil || !strings.Contains(err.Error(), "expected 'package'") || strings.Contains(err.Error(), "go install") {
 		t.Errorf("syntax error: got %v; want the error without install advice", err)
 	}
-	if got, err := parseGosecOutput(dir, dir, `{"Golang errors": {"b.go": []}, "Issues": []}`); err != nil || len(got) != 0 {
+	if got, err := parseGosecOutput(dir, dir, gosecScanner, `{"Golang errors": {"b.go": []}, "Issues": []}`); err != nil || len(got) != 0 {
 		t.Errorf("empty list: got %v, %v", got, err)
 	}
 }

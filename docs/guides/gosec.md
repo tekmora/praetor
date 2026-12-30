@@ -5,6 +5,23 @@ exception covers them. Resolve each finding by fixing the code, adding a justifi
 `#nosec Gxxx -- reason` comment at its line, or declaring a dated exception in `.standards.yaml`.
 The scanner configuration stays `.gosec.json`; exceptions do not change its enabled rules. The security stage scans generated and handwritten files alike; a generated-code header alone never excludes a finding. A generated-file finding requires a declared, reviewed exception for its file and rule, with a reason and expiry. See [runGosecScan](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/pipeline.go), [scanModuleGosec](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/gosec.go), [exception filtering](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/gosec_exceptions.go), and [the regression test](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/gosec_generated_test.go).
 
+## Which gosec runs
+
+Where `tools/go/go.mod` requires `github.com/securego/gosec/v2` and names its command in a `tool` directive,
+the Security stage and `praetorctl baseline` run that release: `go tool -n gosec` builds it and
+gives its path. A gosec of another release on PATH is not used, so the stage and CI reach the same
+verdict. The go command also reads the file, so each spelling it takes counts, and the scanner is built for
+this machine when `GOOS` names another. When it cannot read the file or build the pinned scanner, the stage
+fails; it does not turn to PATH. The stage prints the files of the two scanners it runs. A
+repository without that pin takes the gosec on PATH. `govulncheck` is chosen the same way in the Security
+stage. See [resolveScanner](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/scanner.go) and
+[its tests](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/scanner_test.go).
+
+The pinned scanner is a program of the scanned repository, built from the module its `tools/go/go.mod` names,
+`replace` lines included. Run the stage and the baseline only on a repository whose tools you would build
+yourself. The scoped check `sec` of the Git hooks (`.config/lefthook/scripts/checks.py`) still takes the gosec
+on PATH.
+
 ## Record an existing baseline
 
 `praetorctl baseline --record` refuses a first `.gosec-baseline.json` when findings exist.

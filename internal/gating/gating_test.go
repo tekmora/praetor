@@ -510,12 +510,16 @@ func assertScannerRestore(t *testing.T, pinned bool, scanner scannerRestoreCase)
 	root := filepath.Join(t.TempDir(), "repo with spaces")
 	if pinned {
 		module := strings.TrimSuffix(scanner.pkg, "/cmd/"+scanner.binary)
-		writeFile(t, filepath.Join(root, "tools/go/go.mod"),
-			"module fixture\nrequire "+module+" v2.0.0\n")
+		version := "v1.0.0"
+		if strings.HasSuffix(module, "/v2") {
+			version = "v2.0.0" // the go command refuses a version that does not fit the path
+		}
+		writeFile(t, filepath.Join(root, "tools/go/go.mod"), "module fixture\nrequire "+module+" "+version+"\n")
 	}
 	cfg, _ := newTestConfig(t, root, false)
+	cfg.run = util.RunCommand // the go command reads the tools module
 	cfg.lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
-	err := requireScanner(cfg, scanner.binary, scanner.fallback)
+	_, err := requireScanner(t.Context(), cfg, scanner.binary, scanner.fallback)
 	if !errors.Is(err, ErrMissingScanner) {
 		t.Fatalf("missing scanner must fail closed: %v", err)
 	}
@@ -530,7 +534,7 @@ func assertScannerRestore(t *testing.T, pinned bool, scanner scannerRestoreCase)
 		t.Errorf("missing restore %q: %v", want, err)
 	}
 	cfg.lookPath = func(string) (string, error) { return "/stub/" + scanner.binary, nil }
-	if err := requireScanner(cfg, scanner.binary, scanner.fallback); err != nil {
+	if _, err := requireScanner(t.Context(), cfg, scanner.binary, scanner.fallback); err != nil {
 		t.Errorf("present scanner refused: %v", err)
 	}
 }

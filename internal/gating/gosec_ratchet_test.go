@@ -210,6 +210,7 @@ func TestGosecRatchet_NoBlanketExclude(t *testing.T) {
 	}
 }
 
+// A gosec report without an issue gives no infraction and no error.
 func TestGosecOutput_ZeroIssuesYieldsZeroInfractions(t *testing.T) {
 	dir := t.TempDir()
 	zeroReport := `{
@@ -217,7 +218,7 @@ func TestGosecOutput_ZeroIssuesYieldsZeroInfractions(t *testing.T) {
 		"Issues": [],
 		"Stats": {"files": 1, "lines": 10, "nosec": 0, "found": 0}
 	}`
-	infractions, err := parseGosecOutput(dir, dir, zeroReport)
+	infractions, err := parseGosecOutput(dir, dir, gosecScanner, zeroReport)
 	if err != nil {
 		t.Fatalf("expected nil error for zero issues, got: %v", err)
 	}
@@ -238,7 +239,7 @@ func stubScannerLookPath(name string) (string, error) {
 func TestGosecOutput_MalformedReport_FailsStageWithError(t *testing.T) {
 	dir := t.TempDir()
 	malformed := `[main.go:34] - G204: Audit use of command execution`
-	_, parseErr := parseGosecOutput(dir, dir, malformed)
+	_, parseErr := parseGosecOutput(dir, dir, gosecScanner, malformed)
 	if parseErr == nil {
 		t.Fatal("expected parseGosecOutput to fail on non-JSON text output")
 	}
@@ -275,6 +276,7 @@ func TestGosecOutput_MalformedReport_FailsStageWithError(t *testing.T) {
 	}
 }
 
+// An issue that spans several lines is anchored at the first of them.
 func TestGosecOutput_LineRange_AnchorsAtFirstNumber(t *testing.T) {
 	dir := t.TempDir()
 	src := `package main
@@ -296,7 +298,7 @@ func (s *Service) Run() {
 			}
 		]
 	}`
-	infractions, err := parseGosecOutput(dir, dir, report)
+	infractions, err := parseGosecOutput(dir, dir, gosecScanner, report)
 	if err != nil {
 		t.Fatalf("parseGosecOutput failed: %v", err)
 	}
@@ -322,7 +324,7 @@ func TestGosecOutput_RelativeRoot_KeysByRepositoryRelativePath(t *testing.T) {
 	t.Chdir(dir)
 	for _, root := range []string{".", dir} {
 		module := filepath.Join(root, "tooling")
-		got, err := parseGosecOutput(root, module, report)
+		got, err := parseGosecOutput(root, module, gosecScanner, report)
 		if err != nil {
 			t.Fatalf("root %q: parseGosecOutput failed: %v", root, err)
 		}
@@ -332,6 +334,7 @@ func TestGosecOutput_RelativeRoot_KeysByRepositoryRelativePath(t *testing.T) {
 	}
 }
 
+// An issue whose line is no number and no ascending range is an error, never an infraction without a place.
 func TestGosecOutput_InvalidLine_ReturnsError(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "main.go"), "package main\n")
@@ -346,7 +349,7 @@ func TestGosecOutput_InvalidLine_ReturnsError(t *testing.T) {
 				}
 			]
 		}`
-		if _, err := parseGosecOutput(dir, dir, report); err == nil {
+		if _, err := parseGosecOutput(dir, dir, gosecScanner, report); err == nil {
 			t.Errorf("expected error for line %q, got nil", badLine)
 		}
 	}
@@ -357,13 +360,13 @@ func TestGosecOutput_InvalidLine_ReturnsError(t *testing.T) {
 func TestGosecOutput_UnreadableReportedFile_ReturnsError(t *testing.T) {
 	dir := t.TempDir()
 	report := `{"Issues": [{"rule_id": "G204", "file": "gone.go", "line": "3", "details": "Audit use of command execution"}]}`
-	_, err := parseGosecOutput(dir, dir, report)
+	_, err := parseGosecOutput(dir, dir, gosecScanner, report)
 	if err == nil || !strings.Contains(err.Error(), "gone.go") {
 		t.Fatalf("expected an error naming gone.go, got: %v", err)
 	}
 
 	writeFile(t, filepath.Join(dir, "gone.go"), "package main\n\nfunc run() {}\n")
-	infractions, err := parseGosecOutput(dir, dir, report)
+	infractions, err := parseGosecOutput(dir, dir, gosecScanner, report)
 	if err != nil || len(infractions) != 1 || infractions[0].Anchor != "fn:run" {
 		t.Fatalf("expected one infraction anchored at fn:run, got %+v, %v", infractions, err)
 	}

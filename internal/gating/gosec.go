@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/baseline"
+	"github.com/cordanaLLM/praetor/internal/flavor"
 	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/util"
 	apiassets "github.com/cordanaLLM/praetor/tools/apicompat"
@@ -39,8 +40,8 @@ type gosecJSONReport struct {
 }
 
 // parseGosecOutput converts gosec JSON output into keyed baseline infractions. A report of an
-// incomplete scan is an error.
-func parseGosecOutput(repoDir, moduleDir, out string) ([]baseline.Infraction, error) {
+// incomplete scan is an error, which names scanner, the program that wrote it.
+func parseGosecOutput(repoDir, moduleDir, scanner, out string) ([]baseline.Infraction, error) {
 	trimmed := strings.TrimSpace(out)
 	if trimmed == "" {
 		return nil, fmt.Errorf("%s: empty gosec report", stageSecurity)
@@ -50,7 +51,7 @@ func parseGosecOutput(repoDir, moduleDir, out string) ([]baseline.Infraction, er
 		return nil, fmt.Errorf("%s: parse gosec JSON report: %w", stageSecurity, err)
 	}
 	if len(rep.LoadErrors) > 0 {
-		if err := rep.incompleteScan(describeGosec()); err != nil {
+		if err := rep.incompleteScan(describeGosec(scanner)); err != nil {
 			return nil, fmt.Errorf("%s: %w", stageSecurity, err)
 		}
 	}
@@ -220,21 +221,23 @@ func ScanGosec(ctx context.Context, repoDir string) ([]baseline.Infraction, bool
 			return nil, false, nil
 		}
 	}
-	if _, err := exec.LookPath("gosec"); err != nil {
+	scanner, err := resolveScanner(ctx, util.RunCommand, exec.LookPath, repoDir, gosecScanner, flavor.GosecInstallGuide)
+	if err != nil {
 		return nil, true, fmt.Errorf("gosec is required: %w", err)
 	}
 	confPath := filepath.Join(repoDir, GosecConfigFile)
 	if !util.FileExists(confPath) {
 		return nil, true, fmt.Errorf("%s is missing: gosec requires its pinned configuration", GosecConfigFile)
 	}
-	return scanDiscoveredModules(ctx, repoDir, files, confPath)
+	return scanDiscoveredModules(ctx, repoDir, files, confPath, scanner)
 }
 
-func scanDiscoveredModules(ctx context.Context, repoDir string, files []string, confPath string) ([]baseline.Infraction, bool, error) {
+// scanDiscoveredModules scans each module of files with the scanner program and joins their findings.
+func scanDiscoveredModules(ctx context.Context, repoDir string, files []string, confPath, scanner string) ([]baseline.Infraction, bool, error) {
 	var allFindings []baseline.Infraction
 	for i := 0; i < len(files) && i < apiassets.MaxTrackedModules; i++ {
 		modDir := filepath.Join(repoDir, filepath.Dir(filepath.FromSlash(files[i])))
-		findings, err := scanModuleGosec(ctx, repoDir, modDir, confPath)
+		findings, err := scanModuleGosec(ctx, repoDir, modDir, confPath, scanner)
 		if err != nil {
 			return nil, true, err
 		}
@@ -245,12 +248,12 @@ func scanDiscoveredModules(ctx context.Context, repoDir string, files []string, 
 }
 
 // scanModuleGosec scans a module for baseline findings.
-func scanModuleGosec(ctx context.Context, repoDir, modDir, confPath string) ([]baseline.Infraction, error) {
-	return scanModuleGosecWithRunner(ctx, repoDir, modDir, confPath, util.RunCommand)
+func scanModuleGosec(ctx context.Context, repoDir, modDir, confPath, scanner string) ([]baseline.Infraction, error) {
+	return scanModuleGosecWithRunner(ctx, repoDir, modDir, confPath, scanner, util.RunCommand)
 }
 
 // scanModuleGosecWithRunner executes the baseline scan with the supplied command runner.
-func scanModuleGosecWithRunner(ctx context.Context, repoDir, modDir, confPath string, runner commandRunner) ([]baseline.Infraction, error) {
+func scanModuleGosecWithRunner(ctx context.Context, repoDir, modDir, confPath, scanner string, runner commandRunner) ([]baseline.Infraction, error) {
 	scanCtx, cancel := context.WithTimeout(ctx, gosecScanTimeout)
 	defer cancel()
 	run := retryGoCacheMiss(runner, os.Stderr)
@@ -270,11 +273,11 @@ func scanModuleGosecWithRunner(ctx context.Context, repoDir, modDir, confPath st
 		confRel = confPath
 	}
 	args := append(gosecBaseArgs(confRel), packages...)
-	out, err := runner(scanCtx, modDir, "gosec", args...)
+	out, err := runner(scanCtx, modDir, scanner, args...)
 	if err != nil && len(out) == 0 {
 		return nil, fmt.Errorf("run gosec in %s: %w", modDir, err)
 	}
-	return parseGosecOutput(repoDir, modDir, out)
+	return parseGosecOutput(repoDir, modDir, scanner, out)
 }
 
 // gosecBaseArgs supplies the same scanner configuration for both scan paths.

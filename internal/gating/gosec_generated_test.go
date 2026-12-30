@@ -61,7 +61,7 @@ func TestGosecScanPathsShareArguments(t *testing.T) {
 		baselineArgs = append([]string(nil), args...)
 		return `{"Issues":[]}`, nil
 	}
-	if _, err := scanModuleGosecWithRunner(context.Background(), dir, dir, filepath.Join(dir, ".gosec.json"), runner); err != nil {
+	if _, err := scanModuleGosecWithRunner(context.Background(), dir, dir, filepath.Join(dir, ".gosec.json"), gosecScanner, runner); err != nil {
 		t.Fatal(err)
 	}
 	if len(stageArgs) == 0 || !slices.Equal(stageArgs, baselineArgs) || slices.Contains(stageArgs, "-exclude-generated") {

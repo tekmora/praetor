@@ -1360,7 +1360,8 @@ and installs both commands from that module. Module selection raises the scanner
 `internal/toolpins/pins.go`; `TestGoSecurityVersionsMatchToolsModule` fails with an
 update instruction when Renovate moves the tools module without them.
 
-When the security stage finds no scanner on the workstation, its install advice is one command:
+The security stage runs the scanners a tools module pins ([which gosec runs](gosec.md#which-gosec-runs)). When a repository
+pins none and the workstation has none, its install advice is one command:
 through the repository's tools module where that declares the scanner, and otherwise
 `go install <package>@<version>` at the version in `internal/toolpins/pins.go`
 (`flavor.GovulnInstallGuide` and `flavor.GosecInstallGuide`,

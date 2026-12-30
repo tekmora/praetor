@@ -1,6 +1,6 @@
 # Local Git hooks
 
-Missing tools fail closed with their names and restore advice. The native hook adapters report `lefthook not found on PATH` and suggest `go -C <repo>/tools/lefthook install github.com/evilmartians/lefthook/v2`, followed by `lefthook version` for read-back. The security gate reports missing `govulncheck` or `gosec` with an install through `tools/go` where `tools/go/go.mod` declares the tool, to be run in the directory the gate ran in, and otherwise with `go install <package>@<version>` at the version Praetor pins, which works in any folder (`flavor.GovulnInstallGuide`, `flavor.GosecInstallGuide`, `TestScannerInstallHints_Positive_RunInAnEmptyFolder`). These commands select the repository's versions or the engine's pins; `scripts/test_checkpoint_hooks.py` and `TestRequireScannerRestore_3D` in `internal/gating/gating_test.go` cover the diagnostics.
+Missing tools fail closed with their names and restore advice. The native hook adapters report `lefthook not found on PATH` and suggest `go -C <repo>/tools/lefthook install github.com/evilmartians/lefthook/v2`, followed by `lefthook version` for read-back. The security gate builds `govulncheck` and `gosec` itself where `tools/go/go.mod` names them as tools and shows the error of the go command when that fails. Where the file only requires the module, it reports a missing scanner with an install through `tools/go`, to be run in the directory the gate ran in, and otherwise with `go install <package>@<version>` at the version Praetor pins, which works in any folder (`flavor.GovulnInstallGuide`, `flavor.GosecInstallGuide`, `TestScannerInstallHints_Positive_RunInAnEmptyFolder`). These commands select the repository's versions or the engine's pins; `scripts/test_checkpoint_hooks.py` and `TestRequireScannerRestore_3D` in `internal/gating/gating_test.go` cover the diagnostics.
 
 Install Lefthook 2.1.14 or newer, then run `make hooks` and `make hooks-check`.
 The configuration is tested with 2.1.14. Python 3.10 or newer, GNU Make, Git, a POSIX `sh`
@@ -1405,8 +1405,9 @@ A scoped run that takes the vulnerability check (`make check-changed` when no go
 runs, or `python3 .config/lefthook/scripts/hooks.py changed vuln <base>`) starts the
 [Go vulnerability gate](adoption-verification.md#go-vulnerabilities-and-the-openvex-document)
 with `go run ./cmd/standardsctl security govuln -- govulncheck`, over the whole module: a
-module-level finding has no package to scope by. When the full gate runs, `gate run` makes the
-same check.
+module-level finding has no package to scope by. That run takes the `govulncheck` on PATH. When the
+full gate runs, `gate run` makes the same check with the one `tools/go/go.mod` names as a tool
+([which scanner runs](gosec.md#which-gosec-runs)).
 
 CI sets `TEST_COVERPROFILE` to an explicit temporary file and obtains coverage
 from its race runs: the one inside `make verify-all` and the shards that run the

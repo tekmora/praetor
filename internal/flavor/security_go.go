@@ -41,28 +41,29 @@ const (
 
 // ScannerInstallGuide uses the tools module only when it declares the selected scanner.
 func ScannerInstallGuide(repoPath, binary, fallback string) string {
-	var module, pkg string
-	switch binary {
-	case "govulncheck":
-		module, pkg = govulnModule, govulnToolPackage
-	case "gosec":
-		module, pkg = gosecModule, gosecToolPackage
-	default:
-		return fallback
-	}
+	module, pkg := ScannerTool(binary)
 	data, err := util.ReadConfinedLimited(repoPath, gomanifest.ToolModuleFile, maxSettingBytes)
-	if err != nil || !gomanifest.DeclaresTool(data, module, pkg) {
+	if err != nil || module == "" {
 		return fallback
 	}
-	// DeclaresTool also accepts a tool directive without the requirement that selects its version.
-	pinned := slices.ContainsFunc(gomanifest.ParseManifest(data).Requires, func(req gomanifest.Requirement) bool {
-		return req.Path == module
-	})
-	if !pinned {
+	// A tool directive without the requirement selects no version.
+	if !slices.ContainsFunc(gomanifest.ParseManifest(data).Requires, func(req gomanifest.Requirement) bool { return req.Path == module }) {
 		return fallback
 	}
 	toolsDir := filepath.Join(repoPath, filepath.Dir(gomanifest.ToolModuleFile))
 	return scannerInstallCommand(toolsDir, pkg, runtime.GOOS)
+}
+
+// ScannerTool returns the module that selects the version of a Go scanner and the package that is the scanner, both empty
+// for a name that is neither.
+func ScannerTool(binary string) (module, pkg string) {
+	switch binary {
+	case "govulncheck":
+		return govulnModule, govulnToolPackage
+	case "gosec":
+		return gosecModule, gosecToolPackage
+	}
+	return "", ""
 }
 
 // scannerInstallCommand renders restore advice for the selected platform's shells.

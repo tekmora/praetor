@@ -13,6 +13,29 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
+// A file at the size limit comes out of the archive whole; one byte more is the oversized-file case below.
+func TestBootstrapArchiveKeepsFileAtLimit(t *testing.T) {
+	files, err := captureBootstrapSource(t.Context(), bootstrapSourceFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files[0] = bootstrapSourceFile{Name: "LICENSE", Data: bytes.Repeat([]byte("x"), contextopt.MaxSourceBytes)}
+	archive, err := encodeBootstrapArchive(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeBootstrapArchive(t.Context(), archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range got {
+		if file.Name == "LICENSE" && len(file.Data) == contextopt.MaxSourceBytes {
+			return
+		}
+	}
+	t.Fatal("the file at the limit came out short")
+}
+
 func TestBootstrapArchiveRejectsUntrustedContents(t *testing.T) {
 	files, err := captureBootstrapSource(t.Context(), bootstrapSourceFixture(t))
 	if err != nil {
