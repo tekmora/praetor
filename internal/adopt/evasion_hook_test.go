@@ -33,13 +33,10 @@ type evasionCase struct {
 }
 
 // emittedInterceptor writes the interceptor adoption renders and returns the interpreter
-// and script path, or skips with the reason on a host without python3 (HISS-21).
+// and script path, or skips with the reason on a host without Python (HISS-21).
 func emittedInterceptor(t *testing.T) (string, string) {
 	t.Helper()
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is not on PATH; the emitted interceptor cannot run on this leg")
-	}
+	python := testsupport.PythonInterpreter(t)
 	script := filepath.Join(t.TempDir(), "block_evasion.py")
 	mustWrite(t, script, buildBlockEvasionPY())
 	return python, script

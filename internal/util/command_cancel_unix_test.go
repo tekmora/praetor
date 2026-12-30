@@ -1,7 +1,7 @@
 //go:build unix
 
 // SIGTERM-first cancellation applies to Unix process groups; on Windows cancellation
-// terminates the direct child at once (command_bytes_other.go).
+// ends the command and its descendants at once (command_bytes_windows.go).
 
 package util
 

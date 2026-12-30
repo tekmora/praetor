@@ -1,0 +1,3 @@
+type: fixed
+title: A cancelled or timed-out command on Windows ends with every process it started, so a gate that hits its bound leaves no test process behind.
+issue: '#2371'

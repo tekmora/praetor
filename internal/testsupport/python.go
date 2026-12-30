@@ -17,8 +17,30 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// PythonInterpreter returns a python3 or python on PATH that starts and imports json and re,
-// or skips the test with the reason (HISS-21).
+// pythonProbe writes the running interpreter's own path, once json and re import.
+const pythonProbe = `import json, os, re, sys; sys.stdout.buffer.write(os.fsencode(sys.executable))`
+
+// PythonExecutable starts the interpreter command at path and returns the interpreter it runs,
+// sys.executable. A version manager's python3 is a launcher that needs its own environment to
+// find Python: a test that starts the launcher with a narrowed environment gets the launcher's
+// warnings or its failure in place of the program's output, and a program naming its
+// interpreter names another file than the one the test started.
+func PythonExecutable(ctx context.Context, path string) (string, error) {
+	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	result, err := util.RunCommandBytes(bounded, "", path, 4096, "-B", "-c", pythonProbe)
+	if err != nil {
+		return "", fmt.Errorf("probe Python interpreter %s: %w", path, err)
+	}
+	executable := string(result.Stdout)
+	if !filepath.IsAbs(executable) {
+		return "", fmt.Errorf("probe Python interpreter %s: it reports %q as its executable, want an absolute path", path, executable)
+	}
+	return executable, nil
+}
+
+// PythonInterpreter returns the interpreter behind the first python3 or python on PATH that
+// starts and imports json and re, or skips the test with the reason (HISS-21).
 func PythonInterpreter(t testing.TB) string {
 	t.Helper()
 	for _, name := range []string{"python3", "python"} {
@@ -26,11 +48,8 @@ func PythonInterpreter(t testing.TB) string {
 		if err != nil {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		_, err = util.RunCommandBytes(ctx, "", path, 4096, "-B", "-c", "import json, re")
-		cancel()
-		if err == nil {
-			return path
+		if executable, err := PythonExecutable(context.Background(), path); err == nil {
+			return executable
 		}
 	}
 	t.Skip("no working python3 or python on PATH; Python programs cannot run on this leg")

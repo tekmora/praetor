@@ -250,6 +250,11 @@ func TestCheckpointCommandTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The script names sys.executable, which is not argv[0] where python3 is a launcher.
+	python, err := testsupport.PythonExecutable(t.Context(), argv[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Plain attribute swaps, no unittest: the gate's toolchain container ships a Python without it.
 	const script = `import sys
 sys.path.insert(0, sys.argv[1])
@@ -277,14 +282,14 @@ for mode in ("native", "threaded", "wait"):
 if common_process.run_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\n')"], timeout=10) != b"ok\n":
     raise SystemExit("successful command changed")
 `
-	output, err := util.RunCommand(t.Context(), "", argv[0], "-B", "-c", script,
+	output, err := util.RunCommand(t.Context(), "", python, "-B", "-c", script,
 		filepath.Join("..", "..", checkpointScriptDir))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, line := range strings.Split(output, "\n") {
-		if !strings.Contains(line, "checkpoint command timed out after 0.1 s: "+filepath.Base(argv[0])+" -c") ||
-			len(line) > 310 || strings.Contains(line, filepath.Dir(argv[0])) {
+		if !strings.Contains(line, "checkpoint command timed out after 0.1 s: "+filepath.Base(python)+" -c") ||
+			len(line) > 310 || strings.Contains(line, filepath.Dir(python)) {
 			t.Errorf("timeout must name bounded command and original limit without full path: %q", line)
 		}
 	}

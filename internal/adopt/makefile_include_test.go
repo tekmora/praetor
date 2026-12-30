@@ -346,7 +346,9 @@ func runGNUMakeRemadeCase(t *testing.T, gnuMake, getDir string, tc remadeCase) s
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	envCtx, err := util.WithCommandEnvironment(ctx, append(os.Environ(), "LC_ALL=C", "MAKEFLAGS=", "PATH="+getDir+string(os.PathListSeparator)+os.Getenv("PATH")))
+	// GNU Make for Windows defines GET as "echo no sccs get", so its SCCS rule never starts the
+	// stub; the environment outranks a built-in default, and "get" is the default elsewhere.
+	envCtx, err := util.WithCommandEnvironment(ctx, append(os.Environ(), "LC_ALL=C", "MAKEFLAGS=", "GET=get", "PATH="+getDir+string(os.PathListSeparator)+os.Getenv("PATH")))
 	if err != nil {
 		t.Fatalf("environment: %v", err)
 	}
