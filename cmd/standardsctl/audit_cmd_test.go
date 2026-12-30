@@ -628,6 +628,15 @@ func TestAudit_Positive_PreCommitFrameworkRunner(t *testing.T) {
 		t.Fatalf("pre-commit framework runner in CI: %v\n%s", err, out)
 	}
 	mustContain(t, out, "[PASS] CI environment detected: the pre-commit framework configuration .pre-commit-config.yaml verified")
+	writeFixtureFile(t, f.dir, "lefthook.yml", "# unused\n")
+	out, err = f.audit(t)
+	if err != nil {
+		t.Fatalf("beside an unused lefthook.yml in CI: %v\n%s", err, out)
+	}
+	mustContain(t, out, ".pre-commit-config.yaml verified; lefthook.yml is not verified to run both")
+	if err := os.Remove(filepath.Join(f.dir, "lefthook.yml")); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("CI", "")
 
 	writeFixtureFile(t, f.dir, ".pre-commit-config.yaml", local)

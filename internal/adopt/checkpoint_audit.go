@@ -114,19 +114,27 @@ func checkpointReferenceDigests(ctx context.Context, root string) (map[string]st
 }
 
 // checkpointBundleDigests returns the checkout digest of every existing bundle file.
+func checkpointBundleDigests(ctx context.Context, rootDir string) (map[string]string, error) {
+	return checkoutDigests(ctx, rootDir, checkpointBundle)
+}
+
+// maxHookScripts bounds the hook scripts one digest check reads (HISS-02).
+const maxHookScripts = 32
+
+// checkoutDigests returns the checkout digest of every file of paths that exists below rootDir.
 // Consistent LF and CRLF texts share a digest with the recorded texts. Mixed endings
 // hash byte for byte, so an edited copy remains visible; only missing files have no entry.
-func checkpointBundleDigests(ctx context.Context, rootDir string) (map[string]string, error) {
-	digests := make(map[string]string, len(checkpointBundle))
-	for i := 0; i < len(checkpointBundle) && i < maxCheckpointSources; i++ {
-		rel := checkpointBundle[i]
+func checkoutDigests(ctx context.Context, rootDir string, paths []string) (map[string]string, error) {
+	digests := make(map[string]string, len(paths))
+	for i := 0; i < len(paths) && i < maxHookScripts; i++ {
+		rel := paths[i]
 		full, err := repoFile(rootDir, rel)
 		if err != nil {
 			return nil, err
 		}
 		data, exists, err := contextopt.ObserveSnapshot(ctx, full)
 		if err != nil {
-			return nil, fmt.Errorf("read checkpoint bundle file %s: %w", rel, err)
+			return nil, fmt.Errorf("read hook script %s: %w", rel, err)
 		}
 		if !exists {
 			continue

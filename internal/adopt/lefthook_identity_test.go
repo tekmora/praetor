@@ -279,8 +279,8 @@ func assertLefthookKept(t *testing.T, repoPath string, rep *AdoptReport, want st
 
 // Negative (#502): a configuration that is neither a current nor an earlier Praetor rendering
 // is the repository's. A plain run and --force both keep it byte for byte and do not activate
-// it, and the reason names the generated jobs it lacks and the job it adds; the audit checks
-// only that lefthook.yml exists, so --force has nothing to restore.
+// it, and the reason names the generated jobs it lacks and the job it adds; --force has nothing
+// to restore, and the audit judges what the kept file runs.
 func TestAdopt_Negative_ForeignLefthookKeptWithAndWithoutForce(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		repoPath, rep := adoptLefthookFixture(t, "foreign-lefthook", foreignLefthook, force)
