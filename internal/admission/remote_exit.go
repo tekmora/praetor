@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -27,9 +29,58 @@ const ExitMachineLost = 74
 
 const remoteStepExitPrefix = "praetor-admit-step-complete "
 
+// localOutput passes output of a remote step on to a writer of the caller and keeps the first error of that writer: the
+// status the step reported says nothing about it.
+type localOutput struct {
+	stream string
+	inner  io.Writer // nil discards
+	err    error
+}
+
+// Write forwards p to the writer of the caller.
+func (o *localOutput) Write(p []byte) (int, error) {
+	if o.inner == nil {
+		return len(p), nil
+	}
+	n, err := o.inner.Write(p)
+	if o.err == nil {
+		o.err = err
+	}
+	return n, err
+}
+
+// stepStdout is the standard output of an SSH run: a file, which SSH writes itself, as it is, any other writer behind
+// failed, which keeps its error.
+func stepStdout(stdout io.Writer) (out io.Writer, failed *localOutput) {
+	failed = &localOutput{stream: "standard output", inner: stdout}
+	if _, direct := stdout.(*os.File); direct || stdout == nil {
+		return stdout, failed
+	}
+	return failed, failed
+}
+
+// outputFailure names output of the step that a writer of the caller did not take. known already holds the error of an
+// SSH run that ended by it.
+func outputFailure(name string, known error, outputs ...*localOutput) error {
+	var failures []error
+	for _, output := range outputs {
+		if output.err != nil && !errors.Is(known, output.err) {
+			failures = append(failures, fmt.Errorf("executor %s: %s of the step is cut here: %w", name, output.stream, output.err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// sessionCut tells whether the SSH session itself failed, and not a writer of the caller alone.
+func sessionCut(sshErr error, outputs ...*localOutput) bool {
+	return sshErr != nil && !slices.ContainsFunc(outputs, func(output *localOutput) bool {
+		return output.err != nil && errors.Is(sshErr, output.err)
+	})
+}
+
 // remoteStepStderr passes the standard error of a remote step on and reads the end line of the workspace script from it.
 type remoteStepStderr struct {
-	inner        io.Writer
+	out          localOutput
 	marker       string // the end line of this run up to its status: the prefix and the word of this run
 	tail         []byte
 	stepFinished bool
@@ -39,7 +90,7 @@ type remoteStepStderr struct {
 // newRemoteStepStderr reads the end line of the run whose input began with word: neither the bare prefix nor the line of
 // another run counts, one the step itself started at the same commit included.
 func newRemoteStepStderr(inner io.Writer, word string) *remoteStepStderr {
-	return &remoteStepStderr{inner: inner, marker: remoteStepExitPrefix + word + " "}
+	return &remoteStepStderr{out: localOutput{stream: "standard error", inner: inner}, marker: remoteStepExitPrefix + word + " "}
 }
 
 // Write scans standard error output for the end line and forwards bytes to the inner writer.
@@ -50,10 +101,7 @@ func (w *remoteStepStderr) Write(p []byte) (int, error) {
 	}
 	keep := len(w.marker) + 8 // the line with its status and newline
 	w.tail = append(w.tail[:0], combined[max(0, len(combined)-keep):]...)
-	if w.inner == nil {
-		return len(p), nil
-	}
-	return w.inner.Write(p)
+	return w.out.Write(p)
 }
 
 // stepExitStatus reads the status of the last end line in buf. A line cut before its newline names none.

@@ -189,12 +189,13 @@ func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapsh
 	}()
 	command := remoteCommand(executor, step, snapshot, timeout, jobs, memoryMaxBytes)
 	stepErr := newRemoteStepStderr(step.Stderr, word)
+	stdout, stepOut := stepStdout(step.Stdout)
 	args, err := executor.sshArgs(ctx, command)
 	if err != nil {
 		return 0, errors.Join(err, input.Close(), closeLease(lease), <-transfer)
 	}
 	sshCtx, finishSSH := remoteSSHContext(ctx, lease)
-	sshErr := util.RunCommandPassthrough(util.WithCommandContextCancellation(sshCtx), "", "ssh", input, step.Stdout, stepErr, args...)
+	sshErr := util.RunCommandPassthrough(util.WithCommandContextCancellation(sshCtx), "", "ssh", input, stdout, stepErr, args...)
 	sshErr = errors.Join(sshErr, finishSSH())
 	closeErr := errors.Join(input.Close(), closeLease(lease))
 	copyErr := <-transfer
@@ -202,7 +203,8 @@ func runRemoteSnapshot(ctx context.Context, executor Executor, step Step, snapsh
 		return 0, errors.Join(copyErr, closeErr)
 	}
 	code, err := remoteRunFailure(ctx, executor.Name, stepErr, sshErr)
-	return code, errors.Join(err, closeErr, noteUnlisted(step, executor.Name, sshErr != nil && code == 0 && err == nil))
+	unlisted := noteUnlisted(step, executor.Name, code == 0 && err == nil && sessionCut(sshErr, stepOut, &stepErr.out))
+	return code, errors.Join(err, outputFailure(executor.Name, err, stepOut, &stepErr.out), closeErr, unlisted)
 }
 
 // remoteSSHContext keeps SSH open briefly after the step context ends so the remote watcher

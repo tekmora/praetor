@@ -585,6 +585,40 @@ func TestAdmitExecutorLease_Negative_PastCapRefused(t *testing.T) {
 	assertRefusedAtLeaseCap(t, leaseDir, maxExecutorLeaseFiles+1)
 }
 
+// TestAdmitExecutorLease_FullOfLiveLeases refuses one lease more than a later count reads, without a cap on the steps too,
+// so the leases stay countable; one that ends makes room.
+func TestAdmitExecutorLease_FullOfLiveLeases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("remote executor leases require Unix advisory file locks")
+	}
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	releaseFirst := holdUncappedLease(t, 1)
+	for i := 2; i <= maxExecutorLeaseFiles; i++ {
+		t.Cleanup(holdUncappedLease(t, i))
+	}
+	assertRefusedAtLeaseCap(t, filepath.Join(runtimeDir, executorLeasesDir, "home"), maxExecutorLeaseFiles)
+	if count, err := runningExecutorSteps(t.Context(), "home"); err != nil || count != maxExecutorLeaseFiles {
+		t.Fatalf("a full folder is no longer countable: %d, %v", count, err)
+	}
+	releaseFirst()
+	t.Cleanup(holdUncappedLease(t, maxExecutorLeaseFiles))
+}
+
+// holdUncappedLease takes a lease without a cap that is the live one number want, and returns what ends it.
+func holdUncappedLease(t *testing.T, want int) (release func()) {
+	t.Helper()
+	count, end, err := AdmitExecutorLease(t.Context(), "home", 0)
+	if err != nil || count != want {
+		t.Fatalf("lease %d: count %d, %v", want, count, err)
+	}
+	return func() {
+		if err := end(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // assertRefusedAtLeaseCap verifies that AdmitExecutorLease refuses with ErrExecutorLeaseCap and removes its own lock file.
 func assertRefusedAtLeaseCap(t *testing.T, leaseDir string, wantRemaining int) {
 	t.Helper()

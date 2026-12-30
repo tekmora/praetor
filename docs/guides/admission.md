@@ -430,7 +430,7 @@ directory below `/`. `memory_gib` is a positive integer; when present, `cores` i
 the pod cgroup. `cpu-offload` is the supported class. Home executors run in a pod whose cgroup
 is the memory barrier: the pod carries a small CPU request, a memory limit equal to the step's
 `MemoryMax`, and an `emptyDir` workspace. The executor needs a POSIX login shell, Bash, Git, GNU
-coreutils 8.31 or later and `setsid` of util-linux over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
+coreutils 8.31 or later and `setsid` and `flock` of util-linux over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
 workstation.
 
 Admission reads `/proc/loadavg`, `/proc/meminfo`, and the pod cgroup counters under
@@ -488,13 +488,17 @@ cannot remove its working folder, the step is red. A connection that drops at th
 green, and for a step sent with `--remote` admit then says that the note on what the step wrote into the
 checkout may be missing.
 
-If the SSH session ends before the report (for example SSH status 255, wrapper signal exit 129, 130 or
-143, a reset, or the pod gone), the machine is lost and nothing about the step was judged. Admit says
+If the connection ends before the report (SSH status 255 after a reset or with the pod gone, or a stopped
+wrapper with status 129, 130 or 143), the machine is lost and nothing about the step was judged. Admit says
 `executor <name> lost the step mid-run (evicted or unreachable): machine lost, nothing about the step
 was judged`, exits 74 and does not rerun on its own. The step may have run in part or whole: check what
 it already did before you run it again. A step that never started, because no executor was admitted
 within `--wait`, ends with 75, so the status tells the two apart. A step that ends with 74 or 75 on its
-own keeps it, and a line says `status 74 is the step's own` or `status 75 is the step's own`. Pass
+own keeps it, and a line says `status 74 is the step's own` or `status 75 is the step's own`. Any other
+status without a report is passed on too, and it alone does not say whether the step ran: 124 and 137 mean
+that it ran up to `--timeout`, and a refusal before the step, as with status 1 where the memory limit of the
+pod is not the declared one, always has a line of the script on stderr. Take a step as not started only
+where that line says so. Pass
 `--fallback=local` to run a lost step again on the workstation, so only for a step that is safe to run
 twice; the command prints the substitution on stderr. The remote session removes the folder of its own
 run as it exits, after a failed step, a cancel or a lost connection too, also when its stderr is already
@@ -546,13 +550,16 @@ for the pod, 34 GiB for the folder and 10 GiB of caches in the home folder, the 
 
 An executor may publish the number itself, a whole number of GiB in
 `/etc/praetor-admit/workspace-gib`. Admission then judges by the smaller of the published and the declared
-one, also where the inventory declares none. A file that holds anything else holds the executor by name.
+one, also where the inventory declares none. An empty file, or one of blanks alone, publishes no limit. A
+file that holds anything else holds the executor by name.
 
 #### How the folder is read
 
 `du` of a folder with a million files takes several seconds, longer while the executor works. So it does
 not run inside the probe. The probe starts it detached, one at a time on an executor and under a bound of
-300 seconds, and keeps what it wrote in `.praetor-admit-du` in the work folder:
+300 seconds, and keeps what it wrote in `.praetor-admit-du` in the work folder. `flock` on
+`.praetor-admit-du.flock` beside it keeps a second one away; the lock ends with the `du` that holds it, so a
+killed one leaves none:
 
 | Age of the kept reading | What the probe does |
 | :--- | :--- |
@@ -581,6 +588,7 @@ missing process do not prove that nobody works there.
 | :--- | :--- | :--- |
 | `workspace room ... < ... floor` | the folder or the disk is full | wait for running steps; with none, remove leftovers |
 | `workspace use unread: du is still reading the folder` | no reading young enough yet | wait |
+| `workspace use unread: du could not start` | the SSH user may not write into the work folder, or the lock file there cannot be used | the cause in the line |
 | `workspace use unread: du over its 300s bound` | too much to read at all | wait for running steps; with none, remove leftovers |
 | `workspace use unread: ... Permission denied` | a folder `du` may not read, such as one of mode 000 | `chmod u+rwx` or remove it |
 | `workspace free space unread: ...` | `df` could not read the folder | check that the folder exists |

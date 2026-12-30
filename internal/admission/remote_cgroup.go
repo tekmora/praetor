@@ -166,9 +166,10 @@ func memoryInUse(current uint64, memoryStat []byte) uint64 {
 // compressed swap (zswap) too.
 var memoryUseCounters = []string{"anon", "file", "kernel", "sock", "inactive_file"}
 
-// lackingPrograms names, on one line, what the remote workspace script starts a step with and the executor does not have.
-const lackingPrograms = `lacking=; command -v setsid >/dev/null 2>&1 || lacking="setsid (util-linux)"; ` +
-	`env --default-signal=INT,QUIT true 2>/dev/null || lacking="$lacking env --default-signal (GNU coreutils 8.31)"; echo "$lacking"; `
+// lackingPrograms names, on one line, what the executor does not have of the programs that start a step and that keep the
+// reading of its work folder to one at a time.
+const lackingPrograms = `lacking=; for name in setsid flock; do command -v "$name" >/dev/null 2>&1 || lacking="$lacking $name (util-linux)"; done; ` +
+	`env --default-signal=INT,QUIT true 2>/dev/null || lacking="$lacking env --default-signal (GNU coreutils 8.31)"; echo "${lacking# }"; `
 
 // remoteProbeCommand constructs the shell command for reading load, memory, cgroup and work folder metrics of an
 // executor, and the programs it lacks; the floor says how much of the work folder is read.

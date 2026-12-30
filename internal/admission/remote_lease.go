@@ -70,6 +70,10 @@ func reserveLease(ctx context.Context, name string, roots []*os.Root, limit int)
 	if err != nil || limit > 0 && count >= limit {
 		return count, nil, err
 	}
+	if count >= maxExecutorLeaseFiles {
+		// One lease more would make every later count refuse, this step's own end included.
+		return 0, nil, executorLeaseCapError(name)
+	}
 	sessionKey := ""
 	if name == localExecutor {
 		sessionKey = currentSessionKey()

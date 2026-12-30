@@ -24,12 +24,13 @@ func TestRemoteProbe_NamesTheLackingPrograms(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the probe runs in the Linux pod of an executor")
 	}
-	const noSetsid, oldEnv = "setsid (util-linux)", "env --default-signal (GNU coreutils 8.31)"
+	const noSetsid, noFlock, oldEnv = "setsid (util-linux)", "flock (util-linux)", "env --default-signal (GNU coreutils 8.31)"
 	for _, tc := range []struct{ name, without, want string }{
 		{"all there", "", ""},
 		{"no setsid", "setsid", noSetsid},
 		{"env without the switch", "env", oldEnv},
-		{"neither", "setsid env", noSetsid + " " + oldEnv},
+		{"no flock", "flock", noFlock},
+		{"none of them", "setsid flock env", noSetsid + " " + noFlock + " " + oldEnv},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sections := probeWithout(t, tc.without)
@@ -44,12 +45,12 @@ func TestRemoteProbe_NamesTheLackingPrograms(t *testing.T) {
 	}
 }
 
-// probeWithout runs the probe with a PATH that holds the programs it starts, without setsid and with an env that knows no
+// probeWithout runs the probe with a PATH that holds the programs it starts, without setsid or flock and with an env that knows no
 // switch where without names them.
 func probeWithout(t *testing.T, without string) [][]byte {
 	t.Helper()
 	bin := t.TempDir()
-	for _, name := range []string{"sh", "timeout", "cat", "true", "env", "setsid"} {
+	for _, name := range []string{"sh", "timeout", "cat", "true", "env", "setsid", "flock"} {
 		found, err := exec.LookPath(name)
 		if err != nil {
 			t.Skipf("no %s on PATH: %v", name, err)

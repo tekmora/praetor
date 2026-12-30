@@ -106,13 +106,22 @@ func ReadExecutors(filename string) ([]Executor, error) {
 		}
 		names[e.Name] = true
 		// Leases are kept under the name: a second name for one machine would count its steps apart.
-		machine := net.JoinHostPort(strings.ToLower(strings.TrimSuffix(e.SSHHost, ".")), strconv.Itoa(effectiveSSHPort(e.SSHPort)))
+		machine := net.JoinHostPort(machineHost(e.SSHHost), strconv.Itoa(effectiveSSHPort(e.SSHPort)))
 		if other := machines[machine]; other != "" {
 			return nil, fmt.Errorf("executors %q and %q name the same host and port %s: give a machine one entry", other, e.Name, machine)
 		}
 		machines[machine] = e.Name
 	}
 	return executors, nil
+}
+
+// machineHost is the one spelling of a host by which two entries name the same machine: an address in its canonical
+// form, a name in lower case without its closing dot.
+func machineHost(host string) string {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 // decodeExecutors decodes the published document when the content is an object, else the bare array.

@@ -36,42 +36,48 @@ var (
 	errScanBound = errors.New("over its " + usageScanLimit + " bound")
 	// errStillReading marks a work folder without a reading that admission can judge by, while du reads it.
 	errStillReading = errors.New("du is still reading the folder")
+	// errNotStarted marks a work folder whose reading cannot begin.
+	errNotStarted = errors.New("du could not start")
 )
 
 // usageRefreshScript reads what the folders below "$1" hold, for the probe that started it and every later one. It writes
 // the result beside them: the time it began, rc=STATUS of du, the first complaint that is not a file that vanished while
 // du read, and then, each ended by NUL, "BYTES CHANGED PATH" for the whole folder and for its three largest folders.
-// The lock folder it was started with holds its files and goes when it ends.
+// The probe that starts it opened the lock file as descriptor 9 and holds its lock, which this script and its du inherit:
+// the lock ends with the last of them, however they end, so none is left behind. Only its holder touches the work folder.
 const usageRefreshScript = `export LC_ALL=C
-state=$1/.praetor-admit-du lock=$1/.praetor-admit-du.lock
-trap 'rm -rf -- "$lock"' EXIT
+state=$1/.praetor-admit-du work=$1/.praetor-admit-du.work tab=$(printf '\t')
+trap 'rm -rf -- "$work"' EXIT
+rm -rf -- "$work"
+mkdir -- "$work" || exit
 start=$(date +%s) rc=0
-timeout --kill-after=1s ` + usageScanLimit + ` du -0 -xD -B1 --max-depth=1 -- "$1" >"$lock/raw" 2>"$lock/err" || rc=$?
-complaint=$(grep -v ': No such file or directory$' "$lock/err" | head -n 1 | cut -c 1-300)
-tab=$(printf '\t')
+timeout --kill-after=1s ` + usageScanLimit + ` du -0 -xD -B1 --max-depth=1 -- "$1" >"$work/raw" 2>"$work/err" || rc=$?
+complaint=$(grep -v ': No such file or directory$' "$work/err" | head -n 1 | cut -c 1-300)
 {
     printf '%s\n' "$start" "rc=$rc" "$complaint"
-    grep -z -v '/\.praetor-admit-du[^/]*$' "$lock/raw" | sort -z -rn | head -z -n 4 |
+    grep -z -v -F -- "$tab$work" "$work/raw" | sort -z -rn | head -z -n 4 |
         xargs -0 -r -n 1 sh -c 'b=${1%%"$0"*} p=${1#*"$0"}; printf "%s %s %s\000" "$b" "$(stat -c %Y -- "$p" 2>/dev/null)" "$p"' "$tab"
-} >"$lock/state" && mv -fT -- "$lock/state" "$state"
+} >"$work/state" && mv -fT -- "$work/state" "$state"
 `
 
 // workspaceProbeScript reads the work folder "$1", each reading as one probe section. With "$2" set: the free space below
 // it, as what df printed and then rc=STATUS, and the limit the executor publishes, where it does. With "$3" set, or with
 // a published limit: the time on the executor and the last reading of usageRefreshScript, which is "$4". A reading older
-// than two minutes starts that script detached, one at a time, and the probe waits up to six seconds for it; a lock older
-// than the bound of its du is left from a script that was killed. The shell only passes entry names on: it never reads or
-// computes with one. The text stays free of single quotes.
+// than two minutes starts that script detached, one at a time under a lock file that stays, and the probe waits up to six
+// seconds for it. Where the script cannot start, the cause stands in place of a reading. The shell only passes entry names
+// on: it never reads or computes with one. The text stays free of single quotes.
 const workspaceProbeScript = `export LC_ALL=C; ` +
 	`if [ -n "$2" ]; then { df -B1 --output=avail -- "$1"; echo "rc=$?"; } 2>&1; fi; echo ` + cgroupSectionEnd +
 	`published=${PRAETOR_ADMIT_LIMIT_FILE:-` + publishedLimitFile + `}; ` +
 	`if [ -n "$2" ] && [ -e "$published" ]; then cat -- "$published" 2>&1; set -- "$1" "$2" y "$4"; fi; echo ` + cgroupSectionEnd +
-	`if [ -n "$2" ] && [ -n "$3" ]; then state=$1/.praetor-admit-du lock=$1/.praetor-admit-du.lock at=0; ` +
+	`if [ -n "$2" ] && [ -n "$3" ]; then state=$1/.praetor-admit-du lock=$1/.praetor-admit-du.flock at=0; ` +
 	`if [ -f "$state" ]; then { read -r at <"$state"; } 2>/dev/null; case $at in ""|*[!0-9]*) at=0 ;; esac; fi; ` +
-	`if [ $(($(date +%s) - at)) -ge 120 ]; then find "$lock" -maxdepth 0 -mmin +6 -exec rm -rf -- {} + 2>/dev/null; ` +
-	`if mkdir -- "$lock" 2>/dev/null; then setsid sh -c "$4" praetor-du "$1" </dev/null >/dev/null 2>&1 & fi; ` +
-	`i=0; while [ -d "$lock" ] && [ "$i" -lt 60 ]; do sleep 0.1; i=$((i + 1)); done; fi; ` +
-	`date +%s; if [ -f "$state" ]; then cat -- "$state"; fi; fi; echo ` + cgroupSectionEnd
+	`if [ $(($(date +%s) - at)) -ge 120 ]; then ` +
+	`why=; if [ ! -w "$1" ]; then why="the folder is not writable"; else why=$({ { if flock -n -E 75 9; then ` +
+	`setsid sh -c "$4" praetor-du "$1" </dev/null >/dev/null 2>&1 & elif [ $? -ne 75 ]; then echo "flock failed"; fi; } 9>>"$lock"; } 2>&1); fi; ` +
+	`if [ -n "$why" ]; then state=; date +%s; date +%s; printf "%s\n" "rc=start" "$(printf "%s" "$why" | tr "\n" " ")"; ` +
+	`else flock -w 6 "$lock" true 2>/dev/null; fi; fi; ` +
+	`if [ -n "$state" ]; then date +%s; if [ -f "$state" ]; then cat -- "$state"; fi; fi; fi; echo ` + cgroupSectionEnd
 
 // probeWords are the arguments of workspaceProbeScript. A floor of 0 reads nothing of the folder, and du runs only where
 // a limit is declared or published.
@@ -177,6 +183,8 @@ func usageFault(age time.Duration, status, complaint string, found bool) error {
 	switch {
 	case age > usageMaxAge:
 		return fmt.Errorf("%w, and its last reading is %s old", errStillReading, age)
+	case status == "start":
+		return fmt.Errorf("%w: %.400q", errNotStarted, complaint)
 	case status == "124" || status == "137":
 		return fmt.Errorf("du %w", errScanBound)
 	case complaint != "" || status != "0" && status != "1":
@@ -279,6 +287,8 @@ func unreadUseNext(disk workspaceReading) string {
 	switch {
 	case errors.Is(disk.usedErr, errStillReading):
 		return "wait, a later reading takes what du writes"
+	case errors.Is(disk.usedErr, errNotStarted):
+		return "let the SSH user write into the work folder and its files .praetor-admit-du*"
 	case errors.Is(disk.usedErr, errScanBound):
 		return clearNext(disk)
 	case strings.Contains(util.FailureText(disk.usedErr), "Permission denied"):

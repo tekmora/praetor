@@ -159,15 +159,18 @@ func TestReadExecutors_FullLegacyArray(t *testing.T) {
 func TestReadExecutors_OneMachineTwice(t *testing.T) {
 	const rest = `"ssh_user":"runner","workspace_root":"/workspace","memory_gib":8,"class":"cpu-offload"}`
 	for _, tc := range []struct {
-		second  string
-		refused bool
+		first, second string
+		refused       bool
 	}{
-		{`"ssh_host":"build.example.invalid","ssh_port":22`, true},
-		{`"ssh_host":"Build.Example.invalid."`, true},
-		{`"ssh_host":"build.example.invalid","ssh_port":2222`, false},
-		{`"ssh_host":"other.example.invalid"`, false},
+		{"build.example.invalid", `"ssh_host":"build.example.invalid","ssh_port":22`, true},
+		{"build.example.invalid", `"ssh_host":"Build.Example.invalid."`, true},
+		{"build.example.invalid", `"ssh_host":"build.example.invalid","ssh_port":2222`, false},
+		{"build.example.invalid", `"ssh_host":"other.example.invalid"`, false},
+		{"2001:db8::1", `"ssh_host":"2001:0DB8:0:0:0:0:0:1"`, true},
+		{"192.0.2.1", `"ssh_host":"::ffff:192.0.2.1"`, true},
+		{"2001:db8::1", `"ssh_host":"2001:db8::2"`, false},
 	} {
-		list := `[{"name":"a","ssh_host":"build.example.invalid",` + rest + `,{"name":"b",` + tc.second + `,` + rest + `]`
+		list := `[{"name":"a","ssh_host":"` + tc.first + `",` + rest + `,{"name":"b",` + tc.second + `,` + rest + `]`
 		file := filepath.Join(t.TempDir(), "executors.json")
 		if err := os.WriteFile(file, []byte(list), 0o600); err != nil {
 			t.Fatal(err)

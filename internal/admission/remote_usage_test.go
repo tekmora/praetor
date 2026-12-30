@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,17 +53,15 @@ func duRuns(t *testing.T, runs string) int {
 	return strings.Count(string(data), "x")
 }
 
+// readingLock is the lock file of a reading in the work folder.
+const readingLock = ".praetor-admit-du.flock"
+
 // awaitRefresh waits until no reading of root is running any more, so the test leaves no process behind.
 func awaitRefresh(t *testing.T, root string) {
 	t.Helper()
-	lock := filepath.Join(root, ".praetor-admit-du.lock")
-	for range 600 {
-		if _, err := os.Stat(lock); errors.Is(err, os.ErrNotExist) {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
+	if _, err := util.RunCommandBytes(t.Context(), "", "flock", 1<<10, "-w", "30", filepath.Join(root, readingLock), "true"); err != nil {
+		t.Fatalf("a reading of %s still runs after 30 s: %v", root, err)
 	}
-	t.Fatalf("a reading of %s still runs after 30 s", root)
 }
 
 // keepReading writes the state a reading of root leaves, as one that began age ago and found bytes in the whole folder.
@@ -124,23 +123,150 @@ func TestRemoteProbe_KeptReading(t *testing.T) {
 	}
 }
 
-// TestRemoteProbe_ReadingLock leaves a reading that runs alone and replaces the lock a killed one left.
+// TestRemoteProbe_ReadingLock leaves a reading that runs alone, however long ago its files changed.
 func TestRemoteProbe_ReadingLock(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		age  time.Duration
-		runs int
-	}{{"a reading runs", time.Minute, 0}, {"left by a killed reading", 10 * time.Minute, 1}} {
-		t.Run(tc.name, func(t *testing.T) {
+	_, root := plantWorkFolder(t)
+	runs, lock := plantDu(t, total(9)), filepath.Join(root, readingLock)
+	ctx, release := context.WithCancel(t.Context())
+	var holder sync.WaitGroup
+	holder.Go(func() {
+		if _, err := util.RunCommandBytes(ctx, "", "flock", 1<<10, lock, "sleep", "60"); ctx.Err() == nil {
+			t.Errorf("the lock ended early: %v", err)
+		}
+	})
+	defer holder.Wait()
+	defer release()
+	awaitLock(t, lock)
+	long := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(lock, long, long); err != nil {
+		t.Fatal(err)
+	}
+	if got := probedWorkspace(t, root); duRuns(t, runs) != 0 || !errors.Is(got.usedErr, errStillReading) {
+		t.Errorf("%d du runs beside a running one: %+v", duRuns(t, runs), got)
+	}
+}
+
+// awaitLock waits until another process holds the lock file.
+func awaitLock(t *testing.T, lock string) {
+	t.Helper()
+	for range 200 {
+		if _, err := util.RunCommandBytes(t.Context(), "", "flock", 1<<10, "-n", lock, "true"); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("no process took the lock")
+}
+
+// killReadingScript finds, for a planted du, the script that started it: the parent of its timeout, and nothing else.
+const killReadingScript = `read -r _ _ _ script _ </proc/$PPID/stat
+tr '\0' ' ' </proc/$script/cmdline | grep -q praetor-du || exit 9
+`
+
+// TestRemoteProbe_KilledReading kills a reading with its du: the next probe reads anew at once and drops what it left.
+func TestRemoteProbe_KilledReading(t *testing.T) {
+	eachWorkspaceShell(t, func(t *testing.T) {
+		_, root := plantWorkFolder(t)
+		// The du of the first reading kills the script that started it, the parent of its timeout, and then itself.
+		once := filepath.Join(t.TempDir(), "once")
+		runs := plantDu(t, `if mkdir `+util.QuotePOSIXShellArg(once)+` 2>/dev/null; then
+`+killReadingScript+`kill -KILL "$script" "$PPID" $$
+fi
+`+total(9))
+		if got := probedWorkspace(t, root); !errors.Is(got.usedErr, errStillReading) {
+			t.Fatalf("the killed reading: %+v", got)
+		}
+		if _, err := os.Stat(filepath.Join(root, ".praetor-admit-du.work")); err != nil {
+			t.Fatalf("the killed reading left no files, so the case proves nothing: %v", err)
+		}
+		if got := probedWorkspace(t, root); got.usedErr != nil || got.used != 9 || duRuns(t, runs) != 2 {
+			t.Errorf("after a killed reading: %+v, %d du runs", got, duRuns(t, runs))
+		}
+	})
+}
+
+// TestRemoteProbe_OrphanedDu kills the script of a reading and leaves its du at work: while that runs, no second one starts.
+func TestRemoteProbe_OrphanedDu(t *testing.T) {
+	_, root := plantWorkFolder(t)
+	busy, beside := filepath.Join(t.TempDir(), "busy"), filepath.Join(t.TempDir(), "beside")
+	runs := plantDu(t, `mkdir `+util.QuotePOSIXShellArg(busy)+` || : >`+util.QuotePOSIXShellArg(beside)+"\n"+
+		killReadingScript+`kill -KILL "$script"
+sleep 2; rmdir `+util.QuotePOSIXShellArg(busy))
+	for range 2 {
+		if got := probedWorkspace(t, root); !errors.Is(got.usedErr, errStillReading) {
+			t.Errorf("a reading whose script is gone: %+v", got)
+		}
+	}
+	awaitRefresh(t, root)
+	if _, err := os.Stat(beside); !errors.Is(err, os.ErrNotExist) || duRuns(t, runs) != 2 {
+		t.Errorf("a du ran beside another: %v, %d du runs, want 2 in turn", err == nil, duRuns(t, runs))
+	}
+}
+
+// TestRemoteProbe_CannotStart names the cause where a reading cannot begin, and asks nobody to wait for one.
+func TestRemoteProbe_CannotStart(t *testing.T) {
+	eachWorkspaceShell(t, func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			plant func(root string) error
+			cause string
+		}{
+			"folder at the lock path": {func(root string) error {
+				plantAged(t, filepath.Join(root, readingLock), 0)
+				return nil
+			}, "directory"},
+			"folder not writable": {func(root string) error { return os.Chmod(root, 0o500) }, "not writable"}, // #nosec G302 -- a directory needs the owner search bit
+		} {
+			if name == "folder not writable" && os.Geteuid() == 0 {
+				continue // root writes everywhere
+			}
 			_, root := plantWorkFolder(t)
 			runs := plantDu(t, total(9))
-			lock := filepath.Join(root, ".praetor-admit-du.lock")
-			plantAged(t, lock, tc.age)
-			probedWorkspace(t, root)
-			if duRuns(t, runs) != tc.runs {
-				t.Errorf("%d du runs, want %d", duRuns(t, runs), tc.runs)
+			if err := tc.plant(root); err != nil {
+				t.Fatal(err)
+			}
+			got := probedWorkspace(t, root)
+			_, text := workspaceGate(20, got, workspaceFloorBytes)
+			if !errors.Is(got.usedErr, errNotStarted) || !strings.Contains(strings.ToLower(text), tc.cause) || !strings.Contains(text, "next: let the SSH user write") || duRuns(t, runs) != 0 {
+				t.Errorf("%s: %q, %d du runs", name, text, duRuns(t, runs))
+			}
+			// nosemgrep: go_file-permissions_rule-fileperm, go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the test folder gets its owner bits back so it can be removed
+			if err := os.Chmod(root, 0o700); err != nil { // #nosec G302 -- as above
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+// TestRemoteProbe_ManyAtOnce starts many probes beside a reading that was killed: one reads, and each of them gets a
+// whole reading.
+func TestRemoteProbe_ManyAtOnce(t *testing.T) {
+	_, root := plantWorkFolder(t)
+	runs := plantDu(t, "sleep 1; "+total(9))
+	plantAged(t, filepath.Join(root, ".praetor-admit-du.work"), time.Hour)
+	t.Setenv("PRAETOR_ADMIT_LIMIT_FILE", filepath.Join(t.TempDir(), "none"))
+	var probes sync.WaitGroup
+	for range 8 {
+		probes.Go(func() {
+			if got, err := tryExecutorFolder(t.Context(), Executor{WorkspaceRoot: root, WorkspaceGiB: 20}); err != nil || got.usedErr != nil || got.used != 9 {
+				t.Errorf("%+v, %v", got, err)
 			}
 		})
+	}
+	probes.Wait()
+	if duRuns(t, runs) != 1 {
+		t.Errorf("%d du runs, want 1", duRuns(t, runs))
+	}
+}
+
+// TestRemoteProbe_RootNamedLikeItsFiles reads a work folder whose own name begins as the files of a reading do.
+func TestRemoteProbe_RootNamedLikeItsFiles(t *testing.T) {
+	for _, name := range []string{".praetor-admit-du-work", ".praetor-admit-du.work", ".praetor-admit-du"} {
+		root := filepath.Join(t.TempDir(), name)
+		plantAged(t, root, 0)
+		plantFilled(t, filepath.Join(root, "big"), 1<<20)
+		if got := probedWorkspace(t, root); got.usedErr != nil || got.used < 1<<20 || len(got.folders) != 1 || got.folders[0].name != "big" {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
 }
 
@@ -317,15 +443,24 @@ exec `+util.QuotePOSIXShellArg(found)+` "$@"`)
 // probeExecutorFolder runs the probe of an executor on this host and reads its three work folder sections.
 func probeExecutorFolder(t *testing.T, e Executor) workspaceReading {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	out, err := util.RunCommandBytes(ctx, "", "sh", 64<<10, "-c", remoteProbeCommand(e, workspaceFloorBytes))
-	if err != nil {
-		t.Fatalf("probe: %v %s", err, out.Stderr)
-	}
-	sections, err := parseRemoteProbeSections(out.Stdout)
+	reading, err := tryExecutorFolder(t.Context(), e)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return readWorkspace(e.WorkspaceRoot, sections[8], sections[9], sections[10])
+	return reading
+}
+
+// tryExecutorFolder is probeExecutorFolder for a goroutine, which may not end the test.
+func tryExecutorFolder(ctx context.Context, e Executor) (workspaceReading, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := util.RunCommandBytes(ctx, "", "sh", 64<<10, "-c", remoteProbeCommand(e, workspaceFloorBytes))
+	if err != nil {
+		return workspaceReading{}, fmt.Errorf("probe: %w %s", err, out.Stderr)
+	}
+	sections, err := parseRemoteProbeSections(out.Stdout)
+	if err != nil {
+		return workspaceReading{}, err
+	}
+	return readWorkspace(e.WorkspaceRoot, sections[8], sections[9], sections[10]), nil
 }
