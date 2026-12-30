@@ -1,0 +1,2 @@
+type: added
+title: '`praetorctl gate run --require-declared-verify` rejects a run in which the repository''s own `make verify-all` did not run and pass, so with `--admit-unsupported` a pre-push hook of a repository without a toolchain stage needs no second job for it. Flags for make from the environment no longer reach that command, except `-jN`'

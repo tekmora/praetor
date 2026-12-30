@@ -67,9 +67,9 @@ func splitGateSubcommand(args []string) (string, []string) {
 	return args[0], args[1:]
 }
 
-// runGateRun runs the gated pipeline. It registers --admit-unsupported as a literal, the form the
-// documentation reference check reads flag names from; it is gating.AdmitUnsupportedFlag, which
-// TestGateRun_Positive_AdmitUnsupportedReachesPipeline dispatches, so the two cannot drift apart.
+// runGateRun runs the gated pipeline. It registers --admit-unsupported and --require-declared-verify as literals, the form the
+// documentation reference check reads flag names from; they are gating.AdmitUnsupportedFlag and gating.RequireDeclaredVerifyFlag, which
+// the TestGateRun_Positive tests of both dispatch, so literal and constant cannot drift apart.
 func runGateRun(args []string) error {
 	fs := flag.NewFlagSet("gate run", flag.ContinueOnError)
 	path := fs.String("path", ".", "Path to repository to verify against gating pipeline")
@@ -88,6 +88,9 @@ func runGateRun(args []string) error {
 		"Admit, without a receipt, a repository whose root holds neither a go.mod nor a Cargo.lock: "+
 			"every stage still runs, and the receipt stage names the languages the gate runs no "+
 			"toolchain for instead of rejecting the run; the pre-push hook adoption renders passes it")
+	requireDeclared := fs.Bool("require-declared-verify", false,
+		"Refuse the run unless the repository's own make verify-all ran in it and passed; a run in which that "+
+			"stage was skipped or not applicable, a dry run among them, is rejected with the reason")
 
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -115,7 +118,8 @@ func runGateRun(args []string) error {
 		fmt.Printf("Run Deadline: %s\n", budget)
 	}
 
-	rep, err := gatedPipeline(ctx, *path, gating.RunOptions{DryRun: *dryRun, AdmitUnsupported: *admitUnsupported, RacePackages: racePackages})
+	rep, err := gatedPipeline(ctx, *path, gating.RunOptions{DryRun: *dryRun, AdmitUnsupported: *admitUnsupported,
+		RequireDeclaredVerify: *requireDeclared, RacePackages: racePackages})
 	if err != nil {
 		return fmt.Errorf("gating pipeline execution failed: %w", err)
 	}
