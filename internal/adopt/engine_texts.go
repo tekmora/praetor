@@ -75,7 +75,7 @@ type engineFiles struct {
 // EngineTexts returns a check of repository files against what the engine writes into the repository at repoPath. engine reports a file
 // that holds, in one consistent line-ending style, a text the engine writes at rel, or one it records as written there before (the records
 // adoption refreshes a file from); note is then empty or "earlier engine text". Without a manifest only the hook scripts are known (engine
-// launcher, evasion interceptor, checkpoint bundle). With one, so are the assets and hosted workflow of every managed family as rendered for
+// launcher, commit-msg script, evasion interceptor, checkpoint bundle). With one, so are the assets and hosted workflow of every managed family as rendered for
 // this repository, the files a family moved away from, the hosted REUSE gate, the secrets gate program, the scaffolds of every flavor in
 // every rendering (flavor.RenderedTemplates), security.yml with the manifest's HISS-12 exceptions, and the editor's Lua files. A facet or a
 // profile the manifest no longer declares therefore leaves the files it wrote the engine's. Where engine is false and the engine records no
@@ -118,13 +118,15 @@ func (e *engineFiles) write(rel, text string) error {
 	return nil
 }
 
-// addHookScripts records the engine launcher, the evasion interceptor and the checkpoint bundle, each with its earlier texts.
+// addHookScripts records the engine launcher, the commit-msg script, the evasion interceptor and the checkpoint bundle, each with its
+// earlier texts.
 func (e *engineFiles) addHookScripts() error {
 	for _, script := range []struct {
 		rel, text string
 		earlier   map[string]string
 	}{
 		{engineLauncherFile, engineLauncherScript, priorEngineLauncherDigests},
+		{commitMessageScriptFile, commitMessageScript, priorCommitMessageScriptDigests},
 		{evasionHookFile, buildBlockEvasionPY(), priorEvasionHookDigests},
 	} {
 		if err := e.write(script.rel, script.text); err != nil {

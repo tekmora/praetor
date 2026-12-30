@@ -3,6 +3,7 @@ package adopt
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -158,7 +159,7 @@ type hookPredictionCase struct {
 func TestGeneratedPipelinesPredictGitHooks(t *testing.T) {
 	prior := string(readPriorLefthookFixtures(t)["root-go.lefthook.yml"])
 	foreign := "pre-commit:\n  commands:\n    lint:\n      run: echo lint\n"
-	superset := buildLefthookYAML() + "commit-msg:\n  commands:\n    conventional:\n      run: ./scripts/check-msg {1}\n"
+	superset := buildLefthookYAML() + "prepare-commit-msg:\n  commands:\n    conventional:\n      run: ./scripts/check-msg {1}\n"
 	cases := []hookPredictionCase{
 		{name: "absent", binary: lefthookRuns, owned: true, claimed: true, hook: "lefthook"},
 		{name: "foreign kept", lefthook: foreign, binary: lefthookRuns, hook: "none"},
@@ -294,5 +295,102 @@ func TestWorkingTreeVerifyAllRecipeOwnership(t *testing.T) {
 				t.Errorf("repository-owned pipelines = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestActivateGitHooks_RetiredHookWarning: lefthook install moves a hook of another writer aside, and that hook runs no more. The
+// report names it once; a copy that an earlier run left is not named again.
+func TestActivateGitHooks_RetiredHookWarning(t *testing.T) {
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skip("no mv on PATH")
+	}
+	repo := newTestRepo(t, "retired-hook")
+	stubDir := t.TempDir()
+	writeStub(t, stubDir, "lefthook", "case \"$1\" in\nversion) echo 2.1.14 ;;\n"+
+		"install) d=$(git rev-parse --git-path hooks)\n[ ! -f \"$d/commit-msg\" ] || '"+mv+"' \"$d/commit-msg\" \"$d/commit-msg.old\"\n"+
+		"printf '#!/bin/sh\\n"+lefthookStubMarker+"\\n' > \"$d/pre-commit\" ;;\n*) exit 1 ;;\nesac\n")
+	hermeticPath(t, stubDir)
+	hooks := filepath.Join(repo, ".git", "hooks")
+	mustWrite(t, filepath.Join(hooks, "commit-msg"), "#!/bin/sh\n# writes a change id\n")
+	mustWrite(t, filepath.Join(hooks, "pre-push.old"), "#!/bin/sh\n")
+	for run, want := range []int{1, 0} {
+		rep, err := Adopt(context.Background(), AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repo})
+		if err != nil {
+			t.Fatalf("Adopt: %v", err)
+		}
+		if installedHook(t, repo) != "lefthook" {
+			t.Fatalf("run %d: the stub did not install", run)
+		}
+		warnings := strings.Join(rep.Warnings, "\n")
+		if got := strings.Count(warnings, "moved your own commit-msg hook to "); got != want || strings.Contains(warnings, "your own pre-push") {
+			t.Errorf("run %d: %d warnings, want %d\n%s", run, got, want, warnings)
+		}
+	}
+}
+
+// TestActivateGitHooks_FailedInstallIsNamed: lefthook refuses to install when a hook it moved aside before has come back. The report says
+// so with lefthook's own words, and names a hook that the failed run had moved already.
+func TestActivateGitHooks_FailedInstallIsNamed(t *testing.T) {
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skip("no mv on PATH")
+	}
+	repo := newTestRepo(t, "failed-install")
+	stubDir := t.TempDir()
+	writeStub(t, stubDir, "lefthook", "case \"$1\" in\nversion) echo 2.1.14 ;;\n"+
+		"install) d=$(git rev-parse --git-path hooks)\n'"+mv+"' \"$d/pre-push\" \"$d/pre-push.old\"\n"+
+		"echo \"can't rename commit-msg to commit-msg.old - file already exists\" >&2; exit 1 ;;\n*) exit 1 ;;\nesac\n")
+	hermeticPath(t, stubDir)
+	hooks := filepath.Join(repo, ".git", "hooks")
+	for _, name := range []string{"commit-msg", "commit-msg.old", "pre-push"} {
+		mustWrite(t, filepath.Join(hooks, name), "#!/bin/sh\n# of another tool\n")
+	}
+	rep, err := Adopt(context.Background(), AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repo})
+	if err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if errs := strings.Join(rep.Errors, "\n"); !strings.Contains(errs, "git hooks: lefthook install failed, so not every hook of lefthook.yml runs: ") ||
+		!strings.Contains(errs, "can't rename commit-msg to commit-msg.old - file already exists") {
+		t.Errorf("the failed install is not named: %v", rep.Errors)
+	}
+	if !strings.Contains(strings.Join(rep.Warnings, "\n"), "moved your own pre-push hook to ") {
+		t.Errorf("the hook the failed install moved is not named: %v", rep.Warnings)
+	}
+	if said := preCommitDetails(rep); installedHook(t, repo) != "fallback" || !strings.Contains(said, "(lefthook install failed)") {
+		t.Errorf("the fallback hook after a failed install: %q", said)
+	}
+}
+
+// preCommitDetails joins what the report says about the installed pre-commit hook.
+func preCommitDetails(rep *AdoptReport) string {
+	said := make([]string, 0, 1)
+	for _, detail := range rep.ActionDetails {
+		if detail.Path == ".git/hooks/pre-commit" {
+			said = append(said, detail.Details)
+		}
+	}
+	return strings.Join(said, "\n")
+}
+
+// TestActivateGitHooks_PartialInstall: lefthook writes its pre-commit hook and then fails. That hook is lefthook's, not a foreign one,
+// and lefthook is not missing.
+func TestActivateGitHooks_PartialInstall(t *testing.T) {
+	repo := newTestRepo(t, "partial-install")
+	stubDir := t.TempDir()
+	writeStub(t, stubDir, "lefthook", "case \"$1\" in\nversion) echo 2.1.14 ;;\n"+
+		"install) d=$(git rev-parse --git-path hooks) && '"+stubMkdir(t)+"' -p \"$d\"\nprintf '#!/bin/sh\\n# LEFTHOOK\\ncall_lefthook run \"pre-commit\" \"$@\"\\n' > \"$d/pre-commit\"\n"+
+		"echo 'cannot write commit-msg' >&2; exit 1 ;;\n*) exit 1 ;;\nesac\n")
+	hermeticPath(t, stubDir)
+	rep, err := Adopt(context.Background(), AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repo})
+	if err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	said := preCommitDetails(rep)
+	if !strings.Contains(said, "lefthook wrote it") || strings.Contains(said, "not written by praetor") || strings.Contains(said, "not available") {
+		t.Errorf("the hook lefthook wrote: %q", said)
+	}
+	if !strings.Contains(strings.Join(rep.Errors, "\n"), "cannot write commit-msg") {
+		t.Errorf("the failed install is not named: %v", rep.Errors)
 	}
 }

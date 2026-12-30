@@ -57,7 +57,7 @@ func emittedScripts(t *testing.T) map[string]string {
 // adopter's header gate passes on files it must not edit (#1281).
 func TestEmittedScripts_Positive_CarryTheLicenceLine(t *testing.T) {
 	scripts := emittedScripts(t)
-	for _, rel := range []string{engineLauncherFile, evasionHookFile} {
+	for _, rel := range []string{engineLauncherFile, evasionHookFile, messageScriptRel} {
 		if _, ok := scripts[emittedFixtureRoot+"/"+rel]; !ok {
 			t.Fatalf("no emitted fixture for %s; the walk would pass on nothing", rel)
 		}
@@ -83,6 +83,7 @@ func TestEmittedScripts_Negative_HeaderlessRenderingFails(t *testing.T) {
 	late := strings.Repeat("#\n", licenceHeaderLines) + "# SPDX-License-Identifier: EUPL-1.2\n"
 	for name, text := range map[string]string{
 		"launcher without the line":    without(engineLauncherScript),
+		"script without the line":      without(commitMessageScript),
 		"interceptor without the line": without(buildBlockEvasionPY()),
 		"line below the header":        "#!/bin/sh\n" + late,
 		"misspelt tag":                 "#!/bin/sh\n# SPDX-Licence-Identifier: EUPL-1.2\n",

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -337,7 +338,11 @@ func (shape lefthookShape) otherToolGovuln() lefthookShape {
 // is set. It opens with a document start and folds every run line longer than yamllint's default
 // limit (lefthookRun), so an adopter whose hooks lint the whole tree with yamllint's defaults
 // accepts it (BUG-782). The pre-push merge-check job refuses merge commits dropping first-parent
-// work (Order: engine-dropped-hunk-gate-20261027).
+// work (Order: engine-dropped-hunk-gate-20261027). The commit-msg job runs a script
+// (commitMessageScript), which gets git's arguments as its own, not a run line with {1}: lefthook
+// 2.2.4 to 2.3.2 puts that in without quotes, also where the line has some. A commit with a too
+// wide body or without a sign-off is so refused when it is made, not first when its pull request
+// lands (Order: engine-adoption-commit-msg-render-20261229).
 func buildLefthookYAMLFor(shape lefthookShape, checkpoint bool) string {
 	governed := lefthookGovernedCommand
 	checkpointJobs := ""
@@ -355,6 +360,12 @@ func buildLefthookYAMLFor(shape lefthookShape, checkpoint bool) string {
 		lefthookPreCommitJobs(shape.languages) + lefthookReuseJob(shape) +
 		"    context-check:\n" + lefthookRun(governed("compile-context --verify")) +
 		"    hiss-audit:\n" + lefthookRun(governed(preCommitAuditArgs)) +
+		"\n" +
+		"commit-msg:\n" +
+		"  jobs:\n" +
+		"    - name: message-policy\n" +
+		"      script: " + commitMessageScriptName + "\n" +
+		"      runner: sh\n" +
 		"\n" +
 		"post-commit:\n" +
 		"  commands:\n" +
@@ -1925,14 +1936,14 @@ func pythonStringTuple(values []string) string {
 	return "(" + strings.Join(quoted, ", ") + ")"
 }
 
-// buildFallbackPreCommitScript renders the hook installed when lefthook is unavailable.
+// buildFallbackPreCommitScript renders the hook installed where lefthook installs none.
 // It runs the same engine launcher as the lefthook jobs (engineLauncherFile) and fails closed
 // when the launcher is absent or cannot resolve an engine.
 func buildFallbackPreCommitScript() string {
 	missing := "'[HISS] " + engineLauncherFile + " is missing; refusing to commit unverified changes. " +
 		"Run praetorctl adopt to restore it'"
 	return "#!/usr/bin/env bash\n" +
-		fallbackPreCommitMarker + " (installed because lefthook is not available)\n" +
+		fallbackPreCommitMarker + " (installed where lefthook installs none)\n" +
 		"set -euo pipefail\n" +
 		"if [ ! -f " + engineLauncherFile + " ]; then echo " + missing + " >&2; exit 1; fi\n" +
 		lefthookGovernedCommand("compile-context --verify") + "\n" +
@@ -1983,12 +1994,16 @@ func reconcileGitHooks(ctx context.Context, s *adoptSession) error {
 }
 
 // reconcilePlannedEngineLauncher reconciles the hook engine launcher when it is planned or
-// installed (#1172).
+// installed (#1172), and beside it the commit-msg script that runs it: a repository that keeps
+// its own lefthook.yml is told the job it lacks, and copies it over a script that is there.
 func reconcilePlannedEngineLauncher(ctx context.Context, s *adoptSession) error {
 	if !launcherInstalledOrPlanned(s) {
 		return nil
 	}
-	return reconcileEngineLauncher(ctx, s)
+	if err := reconcileEngineLauncher(ctx, s); err != nil {
+		return err
+	}
+	return reconcileCommitMessageScript(ctx, s)
 }
 
 // renderLefthook writes lefthook.yml for target and reports whether it did: the configuration an
@@ -2234,8 +2249,10 @@ func (s *adoptSession) activateGitHooks(ctx context.Context, lefthookWritten boo
 	if s.opts.DryRun {
 		return s.planHookActivation(hookPath)
 	}
-	installed := fileExists(hookPath)
-	if _, err := util.RunCommand(ctx, s.repoPath, "lefthook", "install"); err == nil {
+	installed, retired := fileExists(hookPath), retiredHooks(hooksDir)
+	out, err := util.RunCommand(ctx, s.repoPath, "lefthook", "install")
+	s.warnRetiredHooks(hooksDir, retired) // an install that failed may have moved some
+	if err == nil {
 		if !fileExists(hookPath) {
 			s.report.addError("git hooks: lefthook install completed but %s was not created", hookPath)
 			return nil
@@ -2243,7 +2260,57 @@ func (s *adoptSession) activateGitHooks(ctx context.Context, lefthookWritten boo
 		s.recordLefthookInstall(hookPath, installed)
 		return nil
 	}
+	if said := installFailure(out, err); said != "" {
+		s.report.addError("git hooks: lefthook install failed, so not every hook of %s runs: %s", lefthookFile, firstLines(said, 6))
+	}
 	return s.installFallbackHook(hookPath)
+}
+
+// installFailure returns what a lefthook on PATH said when its install failed, "" when there is none or it said nothing.
+func installFailure(out string, err error) string {
+	if _, missing := exec.LookPath("lefthook"); missing != nil {
+		return ""
+	}
+	printed := strings.TrimSpace(out) + "\n"
+	if bareExitStatus.MatchString(strings.TrimSpace(printed + util.FailureText(err))) {
+		return ""
+	}
+	return strings.TrimSpace(printed + err.Error())
+}
+
+// bareExitStatus is the text of a failed command that printed nothing.
+var bareExitStatus = regexp.MustCompile(`^exit status [0-9]+$`)
+
+// firstLines returns at most count lines of text, joined by "; ".
+func firstLines(text string, count int) string {
+	lines := strings.Split(text, "\n")
+	return strings.Join(lines[:min(len(lines), count)], "; ")
+}
+
+// installedHookNames are the Git hooks that lefthook install writes for the generated lefthook.yml.
+var installedHookNames = [...]string{preCommitHook, "commit-msg", "post-commit", "pre-push"}
+
+// retiredHookSuffix ends the name lefthook install gives a hook of another writer that stands in its place.
+const retiredHookSuffix = ".old"
+
+// retiredHooks returns the hooks of installedHookNames that already have a retired copy in hooksDir.
+func retiredHooks(hooksDir string) map[string]bool {
+	retired := make(map[string]bool, len(installedHookNames))
+	for _, name := range installedHookNames {
+		retired[name] = fileExists(filepath.Join(hooksDir, name+retiredHookSuffix))
+	}
+	return retired
+}
+
+// warnRetiredHooks names each hook that this run's lefthook install moved aside: it no longer runs, and Git says nothing about it.
+func (s *adoptSession) warnRetiredHooks(hooksDir string, before map[string]bool) {
+	for _, name := range installedHookNames {
+		moved := filepath.Join(hooksDir, name+retiredHookSuffix)
+		if !before[name] && fileExists(moved) {
+			s.report.addWarning("lefthook install moved your own %s hook to %s, and it no longer runs. Put its command into a "+
+				"lefthook.yml of your own, or into the tool that wrote it.", name, displayHookPath(s.repoPath, moved))
+		}
+	}
 }
 
 // planHookActivation records, in a dry run, the pre-commit hook activateGitHooks installs at
@@ -2323,8 +2390,31 @@ const foreignPreCommitNote = "existing pre-commit hook was not written by praeto
 	"because it is the repository's. Audit accepts it only when lefthook or the pre-commit framework wrote it " +
 	"(AuditInstalledGitHook); otherwise remove it and re-run adopt to install the praetor hook"
 
+// lefthookPreCommitNote says why adoption kept the pre-commit hook lefthook wrote: an install that
+// failed part-way leaves it, and it runs the pre-commit jobs.
+const lefthookPreCommitNote = "lefthook wrote it, and it stays; run 'lefthook install' again for the other hooks"
+
+// fallbackReason says why the fallback hook stands where lefthook's should: a lefthook on PATH
+// whose install failed, or none.
+func fallbackReason() string {
+	if _, err := exec.LookPath("lefthook"); err == nil {
+		return "(lefthook install failed)"
+	}
+	return "(lefthook is not available)"
+}
+
+// recordKeptPreCommit records the pre-commit hook data at display that adoption did not write and
+// keeps: lefthook's own, or one of the repository's.
+func (s *adoptSession) recordKeptPreCommit(display string, data []byte) {
+	if classifyPreCommitHook(data) == runnerLefthook {
+		s.report.recordReconciled(display, lefthookPreCommitNote)
+		return
+	}
+	s.report.recordSkipped(display, foreignPreCommitNote)
+}
+
 // installFallbackHook writes the praetor pre-commit hook. An existing hook that praetor did
-// not write is kept, --force included: the hook is the repository's, and adoption neither
+// not write is kept, --force included: the hook is lefthook's or the repository's, and adoption neither
 // replaces nor moves it; audit decides whether a known runner wrote it. An existing
 // praetor hook is rewritten, which restores its mode, and listed as reconciled, never as
 // created. A pre-commit.bak an earlier adoption left under --force is reported, never removed.
@@ -2342,7 +2432,7 @@ func (s *adoptSession) installFallbackHook(hookPath string) error {
 			return fmt.Errorf("read existing hook %s: %w", hookPath, err)
 		}
 		if !isFallbackPreCommitHook(data) {
-			s.report.recordSkipped(display, foreignPreCommitNote)
+			s.recordKeptPreCommit(display, data)
 			return nil
 		}
 		existing = data
@@ -2350,13 +2440,13 @@ func (s *adoptSession) installFallbackHook(hookPath string) error {
 	if err := s.write(hookPath, script, execPerm); err != nil {
 		return err
 	}
-	switch {
+	switch why := fallbackReason(); {
 	case !installed:
-		s.report.recordCreated(display, "Installed fallback pre-commit hook (lefthook is not available)")
+		s.report.recordCreated(display, "Installed fallback pre-commit hook "+why)
 	case bytes.Equal(existing, script):
-		s.report.recordReconciled(display, "Fallback pre-commit hook already installed (lefthook is not available)")
+		s.report.recordReconciled(display, "Fallback pre-commit hook already installed "+why)
 	default:
-		s.report.recordReconciled(display, "Refreshed the praetor fallback pre-commit hook (lefthook is not available)")
+		s.report.recordReconciled(display, "Refreshed the praetor fallback pre-commit hook "+why)
 	}
 	return nil
 }

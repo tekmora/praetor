@@ -987,7 +987,7 @@ writes any (`TestAdoptionScaffoldTable_MatchesTheStepChain` in
 | `labels` | `.config/labels.yaml`, the label taxonomy |
 | `paperclip` | `.paperclip/harness.json` and `.paperclip/rules.md` |
 | `agent-definitions` | `.agents/agents/repo-auditor.md` and `repo-gatekeeper.md`, projected to `.claude/agents/`, `.github/agents/`, `.gemini/agents/` and `.codex/agents/` |
-| `git-hooks` | `lefthook.yml`, `.config/lefthook/`, `.config/agent/checkpoint.json`, `.config/agent/hooks/block_evasion.py`, the installed `.git/hooks/pre-commit` |
+| `git-hooks` | `lefthook.yml`, `.config/lefthook/`, `.lefthook/commit-msg/praetor-message.sh`, `.config/agent/checkpoint.json`, `.config/agent/hooks/block_evasion.py`, the installed `.git/hooks/pre-commit` |
 | `agent-hooks` | the hook settings of `.claude/settings.json`, `.gemini/settings.json` and `.codex/hooks.json` for the clients `agent_clients` selects |
 
 The `asdecided` step and its export and pin-check commands are described in

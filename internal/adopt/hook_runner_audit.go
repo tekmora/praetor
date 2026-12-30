@@ -84,7 +84,8 @@ type GitHookConfig struct {
 
 // AuditGitHookConfig is the hook configuration gate the CLI and MCP audits share, for a Git
 // checkout. A declined git-hooks step passes with the decline named. Otherwise lefthook.yml
-// passes; without it, a .pre-commit-config.yaml that runs praetorctl compile-context --verify and
+// passes, unless its commit-msg job runs a script that is not there (auditCommitMessageScript);
+// without it, a .pre-commit-config.yaml that runs praetorctl compile-context --verify and
 // praetorctl audit as local pre-commit hooks passes for the pre-commit framework. Which of the two
 // the checkout runs is decided by the installed hook (AuditInstalledGitHook), which this gate
 // does not read: with both files present lefthook.yml satisfies it.
@@ -97,6 +98,9 @@ func AuditGitHookConfig(ctx context.Context, manifest *config.Manifest, rootDir 
 		return GitHookConfig{Line: verdict.Line("Git hooks (" + lefthookFile + " and its activation)"), Declined: true}, nil
 	}
 	if fileExists(filepath.Join(rootDir, lefthookFile)) {
+		if err := auditCommitMessageScript(rootDir); err != nil {
+			return GitHookConfig{}, fmt.Errorf("[FAIL] %w", err)
+		}
 		return GitHookConfig{
 			Line: "[PASS] Git hook configuration " + lefthookFile + " verified.",
 			File: lefthookFile, Runner: string(runnerLefthook),

@@ -86,14 +86,16 @@ func emittedHookRenderings(t *testing.T) map[string]string {
 		t.Fatalf("render emitted ruleset: %v", err)
 	}
 	return map[string]string{
-		lefthookFile:         buildLefthookYAMLFor(lefthookShape{languages: lefthookJobLanguages, reuse: true, toolGovuln: true}, true),
-		reuseWorkflowFile:    reuseWorkflowContent,
-		evasionHookFile:      buildBlockEvasionPY(),
-		engineLauncherFile:   engineLauncherScript,
-		manifestFile:         renderedPriorManifest(t),
-		actionlintConfigFile: string(renderActionlintConfig(actionlintManagedFixtureLabels(t))),
-		codeRabbitFile:       codeRabbitConfig,
-		rulesetFile:          string(ruleset),
+		lefthookFile:       buildLefthookYAMLFor(lefthookShape{languages: lefthookJobLanguages, reuse: true, toolGovuln: true}, true),
+		reuseWorkflowFile:  reuseWorkflowContent,
+		evasionHookFile:    buildBlockEvasionPY(),
+		engineLauncherFile: engineLauncherScript,
+		// The script of the commit-msg job, which runs that launcher.
+		commitMessageScriptFile: commitMessageScript,
+		manifestFile:            renderedPriorManifest(t),
+		actionlintConfigFile:    string(renderActionlintConfig(actionlintManagedFixtureLabels(t))),
+		codeRabbitFile:          codeRabbitConfig,
+		rulesetFile:             string(ruleset),
 	}
 }
 
@@ -179,6 +181,9 @@ func TestLefthookRendering_Positive_FoldsWithoutChangingValues(t *testing.T) {
 			"run":       mergeCheckPrePushCommand(),
 			"use_stdin": true,
 		})
+		prior["commit-msg"] = map[string]any{"jobs": []any{
+			map[string]any{"name": "message-policy", "script": commitMessageScriptName, "runner": "sh"},
+		}}
 		for _, event := range checkpointEvents(checkpoint) {
 			job := decodedJob(t, prior, "agent-checkpoint-"+event, "checkpoint")
 			arguments := "-B " + checkpointScript + " --event " + event + " --json --marker"

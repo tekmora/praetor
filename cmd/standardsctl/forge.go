@@ -49,7 +49,7 @@ func printForgeUsage() {
 	fmt.Println("  check-commits --base=<ref> [--head=HEAD] [--exclude=REV] [--exclude-file=PATH] [--first-parent]")
 	fmt.Println("                                        Enforce the commit message policy on a commit range")
 	fmt.Println("  refactor-check --base=<ref> [--head=HEAD] [--run-tests]  Check refactor commits in a range")
-	fmt.Println("  check-message <commit-message-file>   Enforce the commit message policy on one message (commit-msg hook)")
+	fmt.Println("  check-message <commit-message-file>   Enforce the commit message policy and the sign-off on one message (commit-msg hook)")
 	fmt.Println("  claims migrate --repo OWNER/NAME --issue N [--issue N ...] [--apply]")
 	fmt.Println("                                        Migrate legacy plain claim comments to hashed tags")
 }
@@ -510,8 +510,8 @@ func commitMessageFailure(ctx context.Context, entry string, closingPolicy forge
 const maxCommitMessageBytes = 1 << 20
 
 // runForgeCheckMessage applies the commit message policy to the message file git hands the
-// commit-msg hook, after git's default cleanup (forge.CleanCommitMessage). It is the hook's half
-// of the policy check-commits applies in CI.
+// commit-msg hook, after git's default cleanup (forge.CleanCommitMessage), and asks for the DCO
+// sign-off (forge.CommitSignoffError). It is the hook's half of the policy check-commits applies in CI.
 func runForgeCheckMessage(args []string) error {
 	fs := flag.NewFlagSet("forge check-message", flag.ContinueOnError)
 	repoDir := fs.String("repo", ".", "Repository directory")
@@ -540,6 +540,9 @@ func runForgeCheckMessage(args []string) error {
 	if err != nil {
 		return fmt.Errorf("commit message %s: %w", rest[0], err)
 	}
+	if reason := forge.CommitSignoffError(message); reason != "" {
+		analysis.Errors, analysis.Valid = append(analysis.Errors, reason), false
+	}
 	for _, warning := range analysis.Warnings {
 		fmt.Printf("[WARN] %s\n", warning)
 	}
@@ -549,6 +552,6 @@ func runForgeCheckMessage(args []string) error {
 		}
 		return fmt.Errorf("commit message policy violation: %s", strings.Join(analysis.Errors, "; "))
 	}
-	fmt.Println("[PASS] The commit message meets the commit message policy.")
+	fmt.Printf("[PASS] The commit message in %s meets the commit message policy.\n", rest[0])
 	return nil
 }

@@ -59,6 +59,12 @@ pre-commit:
     hiss-audit:
       run: sh .config/lefthook/engine.sh audit --offline
 
+commit-msg:
+  jobs:
+    - name: message-policy
+      script: praetor-message.sh
+      runner: sh
+
 post-commit:
   commands:
     state-sync:

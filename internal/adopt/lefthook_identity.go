@@ -50,7 +50,34 @@ const (
 // one per language set with and without the REUSE job and the checkpoint jobs, are the renderings
 // whose pre-push security job refused a push from a repository without any go.mod wherever
 // govulncheck was not installed (#2251); the tool-module rendering had no such guard.
+// The "before commit-msg job" entries, one per language set with and without the REUSE job, the
+// tool-module scanner and the checkpoint jobs, are the renderings whose commits met no message policy
+// (Order: engine-adoption-commit-msg-render-20261229).
 var priorLefthookDigests = map[string]string{
+	"76a2e58143c17cab6dd8fdc77deb090c1087abce5d8c558a8fdfbbd495c655d3": "before commit-msg job, governance jobs only",
+	"3cc7590395ab2b7ea71f3d0c62f373d5a18058d6727957ef05031ac48bcd34bb": "before commit-msg job, governance jobs only, checkpoint jobs",
+	"afdb5f48d8fddc7ed87226d507d2460870984a66eff8ac6a94331606c6008ef1": "before commit-msg job, governance jobs only, REUSE job",
+	"70992fc26bf1f205cebe00ac7de20d0e603753b8ff9dd454123388fb06f6b900": "before commit-msg job, governance jobs only, REUSE job, checkpoint jobs",
+	"440947f1b36d9c7d284858a9dd4e761cde1593299da5e56aeac3855187a29155": "before commit-msg job, Rust jobs",
+	"59a342d3929e316e6496aa7f20652ad86715dfcf9a7d0bec76450124208b11eb": "before commit-msg job, Rust jobs, checkpoint jobs",
+	"342fcaaf7de8cd822b3b393bef460d47fe97be88e111afe010d4b144b5c780fd": "before commit-msg job, Rust jobs, REUSE job",
+	"b2d3f9d6aa81d01392d197d45663a357e739bc15707b00d81a3a158b1132413e": "before commit-msg job, Rust jobs, REUSE job, checkpoint jobs",
+	"eef10aeb4cd72b1fdb00003438fa952d38994ea5e7119b6a6fe8f79ca97d446f": "before commit-msg job, Go jobs",
+	"3e361b9072b35ee94f1bffe3f3d8322555f21083446246c779ac475dcde75071": "before commit-msg job, Go jobs, REUSE job",
+	"1b9754b3f376209fd180fa8f4f98defd1cac84074dba290ff1c697636e6aa2c1": "before commit-msg job, Go jobs, tool-module scanner",
+	"c0a63f0f7f1c1717bb66e4e196fbb009d1e43d0d86cd679c750a14a7207eacf7": "before commit-msg job, Go jobs, REUSE job, tool-module scanner",
+	"3cc5aecdbb59ad41a217297d1af6f5e4e49a2c237f51acc6edcda5149793e865": "before commit-msg job, Go jobs, checkpoint jobs",
+	"586bc10bce6746df3cde8662a96cb6c9fae0b0377004fd34f6e3dbf0146dfc67": "before commit-msg job, Go jobs, REUSE job, checkpoint jobs",
+	"ee90fd8f4aff00e3852d4b1f6339561bc7f112031421edb05608be1995185774": "before commit-msg job, Go jobs, tool-module scanner, checkpoint jobs",
+	"653894d97d750ee28312c65f7ad1d6b0e932b474f2733467bc40e7b567a7ff62": "before commit-msg job, Go jobs, REUSE job, tool-module scanner, checkpoint jobs",
+	"b110563aabbe2389469430887d300ca254eff643bf1d09b95b44ba788dbbb2ce": "before commit-msg job, Go and Rust jobs",
+	"eab7bcfbef0927da77b17ada879055ef7581197555fd01aac2e3ee5eb0d97e4e": "before commit-msg job, Go and Rust jobs, REUSE job",
+	"bef2c9dd28196b9c57cc6e831fa9aa387633fe9d895bfaaca4d20ae0a0ff512a": "before commit-msg job, Go and Rust jobs, tool-module scanner",
+	"99a2329550262bc124ceb11495cccfe0026b9cba8a7ae23cb87b5ddd51a26f50": "before commit-msg job, Go and Rust jobs, REUSE job, tool-module scanner",
+	"a867b899f0d638047322dadc81df5cd495df4b04efbd2542b829366608e12c5a": "before commit-msg job, Go and Rust jobs, checkpoint jobs",
+	"aa3c78b3825606615dc5dc069101d280eb6d3ce6a571b1b64e21c90b4521f35d": "before commit-msg job, Go and Rust jobs, REUSE job, checkpoint jobs",
+	"9ac2a2d9c431fa6fb46cec53ccd0980a06c64dffb1f2d1fb42a4a54dbfb78142": "before commit-msg job, Go and Rust jobs, tool-module scanner, checkpoint jobs",
+	"18a888310e9d2daa8556388cf565082b3076c2aa2916cbbbf46d3c8ffd145329": "before commit-msg job, Go and Rust jobs, REUSE job, tool-module scanner, checkpoint jobs",
 	"b42730d0163c379cbd04622339fd63bc3cd9715599f256c85c12ea94d19be984": "before docstrings job, governance jobs only",
 	"3b94e71702d2bbcdbedc9880ccc3d627895eb1251a437277842cea5b8a05f017": "before docstrings job, governance jobs only, checkpoint jobs",
 	"606a44b0f9e3795c30be284d5f24d369e8d60a0238541314363f7b0deab0bcdf": "before docstrings job, governance jobs only, REUSE job",

@@ -187,6 +187,7 @@ EMITTED_CONSTANTS = (
     ("internal/adopt/hooks.go", "lefthookFile", RENDERED),
     ("internal/adopt/hooks.go", "evasionHookFile", RENDERED),
     ("internal/adopt/engine_launcher.go", "engineLauncherFile", RENDERED),
+    ("internal/adopt/commit_message_script.go", "commitMessageScriptFile", RENDERED),
 )
 VERSION = re.compile(r"(\d+(?:\.\d+)+)")
 MAX_SCRIPT_TOKENS = 100000
@@ -608,9 +609,13 @@ class EmittedSourcesTest(LintCase):
     def test_shellcheck_accepts_the_engine_launcher(self):
         self.assertLintPasses("shellcheck", self.hooks(("engine.sh",)))
 
+    def test_shellcheck_accepts_the_commit_message_script(self):
+        self.assertLintPasses("shellcheck", self.hooks(("praetor-message.sh",)))
+
     def test_shfmt_accepts_every_emitted_shell_script(self):
         files = self.hooks((".sh",))
-        self.assertEqual(sorted(files), [".config/lefthook/engine.sh", ".config/lefthook/python.sh"])
+        self.assertEqual(sorted(files), [".config/lefthook/engine.sh", ".config/lefthook/python.sh",
+                                         ".lefthook/commit-msg/praetor-message.sh"])
         self.assertLintPasses("shfmt", files)
 
     def test_ruff_plr_accepts_hook_python(self):

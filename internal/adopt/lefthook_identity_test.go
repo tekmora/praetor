@@ -120,6 +120,50 @@ func TestAdopt_Negative_EditedPriorLefthookPreserved(t *testing.T) {
 // lefthookLanguageSets are the language sets lefthook.yml renders distinct jobs for.
 var lefthookLanguageSets = []hisscatalog.Language{0, hisscatalog.LanguageGo, hisscatalog.LanguageRust, lefthookJobLanguages}
 
+// beforeCommitMessageName names the recorded rendering of a shape from before the commit-msg job.
+func beforeCommitMessageName(shape lefthookShape, checkpoint bool) string {
+	name := "governance"
+	switch shape.languages {
+	case hisscatalog.LanguageGo:
+		name = "go"
+	case hisscatalog.LanguageRust:
+		name = "rust"
+	case lefthookJobLanguages:
+		name = "go-rust"
+	}
+	for _, part := range []struct {
+		on   bool
+		name string
+	}{{shape.reuse, "-reuse"}, {shape.toolGovuln, "-tool"}, {checkpoint, "-checkpoint"}} {
+		if part.on {
+			name += part.name
+		}
+	}
+	return "before-commit-msg-" + name + ".lefthook.yml"
+}
+
+// Positive (Order: engine-adoption-commit-msg-render-20261229): the rendering before the commit-msg job is recorded for every shape
+// adoption can write, so no repository is left without the job because its languages were forgotten. The recorded files are compared
+// by name, not derived from the current rendering, which later changes may move on.
+func TestPriorLefthookDigests_Positive_EveryShapeBeforeCommitMessageJob(t *testing.T) {
+	job := "commit-msg:\n  jobs:\n    - name: message-policy\n      script: praetor-message.sh\n      runner: sh\n\n"
+	recorded := readPriorLefthookFixtures(t)
+	for _, languages := range lefthookLanguageSets {
+		for flags := range 8 {
+			shape := lefthookShape{languages: languages, reuse: flags&1 != 0, toolGovuln: flags&2 != 0 && languages&hisscatalog.LanguageGo != 0}
+			current := buildLefthookYAMLFor(shape, flags&4 != 0)
+			if strings.Count(current, job) != 1 {
+				t.Fatalf("%+v: the commit-msg job stands %d times", shape, strings.Count(current, job))
+			}
+			name := beforeCommitMessageName(shape, flags&4 != 0)
+			former := recorded[name]
+			if !isPriorLefthookConfig(former) || strings.Contains(string(former), "commit-msg:") {
+				t.Errorf("%s: the rendering before the job is not recorded", name)
+			}
+		}
+	}
+}
+
 // Boundary: no current rendering, for any language set, is a prior one (none needs migration),
 // and a prior rendering that lost its final newline is no longer exact.
 func TestIsPriorLefthookConfig_Boundary_CurrentAndTruncated(t *testing.T) {
@@ -221,7 +265,7 @@ func TestAdopt_Negative_ForeignLefthookKeptWithAndWithoutForce(t *testing.T) {
 		repoPath, rep := adoptLefthookFixture(t, "foreign-lefthook", foreignLefthook, force)
 		assertLefthookKept(t, repoPath, rep, foreignLefthook)
 		note := lefthookDetails(rep)
-		if !strings.Contains(note, lacksAllGeneratedJobs()+" (post-commit/commands/dedupe-cadence, ") ||
+		if !strings.Contains(note, lacksAllGeneratedJobs()+" (commit-msg/scripts/praetor-message.sh, ") ||
 			!strings.Contains(note, "and adds 1 (pre-commit/commands/lint).") {
 			t.Errorf("force=%v: the reason does not name the missing and extra jobs: %q", force, note)
 		}
@@ -256,11 +300,24 @@ func TestAdopt_Boundary_ForceKeepsSymlinkedLefthook(t *testing.T) {
 // Negative: --force never replaces a configuration that holds every generated job plus more,
 // and the reason names the jobs it would have dropped.
 func TestAdopt_Negative_ForceKeepsLefthookJobSuperset(t *testing.T) {
-	extended := buildLefthookYAML() + "commit-msg:\n  commands:\n    conventional:\n      run: ./scripts/check-msg {1}\n"
+	extended := buildLefthookYAML() + "prepare-commit-msg:\n  commands:\n    conventional:\n      run: ./scripts/check-msg {1}\n"
 	repoPath, rep := adoptLefthookFixture(t, "superset-lefthook", extended, true)
 	assertLefthookKept(t, repoPath, rep, extended)
-	if !strings.Contains(strings.Join(rep.Warnings, "\n"), "It holds every generated job and adds 1 (commit-msg/commands/conventional).") {
+	if !strings.Contains(strings.Join(rep.Warnings, "\n"), "It holds every generated job and adds 1 (prepare-commit-msg/commands/conventional).") {
 		t.Fatalf("the preserved job is not named: %v", rep.Warnings)
+	}
+}
+
+// Negative (Order: engine-adoption-commit-msg-render-20261229): an adopter whose configuration holds a commit-msg job of its own keeps
+// it byte for byte, and the reason names the message policy job it can take over by hand.
+func TestAdopt_Negative_OwnCommitMessageJobKept(t *testing.T) {
+	own := string(readPriorLefthookFixtures(t)["before-commit-msg-go-rust.lefthook.yml"]) +
+		"commit-msg:\n  commands:\n    conventional:\n      run: ./scripts/check-msg {1}\n"
+	repoPath, rep := adoptLefthookFixture(t, "own-commit-msg", own, true)
+	assertLefthookKept(t, repoPath, rep, own)
+	want := "It lacks 1 generated jobs (commit-msg/scripts/praetor-message.sh) and adds 1 (commit-msg/commands/conventional)."
+	if !strings.Contains(strings.Join(rep.Warnings, "\n"), want) {
+		t.Fatalf("want %q in %v", want, rep.Warnings)
 	}
 }
 
@@ -491,15 +548,15 @@ func TestClassifyLefthookConfig_Negative_JobsListEquivalentAndOtherRemotes(t *te
 // without them names only the user's job, and the rendering's checkpoint jobs never count as
 // added; the jobs compared are the ones for the repository's languages.
 func TestClassifyLefthookConfig_Boundary_CheckpointOptionalAndLanguageJobs(t *testing.T) {
-	extension := "commit-msg:\n  commands:\n    conventional:\n      run: ./scripts/check-msg {1}\n"
+	extension := "prepare-commit-msg:\n  commands:\n    conventional:\n      run: ./scripts/check-msg {1}\n"
 	for _, checkpoint := range []bool{false, true} {
 		extended := buildLefthookYAMLFor(lefthookShape{languages: lefthookJobLanguages}, checkpoint) + extension
-		assertKeptNotCanonical(t, extended, "It holds every generated job and adds 1 (commit-msg/commands/conventional).")
+		assertKeptNotCanonical(t, extended, "It holds every generated job and adds 1 (prepare-commit-msg/commands/conventional).")
 	}
 	goOnly := buildLefthookYAMLFor(lefthookShape{languages: hisscatalog.LanguageGo}, false) + extension
 	got := classifyLefthookConfig([]byte(goOnly), lefthookShape{languages: hisscatalog.LanguageRust})
 	if !strings.Contains(got.reason, "It lacks 2 generated jobs (pre-commit/commands/clippy, pre-commit/commands/rustfmt) and adds 4 "+
-		"(commit-msg/commands/conventional, pre-commit/commands/gofmt, pre-commit/commands/govet, pre-push/commands/security).") {
+		"(pre-commit/commands/gofmt, pre-commit/commands/govet, pre-push/commands/security, prepare-commit-msg/commands/conventional).") {
 		t.Errorf("a Go extension in a Cargo repository names the wrong jobs: %+v", got)
 	}
 }
