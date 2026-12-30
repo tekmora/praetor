@@ -384,6 +384,62 @@ printf released
 	}
 }
 
+// TestSessionHandshakeLimit_Boundary_LoadedHost keeps the handshake as patient as the second try of the probe before it, and the hold of an
+// entry as short as it was: each start reads every entry under the lock.
+func TestSessionHandshakeLimit_Boundary_LoadedHost(t *testing.T) {
+	if sessionHandshakeTimeout != startLimits[1] || sessionHandshakeTimeout < 4*startLimits[0] {
+		t.Errorf("handshake %s, probe %v", sessionHandshakeTimeout, startLimits)
+	}
+	if sessionMaxReservationAge != 1000 || sessionTickHold != 1100 {
+		t.Errorf("reservation within %d ticks, held for %d", sessionMaxReservationAge, sessionTickHold)
+	}
+}
+
+// TestSessionHandshake_Positive_LateStart runs a sandbox that reports its init after more than the five seconds of the first probe.
+func TestSessionHandshake_Positive_LateStart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	fake := filepath.Join(dir, "sandbox")
+	script := "#!/bin/sh\nsleep 5.5\nsh -c 'printf \"{\\\"child-pid\\\":%s}\\n\" \"$$\" >&3; dd bs=1 count=1 <&4 >/dev/null 2>/dev/null || exit 1; printf released'\n"
+	// nosemgrep: go_file-permissions_rule-fileperm, go.lang.correctness.permissions.file_permission.incorrect-default-permission -- the fake sandbox must be executable by its owner
+	if err := os.WriteFile(fake, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := runSession(t.Context(), Invocation{Path: fake, Args: []string{"--", "/test"}}, "/bin/sh", []string{"/test"}, nil, &out, io.Discard); err != nil || out.String() != "released" {
+		t.Errorf("output %q, %v", out.String(), err)
+	}
+}
+
+// TestSessionHandshake_Negative_SilentSandbox ends the wait at the limit and names it.
+func TestSessionHandshake_Negative_SilentSandbox(t *testing.T) {
+	late, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	planted := errors.New("planted")
+	if got := handshakeError(t.Context(), late, planted); !errors.Is(got, planted) || !strings.Contains(got.Error(), "limit of 30s") {
+		t.Errorf("at the limit: %v", got)
+	}
+	for _, got := range []error{handshakeError(late, late, planted), handshakeError(t.Context(), t.Context(), planted)} {
+		if !errors.Is(got, planted) || strings.Contains(got.Error(), "limit") {
+			t.Errorf("without the limit: %v", got)
+		}
+	}
+	if err := handshakeError(t.Context(), late, nil); err != nil {
+		t.Errorf("no error: %v", err)
+	}
+}
+
+// TestSessionHandshake_Negative_EarlyEndOfPasta reports a sandbox that ends before the PID file of pasta is there at once.
+func TestSessionHandshake_Negative_EarlyEndOfPasta(t *testing.T) {
+	done := make(chan error, 1)
+	done <- errors.New("planted exit 7")
+	started := time.Now()
+	_, err := hostSessionPID(t.Context(), filepath.Join(t.TempDir(), "absent"), 1, done)
+	if err == nil || !strings.Contains(err.Error(), "planted exit 7") || time.Since(started) > sessionHandshakeTimeout/3 {
+		t.Errorf("%v after %s", err, time.Since(started))
+	}
+}
+
 // TestSessionRetryReplaysInput requires a collision retry to receive the complete original input.
 func TestSessionRetryReplaysInput(t *testing.T) {
 	dir := t.TempDir()
@@ -652,7 +708,7 @@ func TestSessionRegistryWriteLimit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "registry")
 	entry := sessionReservation{Owner: 1}
 	prefix := `{"":` + `{"owner":1,"owner_start_tick":0,"released":false}}`
-	key := strings.Repeat("1", 65536-len(prefix))
+	key := strings.Repeat("1", sessionRegistryLimit-len(prefix))
 	exact := map[string]sessionReservation{key: entry}
 	if err := writeSessionRegistry(path, exact); err != nil {
 		t.Fatal(err)

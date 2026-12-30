@@ -46,6 +46,8 @@ type Runner struct {
 	HostPortRange    func() (PortRange, error)
 	resolverFile     string
 	runtimeDirectory string
+	// startLimits replace the limits of the start probes (probeStart); zero takes the package's.
+	startLimits [2]time.Duration
 }
 
 // Command validates the workspace and runtime before returning a contained argv.
@@ -222,9 +224,8 @@ func (r Runner) resolve(network NetworkMode) (Binaries, error) {
 	return b, nil
 }
 
+// checkManager asks the systemd user manager for its version (probeStart).
 func (r Runner) checkManager(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	systemctl, err := r.lookup("systemctl")
 	if err != nil {
 		return err
@@ -237,16 +238,18 @@ func (r Runner) checkManager(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("user manager environment: %w", err)
 	}
-	_, err = util.RunCommandBytes(ctx, "", systemctl, 4096, "--user", "show", "--property=Version", "--value")
+	err = probeStart(ctx, r.probeLimits(), func(ctx context.Context) error {
+		_, err := util.RunCommandBytes(ctx, "", systemctl, 4096, "--user", "show", "--property=Version", "--value")
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("cannot contact user manager: %w", err)
 	}
 	return nil
 }
 
+// probeBwrap starts a trivial command in the namespaces and on the file system of a sandbox (probeStart).
 func (r Runner) probeBwrap(ctx context.Context, bwrap string) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	probeTarget := "/usr/bin/true"
 	if _, err := os.Stat(probeTarget); err != nil {
 		probeTarget = "/bin/true"
@@ -258,11 +261,10 @@ func (r Runner) probeBwrap(ctx context.Context, bwrap string) error {
 	args := []string{"--unshare-all", "--die-with-parent"}
 	args = append(args, RootFilesystemArguments(checkLib64())...)
 	args = append(args, probeTarget)
-	result, err := util.RunCommandBytes(ctx, "", bwrap, 4096, args...)
-	if err != nil {
+	return probeStart(ctx, r.probeLimits(), func(ctx context.Context) error {
+		result, err := util.RunCommandBytes(ctx, "", bwrap, 4096, args...)
 		return util.CommandDiagnostic(err, result.Stderr)
-	}
-	return nil
+	})
 }
 
 func workspaceDirectory(ctx context.Context, workspace string) error {

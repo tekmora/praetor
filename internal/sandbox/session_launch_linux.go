@@ -223,7 +223,7 @@ func runSessionAttempt(ctx context.Context, inv Invocation, sh string, command [
 	defer stop()
 	tick, collision, err := sessionHandshake(handshake, files, container, done, cancel)
 	if err != nil || collision {
-		return collision, err
+		return collision, handshakeError(ctx, handshake, err)
 	}
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), sessionLockTimeout)
@@ -232,6 +232,14 @@ func runSessionAttempt(ctx context.Context, inv Invocation, sh string, command [
 		resultErr = errors.Join(resultErr, err)
 	}()
 	return false, releaseSessionChild(files.block, done, cancel, released)
+}
+
+// handshakeError names the limit where it, not the caller's own time, ended the handshake.
+func handshakeError(ctx, handshake context.Context, err error) error {
+	if err == nil || ctx.Err() != nil || !errors.Is(handshake.Err(), context.DeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("sandbox not ready within its limit of %s: %w", sessionHandshakeTimeout, err)
 }
 
 // startSessionChild launches the wrapped sandbox and reports its exit through a buffered channel.
@@ -277,7 +285,7 @@ func sessionTick(ctx context.Context, files *sessionFiles, container bool, done 
 		return 0, err
 	}
 	if container {
-		child, err = hostSessionPID(ctx, files.pid, child)
+		child, err = hostSessionPID(ctx, files.pid, child, done)
 		if err != nil {
 			return 0, err
 		}
@@ -285,11 +293,11 @@ func sessionTick(ctx context.Context, files *sessionFiles, container bool, done 
 	return sessionRead(ctx, func() (uint64, error) { return procStartTick("/proc", child) })
 }
 
-// readSessionInfo reads bounded handshake data and waits at most 500 times for a valid child PID.
+// readSessionInfo reads bounded handshake data and waits at most sessionHandshakePolls times for a valid child PID.
 func readSessionInfo(ctx context.Context, file *os.File, done chan error) (int, error) {
 	data := make([]byte, 0, 4096)
 	buf := make([]byte, 4096)
-	for i := 0; i < 500; i++ {
+	for i := 0; i < sessionHandshakePolls; i++ {
 		fd := int(file.Fd())
 		if err := syscall.SetNonblock(fd, true); err != nil {
 			return 0, err
@@ -310,32 +318,33 @@ func readSessionInfo(ctx context.Context, file *os.File, done chan error) (int, 
 		if err != nil && !errors.Is(err, syscall.EAGAIN) {
 			return 0, err
 		}
-		if err = waitSessionInfo(ctx, done); err != nil {
+		if err = waitSandbox(ctx, done, "session info"); err != nil {
 			return 0, err
 		}
 	}
 	return 0, errors.New("bwrap session info: wait limit exceeded")
 }
 
-// waitSessionInfo waits for handshake data while detecting cancellation or premature sandbox exit.
-func waitSessionInfo(ctx context.Context, done chan error) error {
+// waitSandbox waits one poll for what the sandbox still has to give, and reports the end of the wait or of the sandbox.
+func waitSandbox(ctx context.Context, done chan error, what string) error {
 	select {
 	case <-ctx.Done():
-		return fmt.Errorf("bwrap session info: %w", ctx.Err())
+		return fmt.Errorf("wait for %s: %w", what, ctx.Err())
 	case err := <-done:
 		done <- err
 		if err == nil {
-			return errors.New("bwrap exited before session info")
+			return errors.New("the sandbox ended before its " + what)
 		}
-		return fmt.Errorf("bwrap exited before session info: %w", err)
-	case <-time.After(10 * time.Millisecond):
+		return fmt.Errorf("the sandbox ended before its %s: %w", what, err)
+	case <-time.After(sessionPoll):
 		return nil
 	}
 }
 
-// hostSessionPID waits for the pasta PID file with a bounded retry count and resolves the namespace child to a host PID.
-func hostSessionPID(ctx context.Context, pidfile string, target int) (int, error) {
-	for i := 0; i < 500; i++ {
+// hostSessionPID waits for the pasta PID file with a bounded retry count and resolves the namespace child to a host PID. A sandbox that
+// ends first is reported at once.
+func hostSessionPID(ctx context.Context, pidfile string, target int, done chan error) (int, error) {
+	for i := 0; i < sessionHandshakePolls; i++ {
 		data, err := sessionRead(ctx, func() ([]byte, error) { return util.ReadFileLimited(pidfile, 64) })
 		if err == nil {
 			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
@@ -347,10 +356,8 @@ func hostSessionPID(ctx context.Context, pidfile string, target int) (int, error
 		if !errors.Is(err, os.ErrNotExist) {
 			return 0, err
 		}
-		select {
-		case <-ctx.Done():
-			return 0, fmt.Errorf("pasta pid: %w", ctx.Err())
-		case <-time.After(10 * time.Millisecond):
+		if err = waitSandbox(ctx, done, "pasta pid"); err != nil {
+			return 0, err
 		}
 	}
 	return 0, errors.New("pasta pid: wait limit exceeded")

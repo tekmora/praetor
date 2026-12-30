@@ -18,11 +18,19 @@ import (
 )
 
 const (
-	sessionRegistryLimit     = 65536
-	sessionHandshakeTimeout  = 5 * time.Second
-	sessionLockTimeout       = 5 * time.Second
-	sessionMaxReservationAge = uint64((sessionHandshakeTimeout + sessionLockTimeout) / (10 * time.Millisecond))
-	sessionTickHold          = uint64((sessionHandshakeTimeout + sessionLockTimeout + time.Second) / (10 * time.Millisecond))
+	sessionRegistryLimit = 65536
+	// sessionHandshakeTimeout bounds the start of the sandbox up to its reservation, on a loaded host too. A sandbox that ends before is
+	// reported at once.
+	sessionHandshakeTimeout = secondStartLimit
+	sessionLockTimeout      = 5 * time.Second
+	sessionPoll             = 10 * time.Millisecond
+	sessionHandshakePolls   = int(sessionHandshakeTimeout / sessionPoll)
+	// sessionReservationWindow bounds the time from the start of the sandbox's init to its reservation, whatever the wait for that start
+	// was. An entry is held a second longer, so the init of another sandbox with the same start tick finds it. The handshake does not count
+	// here: a longer hold would keep more entries, and each start reads all of them under the lock.
+	sessionReservationWindow = 10 * time.Second
+	sessionMaxReservationAge = uint64(sessionReservationWindow / (10 * time.Millisecond))
+	sessionTickHold          = uint64((sessionReservationWindow + time.Second) / (10 * time.Millisecond))
 )
 
 var errSessionReservationLate = errors.New("session reservation too late")

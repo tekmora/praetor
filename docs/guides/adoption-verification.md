@@ -1050,6 +1050,10 @@ container's command line ever chooses a network).
 A missing `bwrap`, disabled unprivileged user namespaces or an `EPERM` setup failure
 rejects the gate by facility and cause, for example
 `sandbox unavailable: bwrap user/network namespaces (loopback-only): ... Operation not permitted`.
+A start that has no answer after 5 seconds is tried once more with 30, for a host under load; a start without an
+answer then refuses as well, and the message names both limits and the time (`probeStart` in
+`internal/sandbox/start_probe.go`, `TestStartProbes_Negative_NoAnswerFailsClosed`). The sandbox of the test binary
+itself has 30 seconds to report in.
 There is no host-network retry. macOS and Windows run the tests directly and print
 `Go test loopback isolation skipped: <GOOS> has no Linux network namespaces`.
 CI detection follows the existing hook-audit convention, `CI=true` or
