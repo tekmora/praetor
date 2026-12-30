@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cordanaLLM/praetor/internal/hiss"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // maxWrappedLines bounds the lines of a wrapped parameter list that are read (HISS-02).
@@ -62,6 +62,9 @@ var (
 	completeLine = regexp.MustCompile(`^import\b|(?:\+\+|--|[\w>\])]\?)$`)
 	// openWord ends a line of a script that goes on.
 	openWord = regexp.MustCompile(`\b(?:extends|implements)$`)
+	// lastBeforeLiteral is what the code view leaves of a line that is complete with the literal at its end: nothing, as of 'use strict', or a line up
+	// to the equals sign.
+	lastBeforeLiteral = regexp.MustCompile(`^$|=$`)
 	// accessLabel is the one line in a class that ends with a colon and is complete.
 	accessLabel = regexp.MustCompile(`^(?:public|private|protected|signals|Q_SIGNALS)(?:\s+(?:slots|Q_SLOTS))?\s*:$`)
 )
@@ -71,8 +74,6 @@ const (
 	maxTemplateDepth = 8
 	// maxLinesAbove bounds the search for the code above a comment (HISS-02).
 	maxLinesAbove = 256
-	// maxEqualsSigns bounds the search for the equals sign that ends the code of a line (HISS-02).
-	maxEqualsSigns = 64
 )
 
 // typedFunction reads the C family and Java: a return type and a name, or a name qualified by its own class, which is a constructor or a
@@ -110,20 +111,27 @@ func scriptFunction(before string) bool {
 // lines that hold attributes and nothing else may stand between: one that declares something itself takes the comment above for itself. The comment
 // has to stand on lines of its own, and behind code that is complete: one inside a declaration, such as above an initializer, describes that part. It
 // only adds to what hasCommentAbove finds at the line of the body.
-func (s *Source) hasCommentAboveSignature(language string, start int) bool {
+func (s *Source) hasCommentAboveSignature(start int) bool {
+	line := s.signatureTop(start)
+	return line > 1 && commentEndsAt(s.lines, line-2) && startsDeclaration(util.SourceLanguage(s.rel), s.codeLines()[:line-2], s.literal)
+}
+
+// signatureTop returns the line, counted from 1, on which the wrapped signature starts that closes in front of the body on line start, with the
+// attributes above it, and 0 when signatureStart finds none.
+func (s *Source) signatureTop(start int) int {
+	language := util.SourceLanguage(s.rel)
 	if parameterList[language] == nil {
-		return false
+		return 0
 	}
 	code := s.codeLines()
-	line := attributesStart(language, code, signatureStart(language, code, start))
-	return line > 1 && commentEndsAt(s.lines, line-2) && startsDeclaration(language, s.rel, code[:line-2], s.lines)
+	return attributesStart(language, code, signatureStart(language, code, start))
 }
 
 // attributesStart returns the first of the lines directly above line that hold attributes and nothing else, and line itself when none does.
 func attributesStart(language string, code []string, line int) int {
 	for steps := 0; steps < maxAttributeLines && line > 1; steps++ {
 		above := strings.TrimSpace(code[line-2])
-		if above == "" || strings.TrimSpace(attributes.ReplaceAllString(above, "")) != "" {
+		if above == "" || !attributesOnly(above) {
 			break
 		}
 		if language == "objective-c++" && above[0] == '@' || strings.HasPrefix(above, "#!") {
@@ -134,26 +142,34 @@ func attributesStart(language string, code []string, line int) int {
 	return line
 }
 
+// attributesOnly tells whether nothing is left of a line of code once its attributes, annotations and decorators are taken out.
+func attributesOnly(code string) bool {
+	return strings.TrimSpace(attributes.ReplaceAllString(code, "")) == ""
+}
+
 // startsDeclaration tells whether a declaration may start behind the lines above, which hold neither literals nor comments: at the start of the file,
 // or when their last line of code is complete. Directives and attributes are passed over. The languages in which a statement ends with a sign say so
-// by that sign, a brace or an access label. In the others only a line that cannot be the end of anything tells that the declaration goes on. raw
-// holds the lines of the file rel as they stand.
-func startsDeclaration(language, rel string, above, raw []string) bool {
+// by that sign, a brace or an access label. In the others only a line that cannot be the end of anything tells that the declaration goes on. literal
+// tells for each of them whether it ends on a literal.
+func startsDeclaration(language string, above []string, literal []bool) bool {
 	script := slices.Contains([]string{"kotlin", "javascript", "typescript", "svelte"}, language)
+	signless := slices.Contains([]string{"kotlin", "javascript", "typescript", "svelte", "swift"}, language)
 	for steps := 0; steps < maxLinesAbove; steps++ {
 		if len(above) == 0 {
 			return true
 		}
 		at := len(above) - 1
 		last := strings.TrimSpace(attributes.ReplaceAllString(above[at], ""))
-		if last == "" || !script && directive.MatchString(last) {
+		switch {
+		case signless && literal[at] && lastBeforeLiteral.MatchString(last):
+			return true
+		case last == "" || !script && directive.MatchString(last):
 			above = above[:at]
-			continue
+		case signless:
+			return scriptLineEnds(last)
+		default:
+			return strings.ContainsAny(last[len(last)-1:], ";{}") || accessLabel.MatchString(last)
 		}
-		if script || language == "swift" {
-			return scriptLineEnds(last) || strings.HasSuffix(last, "=") && literalAssigned(rel, above[at], raw[at])
-		}
-		return strings.ContainsAny(last[len(last)-1:], ";{}") || accessLabel.MatchString(last)
 	}
 	return false
 }
@@ -165,25 +181,6 @@ func scriptLineEnds(code string) bool {
 		return true
 	}
 	return !strings.HasSuffix(code, "=>") && !strings.ContainsAny(code[len(code)-1:], "([?:&|+-*/<.=") && !openWord.MatchString(code)
-}
-
-// literalAssigned tells whether a literal stands in raw, a line of the file rel, behind the equals sign that ends code, which is the same line
-// without literals and comments. Another equals sign may stand in a literal or a comment, so the sign is the first one up to which raw has the same
-// code.
-func literalAssigned(rel, code, raw string) bool {
-	code = strings.TrimSpace(code)
-	for end, signs := 0, 0; signs < maxEqualsSigns; signs++ {
-		next := strings.IndexByte(raw[end:], '=')
-		if next < 0 {
-			return false
-		}
-		end += next + 1
-		if strings.TrimSpace(hiss.CodeLines(rel, []string{raw[:end]})[0]) == code {
-			value := strings.TrimSpace(raw[end:])
-			return value != "" && !strings.HasPrefix(value, "//") && !strings.HasPrefix(value, "/*")
-		}
-	}
-	return false
 }
 
 // signatureStart returns the line, counted from 1, on which the parameter list opens that closes in front of the body on line start, and 0 when the

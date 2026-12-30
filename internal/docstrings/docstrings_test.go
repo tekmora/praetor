@@ -383,9 +383,27 @@ func TestResolvePrePushBase_RewrittenBranch_3D(t *testing.T) {
 		{"unknown remote head uses the merge base", rewritten, strings.Repeat("d", 40), mainOID},
 	}
 	for _, tc := range cases {
-		got, skip := docstrings.ResolvePrePushBase(t.Context(), dir, "origin", tc.local, tc.remote)
+		got, skip := docstrings.ResolvePrePushBase(t.Context(), dir, tc.local, tc.remote, docstrings.AskDefaultRef(t.Context(), dir, "origin"))
 		if skip != "" || got != tc.want {
 			t.Fatalf("%s: got base %q skip %q, want %q", tc.name, got, skip, tc.want)
+		}
+	}
+}
+
+// TestCheck_Boundary_LeadingBlankLines: the file of a revision is read as git holds it. Blank lines in front of its first line stay, so a
+// changed function below them is on the lines of the diff, in the revision as in the working tree.
+func TestCheck_Boundary_LeadingBlankLines(t *testing.T) {
+	file := func(value string) string { return "\n\n\n\n\n\n" + goFile("func F() {\n\t_ = "+value+"\n}\n") }
+	dir := newDocstringTestRepo(t, map[string]string{"a.go": file("1")})
+	base := runGitOut(t, dir, "rev-parse", "HEAD")
+	writeTestFile(t, dir, "a.go", file("2"))
+	runGitCmd(t, dir, "add", "-A")
+	runGitCmd(t, dir, "commit", "-q", "-m", "change F")
+	for _, head := range []string{"", runGitOut(t, dir, "rev-parse", "HEAD")} {
+		rep, err := docstrings.Check(t.Context(), docstrings.Options{RepoDir: dir, BaseRef: base, HeadRef: head})
+		assertDocstringReport(t, "head "+head, rep, err, false, 1, 0)
+		if rep.Uncovered[0].Line != 9 {
+			t.Errorf("head %q: %+v, want F on line 9", head, rep.Uncovered)
 		}
 	}
 }
@@ -419,7 +437,7 @@ func TestDefaultBaseRef_RemoteSymrefOverStaleLocal_3D(t *testing.T) {
 	runGitCmd(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feat")
 
 	assertDefaultBaseRef(t, "reachable remote", dir, "origin/main", "remote")
-	base, skip := docstrings.ResolvePrePushBase(t.Context(), dir, "origin", featOID, strings.Repeat("0", 40))
+	base, skip := docstrings.ResolvePrePushBase(t.Context(), dir, featOID, strings.Repeat("0", 40), docstrings.AskDefaultRef(t.Context(), dir, "origin"))
 	if skip != "" || base != mainOID {
 		t.Fatalf("ResolvePrePushBase with stale local origin/HEAD: got base=%q skip=%q, want %q", base, skip, mainOID)
 	}

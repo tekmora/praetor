@@ -3,6 +3,7 @@ package hiss
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -56,9 +57,16 @@ type funcSpan struct {
 	start, end int
 }
 
+// ErrScanDeclined is wrapped by ExtractFileFunctions for a file that its language scanner declined: in a script, minified output or
+// braces the scanner cannot balance; in a shell script, another interpreter, a NUL byte or a structure it does not follow; a workflow
+// that cannot be parsed. Nothing is known of the functions of such a file, which is not the same as a file that holds none.
+var ErrScanDeclined = errors.New("hiss: the language scanner declined the file")
+
 // ExtractFileFunctions returns the function and method spans recorded for rel by the HISS
 // language scanners without running a second parser. It returns a parse error when rel is a
-// Go source file that cannot be parsed, and (nil, nil) for empty or unsupported files.
+// Go source file that cannot be parsed, an error that wraps ErrScanDeclined when the scanner
+// of rel declines the file, and (nil, nil) for a file that holds no function: an empty one,
+// one that no scanner reads and one without a declaration the scanner finds.
 func ExtractFileFunctions(rel string, data []byte) ([]FunctionSpan, error) {
 	if len(data) == 0 {
 		return nil, nil
@@ -72,7 +80,16 @@ func ExtractFileFunctions(rel string, data []byte) ([]FunctionSpan, error) {
 		}
 		return exportFunctionSpans(extractGoFunctions(fset, file)), nil
 	}
-	src := sourceFile{rel: rel, data: data}
+	functions, read := scannedFunctions(sourceFile{rel: rel, data: data}, ext)
+	if !read {
+		return nil, fmt.Errorf("scan %s: %w", rel, ErrScanDeclined)
+	}
+	return exportFunctionSpans(functions), nil
+}
+
+// scannedFunctions runs the scanner of src, whose lower-cased extension is ext, and returns the functions it noted. It reports false
+// for a file the scanner declined. A file that no scanner reads holds none.
+func scannedFunctions(src sourceFile, ext string) ([]funcSpan, bool) {
 	rep := newScanReport(MaxInfractionsCap)
 	opts := (ScanOptions{}).withDefaults()
 	idx := scannerIndex(ext)
@@ -80,11 +97,13 @@ func ExtractFileFunctions(rel string, data []byte) ([]FunctionSpan, error) {
 		idx = claimingScanner(src, ext)
 	}
 	if idx >= 0 {
-		languageScanners[idx].scan(src, rep, opts)
-	} else if ext == ".java" || ext == ".kt" || ext == ".kts" || ext == ".swift" {
+		read := languageScanners[idx].scan(src, rep, opts)
+		return rep.functions, read
+	}
+	if ext == ".java" || ext == ".kt" || ext == ".kts" || ext == ".swift" {
 		scanNativeLines(src.lfLines(), src.rel, rep, opts)
 	}
-	return exportFunctionSpans(rep.functions), nil
+	return rep.functions, true
 }
 
 // exportFunctionSpans converts internal funcSpan records into exported FunctionSpan values.
