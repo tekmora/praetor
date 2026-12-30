@@ -575,6 +575,23 @@ func TestReusableCallContexts_PinnedExternalHookCopy(t *testing.T) {
 	}
 }
 
+// TestReviewedHookCopyCommits: each listed commit of the shared file is accepted without a token, and one with a changed digit is not.
+func TestReviewedHookCopyCommits(t *testing.T) {
+	for _, commit := range []string{"87c374082a3d1b97c74d5d0d69ec4d8fdc91e0dd", "c9632c6f9a06ccd560ffe4e1637649bcf19221db", "c3ff977859f38a48bc564a4f86200407a339ce67"} {
+		caller := "on:\n  pull_request:\njobs:\n  hooks:\n    name: Hooks\n    uses: " + PluranoHoristesHookCopyAction + "@"
+		if got, err := reusableContexts(t, map[string]string{"hooks.yml": caller + commit + "\n"}); err != nil || !slices.Equal(got, []string{"Hooks / Hook copy"}) {
+			t.Errorf("%s: %v, %v", commit, got, err)
+		}
+		last := "0"
+		if strings.HasSuffix(commit, last) {
+			last = "1"
+		}
+		if _, err := reusableContexts(t, map[string]string{"hooks.yml": caller + commit[:39] + last + "\n"}); err == nil {
+			t.Errorf("%s with another last digit was accepted", commit)
+		}
+	}
+}
+
 // Negative: hook copy caller at another SHA or unpinned ref is refused.
 func TestReusableCallContexts_PinnedExternalHookCopyRejectsOtherSources(t *testing.T) {
 	// Negative: hook copy at another SHA -> refused naming the hook copy pin constant.
