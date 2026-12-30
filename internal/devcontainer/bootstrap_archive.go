@@ -72,6 +72,8 @@ func bootstrapPartName(index int) string { return fmt.Sprintf("praetor-source.%0
 // SourceArchivePattern matches the file names of the source archive's parts (bootstrapPartName).
 const SourceArchivePattern = "praetor-source.*.b64"
 
+// decodeBootstrapArchive returns the source files of a bootstrap archive; an archive past a limit of
+// size or number, or with a name that stands in it twice, is refused whole.
 func decodeBootstrapArchive(ctx context.Context, data []byte) (files []bootstrapSourceFile, err error) {
 	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -97,7 +99,7 @@ func decodeBootstrapArchive(ctx context.Context, data []byte) (files []bootstrap
 		if err := validateBootstrapHeader(header, i, total, seen); err != nil {
 			return nil, err
 		}
-		content, err := io.ReadAll(archive)
+		content, err := io.ReadAll(io.LimitReader(archive, contextopt.MaxSourceBytes))
 		if err != nil {
 			return nil, err
 		}

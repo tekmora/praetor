@@ -1,0 +1,2 @@
+type: changed
+title: 'gosec v2.31.0 and golang.org/x/tools v0.54.0 are the pinned releases, in the fallback of the Go security workflow as well'

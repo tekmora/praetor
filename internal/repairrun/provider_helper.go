@@ -48,6 +48,7 @@ func providerToken(ctx context.Context, cfg ProviderConfig) (token string, err e
 	return token, nil
 }
 
+// providerWriteHelper writes the snapshot of the credential helper into dir as a program of its owner alone.
 func providerWriteHelper(dir string, data []byte) (err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -58,6 +59,7 @@ func providerWriteHelper(dir string, data []byte) (err error) {
 			err = errors.New("repair credential snapshot directory close failed")
 		}
 	}()
+	// #nosec G302 -- the snapshot is a program this process runs, and only its owner may read or run it.
 	file, err := root.OpenFile("helper", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
 	if err != nil {
 		return errors.New("repair credential snapshot file creation failed")

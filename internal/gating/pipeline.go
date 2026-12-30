@@ -262,8 +262,10 @@ type stageConfig struct {
 	// containerStart bounds the toolchain probe that starts an entered devcontainer. Production
 	// leaves it zero, so devcontainerStartBound derives it from the run's budget; tests shorten it
 	// to reach the bound without waiting for it.
-	containerStart    time.Duration
-	gosecExceptions   *gosecExceptionRun
+	containerStart  time.Duration
+	gosecExceptions *gosecExceptionRun
+	// scanners holds the program of each Go scanner by its name (resolveGoScanners).
+	scanners          map[string]string
 	modules           []goModule
 	modulesDiscovered bool
 	moduleDiscovery   func(context.Context, string) ([]string, error)
@@ -624,10 +626,7 @@ func runGoSecurity(ctx context.Context, cfg *stageConfig) (string, error) {
 		return "", skipped("dry run: govulncheck and gosec not run")
 	}
 
-	if err := requireScanner(cfg, govuln.DefaultScanner, flavor.GovulnInstallGuide); err != nil {
-		return "", err
-	}
-	if err := requireScanner(cfg, "gosec", flavor.GosecInstallGuide); err != nil {
+	if err := cfg.resolveGoScanners(ctx); err != nil {
 		return "", err
 	}
 	confPath := filepath.Join(cfg.repoDir, GosecConfigFile)
@@ -678,7 +677,7 @@ func resolveModulePackages(ctx context.Context, cfg *stageConfig, moduleDir stri
 // runGosecScan runs the configured scanner on reviewable source files.
 func runGosecScan(ctx context.Context, cfg *stageConfig, moduleDir, conf string, packages []string) (string, error) {
 	args := append(gosecBaseArgs(conf), packages...)
-	out, err := cfg.run(ctx, moduleDir, "gosec", args...)
+	out, err := cfg.run(ctx, moduleDir, cfg.scanner(gosecScanner), args...)
 	if err == nil && len(strings.TrimSpace(out)) == 0 {
 		return "", nil
 	}
@@ -695,10 +694,12 @@ func combineSecurityMessages(vulnerability, gosecMsg string) string {
 	return vulnerability
 }
 
+// handleGosecModuleOutput judges the report of one module: the declared exceptions are taken out, and
+// what is left has to stand in the baseline.
 func handleGosecModuleOutput(cfg *stageConfig, moduleDir, out string, runErr error) (string, error) {
-	findings, parseErr := parseGosecOutput(cfg.repoDir, moduleDir, out)
+	findings, parseErr := parseGosecOutput(cfg.repoDir, moduleDir, cfg.scanner(gosecScanner), out)
 	if parseErr != nil {
-		return "", parseErr
+		return "", errors.Join(parseErr, runErr)
 	}
 	if len(findings) == 0 {
 		if runErr == nil {
@@ -738,7 +739,8 @@ func evaluateGosecModuleRatchet(repoDir, moduleDir string, allModules []goModule
 // advisories a statement covers are named, so the signed stage output records both.
 func runGoVulnerabilityGate(ctx context.Context, cfg *stageConfig, module goModule) (string, error) {
 	run := retryGoCacheMiss(cfg.run, cfg.admissionLogWriter())
-	report, err := govuln.Check(ctx, govuln.Options{Dir: module.dir, VEXRoot: cfg.repoDir, Run: govuln.Runner(run)})
+	report, err := govuln.Check(ctx, govuln.Options{Dir: module.dir, VEXRoot: cfg.repoDir,
+		Scanner: []string{cfg.scanner(govuln.DefaultScanner)}, Run: govuln.Runner(run)})
 	if err != nil {
 		return "", fmt.Errorf("go vulnerability gate: %w", err)
 	}
@@ -760,13 +762,9 @@ func gosecConfigPath(repoDir, moduleDir string) (string, error) {
 	return filepath.ToSlash(path), nil
 }
 
-// requireScanner fails closed when a mandatory scanner is not on PATH.
-func requireScanner(cfg *stageConfig, binary, installHint string) error {
-	if _, err := cfg.lookPath(binary); err != nil {
-		installHint = flavor.ScannerInstallGuide(cfg.repoDir, binary, installHint)
-		return fmt.Errorf("%w: %s not found on PATH (%s): %w", ErrMissingScanner, binary, installHint, err)
-	}
-	return nil
+// requireScanner returns the program of a mandatory scanner and fails closed when there is none.
+func requireScanner(ctx context.Context, cfg *stageConfig, binary, installHint string) (string, error) {
+	return resolveScanner(ctx, cfg.run, cfg.lookPath, cfg.repoDir, binary, installHint)
 }
 
 // runFlavorStage audits flavor conformance under the run's context, bounded by

@@ -1,0 +1,2 @@
+type: fixed
+title: 'The Security stage and the gosec baseline run the govulncheck and gosec that `tools/go/go.mod` names as tools, and no longer the first ones on PATH'

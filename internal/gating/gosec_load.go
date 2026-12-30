@@ -47,9 +47,9 @@ func (r gosecJSONReport) incompleteScan(scanner string) error {
 		len(files), files[0], first.Line, first.Column, first.Error, scanner, advice)
 }
 
-// describeGosec names the gosec on PATH, its version and the Go release that built it.
-func describeGosec() string {
-	path, err := exec.LookPath("gosec")
+// describeGosec names the program of scanner, its version and the Go release that built it.
+func describeGosec(scanner string) string {
+	path, err := exec.LookPath(scanner)
 	if err != nil {
 		return fmt.Sprintf("unknown (%v)", err)
 	}

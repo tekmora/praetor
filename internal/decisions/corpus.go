@@ -222,7 +222,7 @@ func holdsRecord(root *os.Root, path string, content []byte) (bool, error) {
 // writeCorpus makes folder below root with the records in it. folder must not exist.
 func writeCorpus(ctx context.Context, ops corpusOps, root *os.Root, folder string, records []exportedRecord) error {
 	for _, dir := range []string{folder, filepath.Join(folder, recordFolder)} {
-		if err := root.Mkdir(dir, 0o755); err != nil {
+		if err := makeServedFolder(root, dir); err != nil {
 			return fmt.Errorf("create corpus folder %s: %w", dir, err)
 		}
 	}
@@ -435,6 +435,13 @@ func useGeneration(ctx context.Context, ops corpusOps, base *os.Root, records []
 	return name, nil
 }
 
+// makeServedFolder makes one folder of the corpus. Its records are documents of the repository, and
+// the server that reads them may run as another user, as in a container image.
+func makeServedFolder(root *os.Root, name string) error {
+	// #nosec G301 -- the folder holds published records and its reader is not always its owner.
+	return root.Mkdir(name, 0o755)
+}
+
 // ensureCorpusFolder makes name a folder; anything else at that name is removed.
 func ensureCorpusFolder(root *os.Root, name string) error {
 	info, err := root.Lstat(name)
@@ -445,7 +452,7 @@ func ensureCorpusFolder(root *os.Root, name string) error {
 		err = root.RemoveAll(name)
 	}
 	if err == nil || errors.Is(err, os.ErrNotExist) {
-		err = root.Mkdir(name, 0o755)
+		err = makeServedFolder(root, name)
 	}
 	if err != nil {
 		return fmt.Errorf("create corpus folder %s: %w", name, err)
@@ -498,7 +505,7 @@ func publishGeneration(ctx context.Context, ops corpusOps, served *os.Root, reco
 // createGeneration builds the folder of the records under another name and renames it to name when it is complete.
 func createGeneration(ctx context.Context, ops corpusOps, served *os.Root, name string, records []exportedRecord) error {
 	build := servedBuild + rand.Text()
-	if err := served.Mkdir(build, 0o755); err != nil {
+	if err := makeServedFolder(served, build); err != nil {
 		return fmt.Errorf("create corpus folder %s: %w", build, err)
 	}
 	err := writeCorpus(ctx, ops, served, filepath.Join(build, exportFolder), records)
