@@ -48,6 +48,7 @@ func foldAuthoredVendorContext(ctx context.Context, s *adoptSession, clients []s
 	if err != nil {
 		return err
 	}
+	own := string(agents) + "\n" + harness
 	text, folded := string(agents), []string{}
 	for i := 0; i < len(paths) && i < maxTranspileTargets; i++ {
 		before, found, err := contextopt.ObserveSnapshotIn(ctx, s.repoPath, filepath.FromSlash(paths[i]))
@@ -57,7 +58,7 @@ func foldAuthoredVendorContext(ctx context.Context, s *adoptSession, clients []s
 		if !found || prior.isPriorProjection(paths[i], before) {
 			continue
 		}
-		if block := vendorOnlyText(paths[i], string(before), text+"\n"+harness); block != "" {
+		if block := vendorOnlyText(paths[i], string(before), own, text); block != "" {
 			text = appendFold(text, paths[i], block)
 			folded = append(folded, paths[i])
 		}
@@ -94,18 +95,21 @@ func (s *adoptSession) agentsSource(ctx context.Context) ([]byte, bool, error) {
 	return data, exists, nil
 }
 
-// vendorOnlyText returns the text of vendor, the vendor context file at path, that agents lacks. A file a
+// vendorOnlyText returns the text of vendor, the vendor context file at path, that agents and
+// folded, AGENTS.md with what this run folded into it so far, lack. A file a
 // person wrote counts whole, unless every line of it already stands in agents. A compiled
 // projection someone edited counts only for its lines agents lacks, without the comment lines
 // and the lines of its frame (agentcontext.ProjectionFrame) compile-context writes, so the
 // projection's own frame, the Cursor frontmatter included, is never folded. Compile-context
 // prefixes the links of a projection in a subdirectory, and engines before that wrote them as they
 // stand, so a line is one AGENTS.md holds when it stands there in either form, and one it lacks
-// comes back with its links as AGENTS.md writes them (agentcontext.CanonicalLinks).
-func vendorOnlyText(path, vendor, agents string) string {
+// comes back with its links as AGENTS.md writes them (agentcontext.CanonicalLinks). A line folded
+// from another file counts in that form alone: written as it stands in this file, the same text
+// is a link to another place.
+func vendorOnlyText(path, vendor, agents, folded string) string {
 	vendor = strings.ReplaceAll(vendor, "\r\n", "\n")
 	compiled := agentcontext.IsCompiledProjection(vendor)
-	have := lineSet(agents)
+	have, added := lineSet(agents), lineSet(folded)
 	lines := strings.Split(vendor, "\n")
 	canonical := lines
 	if compiled {
@@ -116,8 +120,8 @@ func vendorOnlyText(path, vendor, agents string) string {
 	}
 	missing := make([]string, 0, len(lines))
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || have[trimmed] || have[strings.TrimSpace(canonical[i])] || strings.HasPrefix(trimmed, "<!--") {
+		trimmed, link := strings.TrimSpace(line), strings.TrimSpace(canonical[i])
+		if trimmed == "" || have[trimmed] || have[link] || added[link] || strings.HasPrefix(trimmed, "<!--") {
 			continue
 		}
 		missing = append(missing, canonical[i])
