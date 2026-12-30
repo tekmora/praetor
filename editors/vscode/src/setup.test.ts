@@ -35,8 +35,8 @@ const MCP_API_FLOOR = [1, 101, 0];
 const WHEN_CLAUSE_FLOOR = [1, 105, 0];
 // Antigravity IDE reports VS Code 1.107.0; a floor above it stops the fork receiving the extension.
 const TRAILING_FORK_HOST = [1, 107, 0];
-// minimatch below 11.0.8 carries a security advisory; vscode-languageclient 12 requires ^11.0.9.
-const MINIMATCH_ADVISORY_FLOOR = [11, 0, 8];
+// minimatch 11 below 11.0.25 carries GHSA-p9q2-3w37-w9wr; vscode-languageclient 12 requires ^11.0.9 and admits it.
+const MINIMATCH_ADVISORY_FLOOR = [11, 0, 25];
 const MAX_LOCK_PACKAGES = 4096;
 const compareVersions = (left: number[], right: number[]): number => {
   const index = left.findIndex((part, position) => part !== right[position]);
@@ -267,16 +267,16 @@ function minimatchViolations(packages: Record<string, { version?: string }>, flo
   });
 }
 
-test("every locked minimatch copy meets the 11.0.8 security floor", () => {
+test("every locked minimatch copy meets the 11.0.25 security floor", () => {
   // Positive: the committed lock installs minimatch at or above the advisory floor.
   assert.deepEqual(minimatchViolations(readLock().packages), []);
-  // Boundary: 11.0.8 passes; 11.0.7, one patch below, fails.
-  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "11.0.8" } }), []);
-  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "11.0.7" } }), ["node_modules/minimatch@11.0.7"]);
+  // Boundary: 11.0.25 passes; 11.0.24, one patch below, fails.
+  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "11.0.25" } }), []);
+  assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "11.0.24" } }), ["node_modules/minimatch@11.0.24"]);
   // Negative: the prior 10.2.6 lock, a nested vulnerable copy, a non-SemVer version, or a missing entry fails.
   assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "10.2.6" } }), ["node_modules/minimatch@10.2.6"]);
   assert.deepEqual(minimatchViolations({
-    "node_modules/minimatch": { version: "11.0.13" },
+    "node_modules/minimatch": { version: "11.0.28" },
     "node_modules/vscode-languageclient/node_modules/minimatch": { version: "10.2.6" },
   }), ["node_modules/vscode-languageclient/node_modules/minimatch@10.2.6"]);
   assert.deepEqual(minimatchViolations({ "node_modules/minimatch": { version: "latest" } }), ["node_modules/minimatch@latest"]);

@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: security
+title: "Take a minimatch release without the superlinear compile time of a crafted pattern (GHSA-p9q2-3w37-w9wr) into the console and the editor extension"
