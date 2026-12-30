@@ -1,0 +1,4 @@
+type: changed
+title: "`standardsctl rules audit` reports whether a pointer resolves (`present`, `forge-pending`, `unresolved`, `guidance`, and with `--remote` `forge-observed`) apart from whether the rule is enforced; a `make:`, `test:` or `workflow:` pointer that cannot be proven from the files alone is unresolved, seven `make:` pointers of this repository among them; `docs/guides/adoption-verification.md` lists the limits"
+issue: "#1134"
+breaking: true
