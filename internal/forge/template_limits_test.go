@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
@@ -229,6 +230,23 @@ func TestGolangciFunlen_Boundary_OneLineEitherSide(t *testing.T) {
 	for lines, want := range map[int]int{at - 1: 1, at: 0, at + 1: 1} {
 		if drift := funlenDrift(funlenConfig(lines, "false")); len(drift) != want {
 			t.Errorf("funlen lines %d: drift %v, want %d finding(s)", lines, drift, want)
+		}
+	}
+}
+
+func TestContributorTemplateIdentity(t *testing.T) {
+	for _, path := range contributorTemplates(t) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := strings.TrimSpace(string(data))
+		if strings.Contains(strings.ToLower(body), "cordanallm") {
+			t.Errorf("%s still names the previous organization", path)
+		}
+		// GitHub previews can show a leading HTML comment as plain text.
+		if filepath.Base(path) == "pull_request_template.md" && strings.HasPrefix(body, "<!--") {
+			t.Errorf("%s must start with visible content", path)
 		}
 	}
 }
