@@ -11,11 +11,12 @@ import (
 	"github.com/cordanaLLM/praetor/internal/sentinel"
 )
 
-// remoteReading is a 12-core executor reading with ample memory, the given swap and node load, and pod stall percent.
+// remoteReading is a 12-core executor reading with ample memory and disk, the given swap and node load, and pod stall
+// percent.
 func remoteReading(swapTotal, swapFree uint64, nodeLoad, stall float64) executorReading {
 	stats := sentinel.HostStats{RAMTotalBytes: 64 * gib, RAMFreeBytes: 48 * gib, SwapTotalBytes: swapTotal,
 		SwapFreeBytes: swapFree, SwapMeasured: true, CPULoad1Min: nodeLoad, CPULoadMeasured: true}
-	return executorReading{stats: stats, cores: 12, coreSource: "pod cpu.max", cpuStall: stall}
+	return executorReading{stats: stats, cores: 12, coreSource: "pod cpu.max", cpuStall: stall, disk: workspaceReading{free: 50 * gib}}
 }
 
 // TestJudgeRemote_SwapFloor proves an executor without swap skips the swap floor and says so, an executor with swap
@@ -77,5 +78,24 @@ func TestParseCPUPressureSome(t *testing.T) {
 		if _, err := parseCPUPressureSome([]byte(raw)); err == nil {
 			t.Errorf("pressure %q: want an error", raw)
 		}
+	}
+}
+
+// TestJudgeRemote_FirstGateNamesTheHold proves that where several gates fail the first one names the hold and the later
+// ones follow it: memory before CPU before the work folder.
+func TestJudgeRemote_FirstGateNamesTheHold(t *testing.T) {
+	w := RemoteWaiter{Policy: DefaultPolicy(), DefaultLoad: true}
+	e := Executor{Name: "build-executor-0", WorkspaceGiB: 20}
+	reading := remoteReading(0, 0, 1, 30)
+	reading.disk = workspaceReading{used: 17 * gib, free: 50 * gib}
+	verdict, _ := w.judgeRemote(e, reading)
+	if verdict.Admit || !strings.HasPrefix(verdict.Reason, "pod cpu pressure 30.0%") || !strings.Contains(verdict.Reason, "; workspace room 3.0 GiB") {
+		t.Errorf("cpu and work folder: %+v", verdict)
+	}
+	reading.stats.RAMFreeBytes = gib
+	verdict, _ = w.judgeRemote(e, reading)
+	if verdict.Admit || !strings.HasPrefix(verdict.Reason, "available 1.0 GiB") || !strings.Contains(verdict.Reason, "; pod cpu pressure") ||
+		!strings.Contains(verdict.Reason, "; workspace room 3.0 GiB") {
+		t.Errorf("memory, cpu and work folder: %+v", verdict)
 	}
 }

@@ -23,15 +23,22 @@ import (
 
 // TestRunRemoteSnapshot_CancelClosesLease proves SSH stays open for cleanup after cancellation.
 func TestRunRemoteSnapshot_CancelClosesLease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	code, err := runSnapshotOver(ctx, t, cancelLeaseSSH, Step{Stdout: cancelOnSSHReady(cancel), Stderr: &stderr})
+	if code != 0 || !errors.Is(err, context.Canceled) || stderr.String() != "remote cleanup complete\n" {
+		t.Fatalf("cancelled SSH = (%d, %v), stderr %q", code, err, stderr.String())
+	}
+}
+
+// runSnapshotOver runs step on a fixture executor that the shell script ssh stands for.
+func runSnapshotOver(ctx context.Context, t *testing.T, ssh string, step Step) (int, error) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake SSH requires a POSIX shell")
 	}
-	bin := t.TempDir()
-	// nosemgrep: go_file-permissions_rule-fileperm, go.lang.correctness.permissions.file_permission.incorrect-default-permission -- SSH stub needs the owner execute bit
-	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(cancelLeaseSSH), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	plantCommand(t, "ssh", ssh)
 	bundle, err := os.CreateTemp(t.TempDir(), "bundle")
 	if err != nil {
 		t.Fatal(err)
@@ -41,14 +48,64 @@ func TestRunRemoteSnapshot_CancelClosesLease(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	var stderr bytes.Buffer
 	executor := Executor{Name: "fixture", SSHHost: "fixture", SSHUser: "fixture"}
-	step := Step{Stdout: cancelOnSSHReady(cancel), Stderr: &stderr}
-	code, err := runRemoteSnapshot(ctx, executor, step, gitSnapshot{}, bundle, time.Minute, 1, 1)
-	if code != 0 || !errors.Is(err, context.Canceled) || stderr.String() != "remote cleanup complete\n" {
-		t.Fatalf("cancelled SSH = (%d, %v), stderr %q", code, err, stderr.String())
+	return runRemoteSnapshot(ctx, executor, step, gitSnapshot{}, bundle, time.Minute, 1, 1)
+}
+
+var errDiskFull = errors.New("no space left here")
+
+// failingWriter takes nothing of what a step writes.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errDiskFull }
+
+// TestRunRemoteSnapshot_CutTwice names each stream once, and a lost session still says that the note on the checkout may be
+// missing beside output that was not taken.
+func TestRunRemoteSnapshot_CutTwice(t *testing.T) {
+	const green = "IFS= read -r word || exit 3\necho text\necho \"praetor-admit-step-complete $word 0\" >&2"
+	_, err := runSnapshotOver(t.Context(), t, green, Step{Stdout: failingWriter{}, Stderr: failingWriter{}})
+	if err == nil || strings.Count(err.Error(), "standard output of the step is cut here") != 1 || strings.Count(err.Error(), "standard error of the step is cut here") != 1 {
+		t.Errorf("both streams: %v", err)
+	}
+	for _, tc := range []struct {
+		end  string
+		note bool
+	}{{"", false}, {"\nexit 255", true}} {
+		var stderr strings.Builder
+		_, err := runSnapshotOver(t.Context(), t, green+tc.end, Step{Stdout: failingWriter{}, Stderr: &stderr})
+		if !errors.Is(err, errDiskFull) || strings.Contains(stderr.String(), "the connection ended after the step ended green") != tc.note {
+			t.Errorf("end %q: %v, stderr %q", tc.end, err, stderr.String())
+		}
+	}
+}
+
+// TestRunRemoteSnapshot_LocalOutput keeps the status a step reported and says that its output was not taken here, on
+// either stream, with SSH ending well and with a connection lost afterwards. A writer that takes all adds nothing.
+func TestRunRemoteSnapshot_LocalOutput(t *testing.T) {
+	const report = "IFS= read -r word || exit 3\necho text\necho \"praetor-admit-step-complete $word "
+	for _, tc := range []struct {
+		name, ssh      string
+		stdout, stderr io.Writer
+		code           int
+		cut            bool
+	}{
+		{"both taken", report + "0\" >&2", io.Discard, io.Discard, 0, false},
+		{"stdout cut, green", report + "0\" >&2", failingWriter{}, io.Discard, 0, true},
+		{"stderr cut, green", report + "0\" >&2", io.Discard, failingWriter{}, 0, true},
+		{"stdout cut, red", report + "7\" >&2\nexit 7", failingWriter{}, io.Discard, 7, true},
+		{"stdout cut, green, then lost", report + "0\" >&2\nexit 255", failingWriter{}, io.Discard, 0, true},
+		{"taken, green, then lost", report + "0\" >&2\nexit 255", io.Discard, io.Discard, 0, false},
+		{"stdout cut, no report", "IFS= read -r word; echo text", failingWriter{}, io.Discard, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, err := runSnapshotOver(t.Context(), t, tc.ssh, Step{Stdout: tc.stdout, Stderr: tc.stderr})
+			if code != tc.code || errors.Is(err, errDiskFull) != tc.cut || !tc.cut && err != nil {
+				t.Fatalf("(%d, %v), want %d and output cut %v", code, err, tc.code, tc.cut)
+			}
+			if err != nil && strings.Count(err.Error(), errDiskFull.Error()) != 1 {
+				t.Errorf("said more than once: %v", err)
+			}
+		})
 	}
 }
 
@@ -59,7 +116,7 @@ func (cancel cancelOnSSHReady) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-const cancelLeaseSSH = `#!/bin/sh
+const cancelLeaseSSH = `IFS= read -r word || exit 3
 printf 'ready\n'
 if IFS= read -r unexpected; then exit 2; fi
 printf 'remote cleanup complete\n' >&2
@@ -143,6 +200,28 @@ func TestRemoteWorkspace_ClosedStderrRemovesWorkspace(t *testing.T) {
 					t.Fatalf("exit status %d with stderr closed, %d with it open", got, want)
 				}
 			})
+		}
+	})
+}
+
+// TestRemoteWorkspace_StatusBeforeListing stops the wrapper where it lists the checkout after the step, as a connection
+// that drops then does. The status is out already, except that of a green step that may still be refused.
+func TestRemoteWorkspace_StatusBeforeListing(t *testing.T) {
+	const listing = `if [ -n "$before" ] && after=$(listing); then`
+	eachWorkspaceShell(t, func(t *testing.T) {
+		for _, tc := range []struct{ name, writes, step, want string }{
+			{"red step", "report", "exit 1", "praetor-admit-step-complete head 1\n"},
+			{"green step", "report", "exit 0", "praetor-admit-step-complete head 0\n"},
+			{"red step that must not write", "refuse", "exit 1", "praetor-admit-step-complete head 1\n"},
+			{"green step that must not write", "refuse", "exit 0", ""},
+		} {
+			script := replaceWorkspaceLine(t, remoteWorkspaceScript, listing, "kill -TERM $$\n"+listing)
+			script = replaceWorkspaceLine(t, script, "writes=$1", "writes="+tc.writes)
+			output, err := runWorkspaceWrapper(t, script, tc.step, nil)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 143 || output != tc.want {
+				t.Errorf("%s: %v, output %q, want %q", tc.name, err, output, tc.want)
+			}
 		}
 	})
 }
@@ -239,6 +318,15 @@ func runWorkspaceFixture(t *testing.T, script, step string) {
 	}
 }
 
+// sendRunWord sends the word of a run ahead of its bundle, as the client does: here "head", which the end lines of these
+// fixtures name.
+func sendRunWord(t *testing.T, lease *os.File) {
+	t.Helper()
+	if _, err := lease.WriteString("head\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // runWorkspaceWrapper runs the real workspace wrapper with stub Git and a live stdin lease and requires the workspace
 // gone. A nil stderr goes into the returned output.
 func runWorkspaceWrapper(t *testing.T, script, step string, stderr io.Writer) (string, error) {
@@ -257,13 +345,14 @@ func runWorkspaceWrapper(t *testing.T, script, step string, stderr io.Writer) (s
 			t.Error(err)
 		}
 	})
+	sendRunWord(t, lease)
 	env := util.FilterEnvironment(os.Environ(), func(name string) bool {
 		return strings.HasPrefix(strings.ToUpper(name), "GIT_")
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	ctx, err = util.WithCommandEnvironment(ctx, append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
-		"PRAETOR_ADMIT_CGROUP_DIR="+fixture, "FIXTURE_CHILD_PID="+filepath.Join(fixture, "child.pid")))
+		"PRAETOR_ADMIT_CGROUP_DIR="+fixture, "FIXTURE_CHILD_PID="+filepath.Join(fixture, "child.pid"), "PRAETOR_ADMIT_GOCACHE_KIB=0"))
 	if err != nil {
 		t.Fatal(err)
 	}

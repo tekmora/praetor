@@ -7,6 +7,7 @@ package admission
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,6 +107,78 @@ func TestReadExecutors_PublishedContract(t *testing.T) {
 	for _, e := range executors {
 		if e.KnownHosts == "" || e.SSHPort == 0 || e.Class != "cpu-offload" {
 			t.Errorf("published executor %s lacks a pinned host key, a port or the class: %+v", e.Name, e)
+		}
+	}
+}
+
+// TestReadExecutors_WorkspaceLimit proves the optional limit of the work folder loads from both forms, that a list
+// without it declares none, and that a limit past the bound or a null is refused.
+func TestReadExecutors_WorkspaceLimit(t *testing.T) {
+	declared, err := ReadExecutors(writeVariant(t, `"port": 22,`, `"port": 22, "workspaceGiB": 20,`))
+	if err != nil || declared[0].WorkspaceGiB != 20 || declared[1].WorkspaceGiB != 0 {
+		t.Errorf("published limit: %v %+v", err, declared)
+	}
+	for _, tc := range []struct{ replacement, want string }{
+		{`"port": 22, "workspaceGiB": 1048577,`, "workspace_gib must be at most"},
+		{`"port": 22, "workspaceGiB": null,`, "null"},
+		{`"port": 22, "workspaceGiB": -1,`, "workspaceGiB"},
+	} {
+		if _, err := ReadExecutors(writeVariant(t, `"port": 22,`, tc.replacement)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want error containing %q, got %v", tc.replacement, tc.want, err)
+		}
+	}
+}
+
+// TestReadExecutors_UnknownFieldRefused proves the reader is strict in the published form: it refuses a list with a
+// field it does not know. An engine from before workspaceGiB therefore refuses a list that carries it.
+func TestReadExecutors_UnknownFieldRefused(t *testing.T) {
+	_, err := ReadExecutors(writeVariant(t, `"port": 22,`, `"port": 22, "workspaceInodes": 20,`))
+	if err == nil || !strings.Contains(err.Error(), `unknown field "workspaceInodes"`) {
+		t.Fatalf("a field the reader does not know: %v", err)
+	}
+}
+
+// TestReadExecutors_FullLegacyArray loads the largest bare array, 32 entries with every field, within the token bound.
+func TestReadExecutors_FullLegacyArray(t *testing.T) {
+	entries := make([]string, maxExecutors)
+	for i := range entries {
+		entries[i] = fmt.Sprintf(`{"name":"e%d","ssh_host":"192.0.2.30","ssh_port":%d,"ssh_user":"runner","workspace_root":"/workspace",`+
+			`"cores":4,"memory_gib":8,"class":"cpu-offload","known_hosts":"192.0.2.30 ssh-ed25519 AAAA","workspace_gib":20}`, i, 22+i)
+	}
+	file := filepath.Join(t.TempDir(), "full.json")
+	if err := os.WriteFile(file, []byte("["+strings.Join(entries, ",")+"]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadExecutors(file)
+	if err != nil || len(got) != maxExecutors || got[maxExecutors-1].WorkspaceGiB != 20 {
+		t.Fatalf("full bare array: %d entries, %v", len(got), err)
+	}
+}
+
+// TestReadExecutors_OneMachineTwice refuses a list with two names for one host and port, however the host is spelled.
+func TestReadExecutors_OneMachineTwice(t *testing.T) {
+	const rest = `"ssh_user":"runner","workspace_root":"/workspace","memory_gib":8,"class":"cpu-offload"}`
+	for _, tc := range []struct {
+		first, second string
+		refused       bool
+	}{
+		{"build.example.invalid", `"ssh_host":"build.example.invalid","ssh_port":22`, true},
+		{"build.example.invalid", `"ssh_host":"Build.Example.invalid."`, true},
+		{"build.example.invalid", `"ssh_host":"build.example.invalid","ssh_port":2222`, false},
+		{"build.example.invalid", `"ssh_host":"other.example.invalid"`, false},
+		{"2001:db8::1", `"ssh_host":"2001:0DB8:0:0:0:0:0:1"`, true},
+		{"192.0.2.1", `"ssh_host":"::ffff:192.0.2.1"`, true},
+		{"2001:db8::1", `"ssh_host":"2001:db8::2"`, false},
+	} {
+		list := `[{"name":"a","ssh_host":"` + tc.first + `",` + rest + `,{"name":"b",` + tc.second + `,` + rest + `]`
+		file := filepath.Join(t.TempDir(), "executors.json")
+		if err := os.WriteFile(file, []byte(list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadExecutors(file)
+		if refused := err != nil && strings.Contains(err.Error(), `executors "a" and "b" name the same host and port`); refused != tc.refused ||
+			!tc.refused && err != nil {
+			t.Errorf("%s: %v, want refused %v", tc.second, err, tc.refused)
 		}
 	}
 }

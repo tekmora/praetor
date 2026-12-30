@@ -101,7 +101,7 @@ func runForge(t *testing.T, checkout, settings, folder string, argv ...string) f
 	}
 	t.Setenv("PATH", fixture+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Chdir(checkout)
-	ctx, err := util.WithCommandEnvironment(t.Context(), append(testsupport.HermeticGitEnv(t), "PRAETOR_ADMIT_CGROUP_DIR="+fixture,
+	ctx, err := util.WithCommandEnvironment(t.Context(), append(testsupport.HermeticGitEnv(t), "PRAETOR_ADMIT_CGROUP_DIR="+fixture, "PRAETOR_ADMIT_GOCACHE_KIB=0",
 		"FORGE_SENT="+sent, forgeProbeEnv+"="+folder, "GIT_CONFIG_GLOBAL="+writeForgeFile(t, fixture, "planted-settings", settings)))
 	if err != nil {
 		t.Fatal(err)

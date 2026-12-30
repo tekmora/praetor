@@ -678,3 +678,60 @@ func openTestRoot(t *testing.T, dir string) *os.Root {
 	})
 	return root
 }
+
+// holdLeaseRoots takes the directory lock of executor name, as a count of running steps does, until free is called.
+func holdLeaseRoots(t *testing.T, name string) (free func()) {
+	t.Helper()
+	held, freed, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- withLockedLeaseRoots(t.Context(), name, func([]*os.Root) error {
+			close(held)
+			<-freed
+			return nil
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-done:
+		t.Fatalf("the lock was not taken: %v", err)
+	}
+	return func() {
+		close(freed)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// TestAdmitExecutorLease_UncappedCountsUnderTheDirectoryLock holds the directory lock as a count of running steps does: a
+// remote reservation neither counts nor removes a stale lease until the lock is free.
+func TestAdmitExecutorLease_UncappedCountsUnderTheDirectoryLock(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	dir, err := executorLeaseDir(t.Context(), "home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(dir, "1-0123456789abcdef.lock")
+	if err := os.WriteFile(stale, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	free := holdLeaseRoots(t, "home")
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	count, release, err := AdmitExecutorLease(ctx, "home", 0)
+	_, statErr := os.Stat(stale)
+	free()
+	if err == nil || release != nil || count != 0 || statErr != nil {
+		t.Errorf("under a held lock: count %d, release %t, %v; the stale lease: %v", count, release != nil, err, statErr)
+	}
+	count, release, err = AdmitExecutorLease(t.Context(), "home", 0)
+	if err != nil || count != 1 {
+		t.Fatalf("with the lock free: count %d, %v", count, err)
+	}
+	if _, statErr = os.Stat(stale); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("the stale lease stayed: %v", statErr)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -142,7 +142,7 @@ func probedHeadroom(t *testing.T) uint64 {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	out, err := util.RunCommandBytes(ctx, "", "sh", 64<<10, "-c", remoteProbeCommand())
+	out, err := util.RunCommandBytes(ctx, "", "sh", 64<<10, "-c", remoteProbeCommand(Executor{WorkspaceRoot: t.TempDir()}, 0))
 	if err != nil {
 		t.Fatalf("probe: %v %s", err, out.Stderr)
 	}
@@ -218,11 +218,11 @@ func exitCodeError(t *testing.T, status int) error {
 	return err
 }
 
-// stepStderrWithMarker returns a remoteStepStderr after writing the completion marker for status.
+// stepStderrWithMarker returns a remoteStepStderr after writing the end line of its run with status.
 func stepStderrWithMarker(t *testing.T, status int) *remoteStepStderr {
 	t.Helper()
-	w := &remoteStepStderr{}
-	if _, err := w.Write([]byte("praetor-admit-step-complete ")); err != nil {
+	w := newRemoteStepStderr(nil, "head")
+	if _, err := w.Write([]byte("praetor-admit-step-complete head ")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.Write([]byte(strconv.Itoa(status) + "\n")); err != nil {
@@ -234,17 +234,92 @@ func stepStderrWithMarker(t *testing.T, status int) *remoteStepStderr {
 // TestRemoteRunFailure_Boundary_StepExit255NotLost proves that a step exiting 255 with an exit marker is reported as a step failure rather than an eviction.
 func TestRemoteRunFailure_Boundary_StepExit255NotLost(t *testing.T) {
 	w := stepStderrWithMarker(t, 255)
-	code, ferr := remoteRunFailure(context.Background(), "home", w.stepFinished, exitCodeError(t, 255))
+	code, ferr := remoteRunFailure(context.Background(), "home", w, exitCodeError(t, 255))
 	if ferr != nil || code != 255 {
 		t.Fatalf("step 255 = %d %v", code, ferr)
 	}
 }
 
-// TestRemoteRunFailure_Negative_SSH255WithoutMarker proves that an SSH exit code of 255 without an exit marker is classified as an eviction.
+// lostStepMessage is what a step whose machine was lost says.
+const lostStepMessage = "executor home lost the step mid-run (evicted or unreachable): machine lost, nothing about the step was judged"
+
+// TestRemoteRunFailure_Negative_SSH255WithoutMarker proves that an SSH exit code of 255 without an exit marker is
+// reported as a lost machine, with a status of its own.
 func TestRemoteRunFailure_Negative_SSH255WithoutMarker(t *testing.T) {
-	code, ferr := remoteRunFailure(context.Background(), "home", false, exitCodeError(t, 255))
-	if code != 255 || ferr == nil || ferr.Error() != "executor home lost the step mid-run (evicted or unreachable)" {
+	code, ferr := remoteRunFailure(context.Background(), "home", &remoteStepStderr{}, exitCodeError(t, 255))
+	if code != 74 || ferr == nil || ferr.Error() != lostStepMessage {
 		t.Fatalf("eviction = %d %v", code, ferr)
+	}
+}
+
+// TestRemoteRunFailure_FailedStepIsNeverMachineLost proves that a step that reported its status keeps it, so a
+// failed check and a lost machine never end alike.
+func TestRemoteRunFailure_FailedStepIsNeverMachineLost(t *testing.T) {
+	for _, status := range []int{1, 2, 137, 255} {
+		w := stepStderrWithMarker(t, status)
+		code, ferr := remoteRunFailure(context.Background(), "home", w, exitCodeError(t, status))
+		if ferr != nil || code != status || code == ExitMachineLost {
+			t.Errorf("failed step %d = (%d, %v)", status, code, ferr)
+		}
+	}
+}
+
+// TestRemoteRunFailure_EndLineDecides proves that the status the end line names is the step's, whatever SSH ended with:
+// a red step and then a lost connection stays red, a green one stays green, and a step's own 74 or 75 is told apart.
+func TestRemoteRunFailure_EndLineDecides(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		line, ssh, want int
+		own             bool
+	}{
+		{"red step, connection gone", 1, 255, 1, false},
+		{"green step, connection gone", 0, 255, 0, false},
+		{"green step, wrapper stopped after it", 0, 143, 0, false},
+		{"green line, the script ends red after it", 0, 1, 1, false},
+		{"red line, another status after it", 2, 1, 2, false},
+		{"the step exits 75", 75, 75, 75, true},
+		{"the step exits 75, connection gone", 75, 255, 75, true},
+		{"the step exits 74", 74, 74, 74, true},
+		{"the step exits 74, connection gone", 74, 255, 74, true},
+	} {
+		code, err := remoteRunFailure(context.Background(), "home", stepStderrWithMarker(t, tc.line), exitCodeError(t, tc.ssh))
+		if code != tc.want || errors.Is(err, ErrExecutorLost) || (err != nil) != tc.own ||
+			tc.own && !strings.Contains(err.Error(), fmt.Sprintf("status %d is the step's own", tc.want)) {
+			t.Errorf("%s: (%d, %v), want status %d", tc.name, code, err, tc.want)
+		}
+	}
+	if code, err := remoteRunFailure(context.Background(), "home", &remoteStepStderr{}, exitCodeError(t, 75)); code != 75 || err == nil {
+		t.Errorf("75 without an end line: (%d, %v), want the status with its own line", code, err)
+	}
+}
+
+// TestRemoteStepStderr_EndLine reads the end line of this run alone, however the writes split it, and none that was cut.
+func TestRemoteStepStderr_EndLine(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	line := "praetor-admit-step-complete " + head
+	for _, tc := range []struct {
+		name     string
+		writes   []string
+		finished bool
+		status   int
+	}{
+		{"whole", []string{"out\n" + line + " 1\n"}, true, 1},
+		{"printed by the step before the real one", []string{line + " 0\n" + line + " 1\n"}, true, 1},
+		{"one byte at a time", strings.Split("out\n"+line+" 127\nmore\n", ""), true, 127},
+		{"cut before its newline", []string{line + " 1"}, false, 0},
+		{"another run", []string{"praetor-admit-step-complete " + strings.Repeat("b", 40) + " 0\n"}, false, 0},
+		{"no commit", []string{"praetor-admit-step-complete 0\n"}, false, 0},
+		{"no number", []string{line + " ok\n"}, false, 0},
+	} {
+		w := newRemoteStepStderr(nil, head)
+		for _, part := range tc.writes {
+			if _, err := w.Write([]byte(part)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if w.stepFinished != tc.finished || w.status != tc.status {
+			t.Errorf("%s: finished %v status %d", tc.name, w.stepFinished, w.status)
+		}
 	}
 }
 
@@ -256,10 +331,10 @@ func TestRemoteRunFailure_WrapperTerminationAndCompletedStatuses(t *testing.T) {
 		assertCompletedWithMarker(t, status)
 	}
 	w0 := stepStderrWithMarker(t, 0)
-	if code, ferr := remoteRunFailure(context.Background(), "home", w0.stepFinished, nil); ferr != nil || code != 0 || !w0.stepFinished {
+	if code, ferr := remoteRunFailure(context.Background(), "home", w0, nil); ferr != nil || code != 0 || !w0.stepFinished {
 		t.Fatalf("completed 0 with marker = (%d, %v, finished=%v)", code, ferr, w0.stepFinished)
 	}
-	if code, ferr := remoteRunFailure(context.Background(), "home", false, exitCodeError(t, 1)); ferr != nil || code != 1 {
+	if code, ferr := remoteRunFailure(context.Background(), "home", &remoteStepStderr{}, exitCodeError(t, 1)); ferr != nil || code != 1 {
 		t.Fatalf("marker-less setup exit 1 = (%d, %v), want (1, nil)", code, ferr)
 	}
 }
@@ -267,9 +342,8 @@ func TestRemoteRunFailure_WrapperTerminationAndCompletedStatuses(t *testing.T) {
 // assertMarkerlessExecutorLoss verifies that a signal-trap or SSH exit status without a marker reports ErrExecutorLost.
 func assertMarkerlessExecutorLoss(t *testing.T, status int) {
 	t.Helper()
-	code, ferr := remoteRunFailure(context.Background(), "home", false, exitCodeError(t, status))
-	if !errors.Is(ferr, ErrExecutorLost) || code != 255 ||
-		ferr.Error() != "executor home lost the step mid-run (evicted or unreachable)" {
+	code, ferr := remoteRunFailure(context.Background(), "home", &remoteStepStderr{}, exitCodeError(t, status))
+	if !errors.Is(ferr, ErrExecutorLost) || code != ExitMachineLost || ferr.Error() != lostStepMessage {
 		t.Fatalf("marker-less %d = (%d, %v), want executor loss", status, code, ferr)
 	}
 }
@@ -278,7 +352,7 @@ func assertMarkerlessExecutorLoss(t *testing.T, status int) {
 func assertCompletedWithMarker(t *testing.T, status int) {
 	t.Helper()
 	w := stepStderrWithMarker(t, status)
-	code, ferr := remoteRunFailure(context.Background(), "home", w.stepFinished, exitCodeError(t, status))
+	code, ferr := remoteRunFailure(context.Background(), "home", w, exitCodeError(t, status))
 	if ferr != nil || code != status {
 		t.Fatalf("completed %d with marker = (%d, %v), want (%d, nil)", status, code, ferr, status)
 	}
@@ -481,8 +555,9 @@ func TestAdmitExecutorLease_Boundary_TempDirFallbackAndExactCap(t *testing.T) {
 	assertNoLeaseFiles(t, leaseDir)
 }
 
-// TestAdmitExecutorLease_Negative_PastCapRefused proves that 257 or more lock files refuse admission
-// by executor name without returning a partial count or leaving the caller's lock file behind.
+// TestAdmitExecutorLease_Negative_PastCapRefused proves that 257 lock files refuse admission by executor name without
+// returning a partial count or leaving the caller's lock file behind. With 256 the stale ones go before the caller's own
+// lock file is written, so a folder that is full of them admits again.
 func TestAdmitExecutorLease_Negative_PastCapRefused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("remote executor leases require Unix advisory file locks")
@@ -496,11 +571,52 @@ func TestAdmitExecutorLease_Negative_PastCapRefused(t *testing.T) {
 	defer stopOther()
 	leaseDir := filepath.Join(runtimeDir, executorLeasesDir, "home")
 	plantStaleLockCount(t, leaseDir, maxExecutorLeaseFiles-1)
-	assertRefusedAtLeaseCap(t, leaseDir, maxExecutorLeaseFiles)
-	if err := os.WriteFile(filepath.Join(leaseDir, "extra-stale.lock"), nil, 0o600); err != nil {
+	concurrent, release, err := AdmitExecutorLease(t.Context(), "home", 0)
+	if err != nil || concurrent != 2 {
+		t.Fatalf("a full folder of stale lock files: concurrent=%d err=%v, want 2 nil", concurrent, err)
+	}
+	if entries, readErr := os.ReadDir(leaseDir); readErr != nil || len(entries) != 2 {
+		t.Fatalf("stale lock files stay: %d files (%v), want the lock files of the holder and the caller", len(entries), readErr)
+	}
+	if err := release(); err != nil {
 		t.Fatal(err)
 	}
+	plantStaleLockCount(t, leaseDir, maxExecutorLeaseFiles)
 	assertRefusedAtLeaseCap(t, leaseDir, maxExecutorLeaseFiles+1)
+}
+
+// TestAdmitExecutorLease_FullOfLiveLeases refuses one lease more than a later count reads, without a cap on the steps too,
+// so the leases stay countable; one that ends makes room.
+func TestAdmitExecutorLease_FullOfLiveLeases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("remote executor leases require Unix advisory file locks")
+	}
+	runtimeDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	releaseFirst := holdUncappedLease(t, 1)
+	for i := 2; i <= maxExecutorLeaseFiles; i++ {
+		t.Cleanup(holdUncappedLease(t, i))
+	}
+	assertRefusedAtLeaseCap(t, filepath.Join(runtimeDir, executorLeasesDir, "home"), maxExecutorLeaseFiles)
+	if count, err := runningExecutorSteps(t.Context(), "home"); err != nil || count != maxExecutorLeaseFiles {
+		t.Fatalf("a full folder is no longer countable: %d, %v", count, err)
+	}
+	releaseFirst()
+	t.Cleanup(holdUncappedLease(t, maxExecutorLeaseFiles))
+}
+
+// holdUncappedLease takes a lease without a cap that is the live one number want, and returns what ends it.
+func holdUncappedLease(t *testing.T, want int) (release func()) {
+	t.Helper()
+	count, end, err := AdmitExecutorLease(t.Context(), "home", 0)
+	if err != nil || count != want {
+		t.Fatalf("lease %d: count %d, %v", want, count, err)
+	}
+	return func() {
+		if err := end(); err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 // assertRefusedAtLeaseCap verifies that AdmitExecutorLease refuses with ErrExecutorLeaseCap and removes its own lock file.
@@ -509,7 +625,7 @@ func assertRefusedAtLeaseCap(t *testing.T, leaseDir string, wantRemaining int) {
 	concurrent, release, err := AdmitExecutorLease(t.Context(), "home", 0)
 	if !errors.Is(err, ErrExecutorLeaseCap) || !strings.Contains(err.Error(), "executor home:") ||
 		concurrent != 0 || release != nil {
-		t.Fatalf("past cap (%d existing + own): concurrent=%d release=%v err=%v", wantRemaining, concurrent, release != nil, err)
+		t.Fatalf("past cap (%d existing): concurrent=%d release=%v err=%v", wantRemaining, concurrent, release != nil, err)
 	}
 	entries, readErr := os.ReadDir(leaseDir)
 	if readErr != nil || len(entries) != wantRemaining {

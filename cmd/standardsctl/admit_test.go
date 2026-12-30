@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -106,9 +107,18 @@ func TestParseAdmit_Negative_Refused(t *testing.T) {
 		{"--min-available-gib", "99999999", "--", "true"},
 		{"--memory-max", "1.5G", "--", "true"},
 		{"--memory-swap-max", "lots", "--", "true"},
+		{"--min-workspace-free-gib", "1048577", "--", "true"},
+		{"--min-workspace-free-gib", "17179869184", "--", "true"}, // 2^34 GiB wraps to 0 bytes, which would judge nothing
+		{"--min-workspace-free-gib", "-1", "--", "true"},
 	} {
 		if _, err := parseAdmit(args); err == nil {
 			t.Errorf("parseAdmit(%q) accepted", args)
+		}
+	}
+	for value, want := range map[string]uint64{"0": 0, "1048576": 1 << 50} {
+		opts, err := parseAdmit([]string{"--min-workspace-free-gib", value, "--", "true"})
+		if err != nil || opts.policy.MinWorkspaceFreeBytes != want {
+			t.Errorf("--min-workspace-free-gib %s: %d %v, want %d", value, opts.policy.MinWorkspaceFreeBytes, err, want)
 		}
 	}
 }
@@ -234,8 +244,8 @@ func TestRunAdmit_RemoteSlowExecutorDoesNotBlockHealthy(t *testing.T) {
 	f := newAdmitFixture(t)
 	f.inventory(t, "slow", "best")
 	start := time.Now()
-	out, log, code := runAdmitCaptured(t, "--remote", "--wait", "8s", "--", "sh", "-c", `printf '%s' "$ADMIT_STUB_HOST"`)
-	if code != 0 || out != "best" || !strings.Contains(log, "slow skipped: probe failed") || time.Since(start) >= 6*time.Second {
+	out, log, code := runAdmitCaptured(t, "--remote", "--wait", "20s", "--", "sh", "-c", `printf '%s' "$ADMIT_STUB_HOST"`)
+	if code != 0 || out != "best" || !strings.Contains(log, "slow skipped: probe failed") || time.Since(start) >= 14*time.Second {
 		t.Fatalf("slow executor blocked a healthy peer: %d %q %q", code, out, log)
 	}
 	f.assertClean(t)
@@ -358,7 +368,8 @@ func TestRunAdmit_RemoteLeaseCapRefused(t *testing.T) {
 	if err := os.MkdirAll(leaseDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 256 {
+	// One more than the cap: the count of the waiter removes stale leases only in a directory within it.
+	for i := range 257 {
 		if err := os.WriteFile(filepath.Join(leaseDir, fmt.Sprintf("%d-stale.lock", i)), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -448,8 +459,8 @@ func startAdmitSubprocessLeaseHolder(t *testing.T, executor string) func() {
 
 // completeProbeWait is the --wait of a refusal whose text comes from a finished probe. The probe starts the stub
 // ssh, which took longer than 150 ms on a host at load 40 and turned the refusal into a timeout (2026-12-22).
-// It exceeds the two seconds one probe may take, so the wait never cuts a probe short.
-const completeProbeWait = "3s"
+// It leaves a probe of the stub ssh, which reads no folder, far more time than it takes.
+const completeProbeWait = "6s"
 
 // TestRunAdmit_RemoteNoCoresRefused proves that executors lacking both configured core counts and cgroup quotas are refused.
 func TestRunAdmit_RemoteNoCoresRefused(t *testing.T) {
@@ -505,7 +516,8 @@ func assertEvictionAndLocalFallback(t *testing.T, host string) {
 	f := newAdmitFixture(t)
 	f.inventory(t, host)
 	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "echo ran")
-	if code == 0 || !strings.Contains(log, "executor "+host+" lost the step mid-run (evicted or unreachable)") || strings.Contains(out, "ran") {
+	lost := "executor " + host + " lost the step mid-run (evicted or unreachable): machine lost, nothing about the step was judged"
+	if code != 74 || !strings.Contains(log, lost) || strings.Contains(out, "ran") {
 		t.Fatalf("eviction (%s) without fallback: %d %q %q", host, code, out, log)
 	}
 	out, log, code = f.automatic(t, "echo planted-local", "--fallback", "local", "--min-available-gib", "0", "--min-swap-free-gib", "0", "--max-load", "0")
@@ -528,6 +540,170 @@ func TestRunAdmit_RemoteHeadroomUsesPodCgroup(t *testing.T) {
 		t.Fatalf("pod headroom hold: %d %q %q", code, out, log)
 	}
 	_ = f
+}
+
+// workspaceEntry declares one executor whose work folder has the given limit, none when it is 0.
+func (f admitFixture) workspaceEntry(name string, limitGiB int) string {
+	return fmt.Sprintf(`{"name":%q,"ssh_host":%q,"ssh_user":"fixture","workspace_root":%q,"cores":8,"memory_gib":64,"class":"cpu-offload","workspace_gib":%d}`,
+		name, name, f.root, limitGiB)
+}
+
+// TestRunAdmit_RemoteWorkspaceFloor holds a full work folder although its disk has room, names the figures and the next
+// step, and admits it under a lower floor. An unread use holds by name where a limit is declared and nowhere else, and a
+// limit below the floor refuses at once.
+func TestRunAdmit_RemoteWorkspaceFloor(t *testing.T) {
+	f := newAdmitFixture(t)
+	for _, tc := range []struct {
+		name, host string
+		limit      int
+		flags      []string
+		code       int
+		out, want  string
+	}{
+		{"full folder", "disk-full", 20, []string{"--wait", completeProbeWait}, 75, "", "disk-full held: workspace room 3.0 GiB < 6.0 GiB floor " +
+			"(used 17.0 GiB of 20.0 GiB limit, read 0s ago, 50.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s)); next: if no " +
+			`step runs there, remove what a killed session left or trim the caches; largest folders: ".cache" (cache) 14.0 GiB, changed ` +
+			`5m0s ago, "praetor-admit.dead" (run folder) 2.0 GiB, changed 13h0m0s ago`},
+		{"floor of 3 GiB", "disk-full", 20, []string{"--min-workspace-free-gib", "3"}, 0, "ran\n", "workspace room 3.0 GiB, floor 3.0 GiB"},
+		{"unread use", "disk-unread", 20, []string{"--wait", completeProbeWait}, 75, "", "disk-unread held: workspace use unread: " +
+			"du over its 300s bound; next: if no step runs there, remove what a killed session left"},
+		{"du still reading", "disk-reading", 20, []string{"--wait", completeProbeWait}, 75, "", "disk-reading held: workspace use unread: " +
+			"du is still reading the folder; next: wait, a later reading takes what du writes"},
+		{"reading too old", "disk-stale", 20, []string{"--wait", completeProbeWait}, 75, "", "its last reading is 1h0m"},
+		{"no limit declared", "disk-unread", 0, nil, 0, "ran\n", "(limit undeclared, 50.0 GiB free on its disk"},
+		{"limit equal to the floor", "disk-full", 6, []string{"--wait", completeProbeWait}, 1, "", "disk-full held: workspace limit 6.0 GiB " +
+			"is not above the 6.0 GiB floor"},
+	} {
+		f.inventoryRaw(t, f.workspaceEntry(tc.host, tc.limit))
+		out, log, code := runAdmitCaptured(t, append(append([]string{"--remote"}, tc.flags...), "--", "sh", "-c", "echo ran")...)
+		if code != tc.code || out != tc.out || !strings.Contains(log, tc.want) {
+			t.Errorf("%s: %d %q %q", tc.name, code, out, log)
+		}
+	}
+	f.assertClean(t)
+}
+
+// TestRunAdmit_RemoteStatusSurvivesLostConnection runs the real workspace script behind a connection that drops after it:
+// the status the script reported stands, red or green; without its line the machine is lost; and a step's own 74 or 75 is
+// told apart from a lost machine and a refusal of admission.
+func TestRunAdmit_RemoteStatusSurvivesLostConnection(t *testing.T) {
+	f := newAdmitFixture(t)
+	const lost, own = "machine lost, nothing about the step was judged", "status 75 is the step's own"
+	const ownLost = "status 74 is the step's own"
+	for _, tc := range []struct {
+		name, host, step string
+		code             int
+		want             string
+	}{
+		{"red step, then the connection gone", "tail-lost", "echo FAIL; exit 1", 1, ""},
+		{"green step, then the connection gone", "tail-lost", "echo ok", 0, ""},
+		{"the step exits 75", "best", "exit 75", 75, own},
+		{"the step exits 74", "best", "exit 74", 74, ownLost},
+		{"the connection gone before the line", "no-line", "echo FAIL; exit 1", 74, lost},
+		{"red step, then ssh killed", "tail-killed", "echo FAIL; exit 3", 3, ""},
+		{"green step, then ssh killed", "tail-killed", "echo ok", 0, ""},
+		{"red step, ssh ends with 0", "tail-zero", "echo FAIL; exit 1", 1, ""},
+	} {
+		f.inventory(t, tc.host)
+		_, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", tc.step)
+		if code != tc.code || !strings.Contains(log, tc.want) || tc.want != lost && strings.Contains(log, "lost the step") {
+			t.Errorf("%s: %d %q", tc.name, code, log)
+		}
+	}
+	f.inventory(t, "tail-lost")
+	if _, log, code := f.automatic(t, "exit 0"); code != 0 || strings.Contains(log, "lost the step") {
+		t.Errorf("green step that must not write, then the connection gone: %d %q", code, log)
+	}
+	f.assertClean(t)
+}
+
+// TestRunAdmit_RemoteUnlistedNote says that nothing written into the checkout comes back where a green step sent with
+// --remote loses its connection, and says it nowhere else: the listing of a step sent without being asked ran before
+// its status.
+func TestRunAdmit_RemoteUnlistedNote(t *testing.T) {
+	f := newAdmitFixture(t)
+	const unlisted = "perhaps before it said what the step wrote into the checkout"
+	for _, tc := range []struct {
+		host, step string
+		noted      bool
+	}{{"tail-lost", "echo ok", true}, {"tail-lost", "echo FAIL; exit 1", false}, {"best", "echo ok", false}} {
+		f.inventory(t, tc.host)
+		if _, log, _ := runAdmitCaptured(t, "--remote", "--", "sh", "-c", tc.step); strings.Contains(log, unlisted) != tc.noted {
+			t.Errorf("%s on %s: want noted %v: %q", tc.step, tc.host, tc.noted, log)
+		}
+	}
+	f.inventory(t, "tail-lost")
+	if _, log, code := f.automatic(t, "exit 0"); code != 0 || strings.Contains(log, unlisted) {
+		t.Errorf("green step that must not write: %d %q", code, log)
+	}
+	f.assertClean(t)
+}
+
+// TestRunAdmit_RemoteForeignEndLine plants, in a step, the end line of another run at the same commit, as a nested run
+// writes it, and one that names the commit: neither counts where the line of this run never arrives. The step finds the
+// word of its own run neither in the words of the session nor in its environment.
+func TestRunAdmit_RemoteForeignEndLine(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", `tr '\000' ' ' </proc/$PPID/cmdline; env`)
+	line := regexp.MustCompile(`praetor-admit-step-complete (\S+) 0`).FindStringSubmatch(log)
+	if code != 0 || line == nil || !strings.Contains(out, "praetor-admit-step-complete %s %s") || strings.Contains(out, line[1]) {
+		t.Fatalf("the word of a run, seen from its step: %d %q", code, log)
+	}
+	f.inventory(t, "nested")
+	step := fmt.Sprintf(`echo '%s' >&2; echo "praetor-admit-step-complete $(git rev-parse HEAD) 0" >&2`, line[0])
+	_, log, code = runAdmitCaptured(t, "--remote", "--", "sh", "-c", step)
+	if code != 74 || !strings.Contains(log, "machine lost, nothing about the step was judged") || !strings.Contains(log, line[0]) {
+		t.Errorf("another run's green line, then the connection gone: %d %q", code, log)
+	}
+	f.assertClean(t)
+}
+
+// TestRunAdmit_RemoteCleanupFailureStaysRed runs the real workspace script for steps that leave folders nobody may
+// write: the run folder goes and a green step stays green. Where it cannot be removed at all, admit ends with 1 although
+// the script had reported 0.
+func TestRunAdmit_RemoteCleanupFailureStaysRed(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventory(t, "best")
+	for _, step := range []string{"mkdir d && echo x >d/f && chmod 000 d", "mkdir -p e/m && echo x >e/m/f && chmod 555 e/m"} {
+		if _, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", step); code != 0 {
+			t.Errorf("%q: %d %q", step, code, log)
+		}
+		f.assertClean(t)
+	}
+	remove, err := exec.LookPath("rm")
+	if err != nil {
+		t.Skipf("requires rm: %v", err)
+	}
+	// The stand-in keeps the run folder and removes everything else, as the workspace script and git ask.
+	writeAdmitExecutable(t, f.bin, "rm", "#!/bin/sh\ncase \"$*\" in *praetor-admit.??????????) exit 1 ;; esac\nexec "+
+		util.QuotePOSIXShellArg(remove)+" \"$@\"\n")
+	_, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "true")
+	if code != 1 || strings.Contains(log, "lost the step") {
+		t.Errorf("a run folder that stays: %d %q", code, log)
+	}
+	if left, err := os.ReadDir(f.root); err != nil || len(left) != 1 {
+		t.Errorf("left in the root: %v %v", left, err)
+	}
+}
+
+// TestRunAdmit_RemoteWorkspaceTwoSteps has room for one more step, not for two: the first is admitted, and while it
+// holds its lease the second waits.
+func TestRunAdmit_RemoteWorkspaceTwoSteps(t *testing.T) {
+	f := newAdmitFixture(t)
+	f.inventoryRaw(t, f.workspaceEntry("home", 8))
+	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "echo ran")
+	if code != 0 || out != "ran\n" || !strings.Contains(log, "workspace room 7.0 GiB, floor 6.0 GiB") {
+		t.Fatalf("first step: %d %q %q", code, out, log)
+	}
+	stop := startAdmitSubprocessLeaseHolder(t, "home")
+	out, log, code = runAdmitCaptured(t, "--remote", "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
+	if code != 75 || out != "" || !strings.Contains(log, "home held: workspace room 4.0 GiB < 6.0 GiB floor") ||
+		!strings.Contains(log, "3.0 GiB reserved for 1 running step(s)") {
+		t.Fatalf("second step beside the first: %d %q %q", code, out, log)
+	}
+	stop()
+	f.assertClean(t)
 }
 
 type remoteCancelPoll struct {
@@ -763,6 +939,7 @@ func newAdmitFixture(t *testing.T) admitFixture {
 	t.Setenv(admitLocalLeaseEnv, "")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // the excludes file of whoever runs the test would hide files of a fixture
 	root := filepath.Join(t.TempDir(), "remote 'workspace'")
+	writeFixtureFile(t, os.Getenv("ADMIT_STUB_CGROUPS"), ".root", root)
 	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a directory the test writes files into needs the owner execute bit; 0o700 is least privilege
 	if err := os.Mkdir(root, 0o700); err != nil {
 		t.Fatal(err)
@@ -810,7 +987,7 @@ func admitFixtureEnvironment() []string {
 	env := util.FilterEnvironment(os.Environ(), func(name string) bool {
 		return name == admitLocalLeaseEnv || name == admitExecutorEnv || name == admission.LandingEnv || name == admission.PushLabelEnv || strings.HasPrefix(strings.ToUpper(name), "GIT_")
 	})
-	return append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	return append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "PRAETOR_ADMIT_GOCACHE_KIB=0") // no test trims the Go cache of the host
 }
 
 // admitStubTools installs mock executables for SSH, systemd, and system tools into the test environment's PATH.
@@ -923,6 +1100,22 @@ stub_probe() {
         cat "$f" 2>/dev/null || echo __MISSING__
         printf '__PRAETOR_CGROUP_END__\n'
     done
+    case "$host" in bare) echo 'setsid (util-linux)' ;; *) echo ;; esac
+    printf '__PRAETOR_CGROUP_END__\n'
+    printf '      Avail\n53687091200\nrc=0\n__PRAETOR_CGROUP_END__\n'
+    printf '__PRAETOR_CGROUP_END__\n'
+    root=$(cat "$ADMIT_STUB_CGROUPS/.root") now=$(date +%s)
+    case "$host" in
+        disk-reading) printf '%s\n' "$now" ;;
+        disk-stale) printf '%s\n%s\nrc=0\n\n1073741824 1000000000 %s\000' "$now" "$((now - 3600))" "$root" ;;
+        disk-unread) printf '%s\n%s\nrc=124\n\n' "$now" "$now" ;;
+        disk-full)
+            printf '%s\n%s\nrc=0\n\n18253611008 1000000000 %s\000' "$now" "$now" "$root"
+            printf '15032385536 %s %s/.cache\000' "$((now - 300))" "$root"
+            printf '2147483648 %s %s/praetor-admit.dead\000' "$((now - 46800))" "$root" ;;
+        *) printf '%s\n%s\nrc=0\n\n1073741824 1000000000 %s\000' "$now" "$now" "$root" ;;
+    esac
+    printf '__PRAETOR_CGROUP_END__\n'
 }
 case "$command" in
     *'for f in /proc/loadavg'*)
@@ -943,11 +1136,10 @@ case "$command" in
             late-start|lease-eof) available=33554432; cpumax="1200000 100000" ;;
             bare) available=33554432; cpumax="1200000 100000" ;;
             evict|term-evict|late-evict|bad-mem|max-mem|large-mem|missing-mem) cpumax="1200000 100000" ;;
+            disk-full|disk-unread|disk-reading|disk-stale|tail-lost|tail-killed|tail-zero|no-line|nested) cpumax="1200000 100000" ;;
             *) exit 99 ;;
         esac
         stub_probe "$load" "$available" "$memmax" "$memcur" "$cpumax" "$stall"
-        case "$host" in bare) echo 'setsid (util-linux)' ;; *) echo ;; esac
-        printf '__PRAETOR_CGROUP_END__\n'
         ;;
     *)
         memmax=` + admitMemoryMaxBytes + `
@@ -970,6 +1162,13 @@ case "$command" in
         esac
         write_cgroups "$memmax" 0 "1200000 100000"
         export ADMIT_STUB_HOST="$host"
+        case "$host" in
+            tail-lost) sh -c "exec $command" || :; exit 255 ;;
+            tail-killed) sh -c "exec $command" || :; kill -KILL $$ ;;
+            tail-zero) sh -c "exec $command" || :; exit 0 ;;
+            no-line) { sh -c "exec $command" 2>&1 1>&3 | grep -v praetor-admit-step-complete >&2; } 3>&1 || :; exit 255 ;;
+            nested) { sh -c "exec $command" 2>&1 1>&3 | awk '/^praetor-admit-step-complete /{ if (held != "") print held; held = $0; next } { print }' >&2; } 3>&1 || :; exit 255 ;;
+        esac
         exec sh -c "exec $command"
         ;;
 esac

@@ -2,8 +2,9 @@
 
 `praetorctl admit` holds a heavy step, such as a full gate, a race-detector test run or a
 large build, until the selected host has enough headroom. It runs the step under the host's
-memory limits and exits with the step's own status, with one exception for [a step that writes
-into the checkout](#a-step-that-writes-into-the-checkout) of an executor. The policy and
+memory limits and exits with the step's own status, with two exceptions on an executor: [a step that
+writes into the checkout](#a-step-that-writes-into-the-checkout) and a step whose
+[machine is lost](#remote-executor-inventory), which ends with 74. The policy and
 the scope live in `internal/admission/`, the host readings in `internal/sentinel/`, and the
 command in `cmd/standardsctl/admit.go`.
 
@@ -370,7 +371,7 @@ The command rejects unknown fields, duplicate keys and repeated names in both.
 
 The published form is the object a cluster repository generates, `schemaVersion` 1, with an
 `executors` array whose entries name `name`, `host`, `port`, `user`, `workspaceRoot`, `cores`,
-`memoryGiB`, `class` and `knownHosts`:
+`memoryGiB`, `class`, `knownHosts` and, optionally, `workspaceGiB`:
 
 ```json
 {
@@ -383,6 +384,7 @@ The published form is the object a cluster repository generates, `schemaVersion`
       "port": 22,
       "user": "runner",
       "workspaceRoot": "/workspace",
+      "workspaceGiB": 30,
       "cores": 12,
       "memoryGiB": 24,
       "class": "cpu-offload",
@@ -397,6 +399,12 @@ host field must name `host` (or `[host]:port`), and admission writes it to a pri
 executor's runtime directory and passes that file to `ssh` in place of the workstation's
 known_hosts files, with `VerifyHostKeyDNS=no`, so an SSHFP record in DNS cannot stand in for the
 pinned key. `port` is 1–65535.
+
+`workspaceGiB` is the most the work folder may hold, in whole GiB; the bare form calls it
+`workspace_gib`. Admission judges the [room in the work folder](#room-in-the-work-folder) against it, and
+that section says which number belongs there. The reader refuses unknown fields, so a `praetorctl` from
+before this field refuses the whole list that carries it: update every `praetorctl` that reads a list
+before the field goes into it.
 
 The bare form is a JSON array of entries that require `name`, `ssh_host`, `ssh_user`,
 `workspace_root`, `memory_gib` and `class`, with optional `ssh_port` and `known_hosts`. `cores` is
@@ -416,18 +424,18 @@ optional in both forms when the executor pod publishes a `cpu.max` quota.
 ]
 ```
 
-`name` is a unique identifier. `local` is reserved. `ssh_host` is a hostname or IP address,
+`name` is a unique identifier, and no two entries name the same host and port. `local` is reserved. `ssh_host` is a hostname or IP address,
 and `ssh_user` is the SSH account. `workspace_root` is an existing, writable absolute Linux
 directory below `/`. `memory_gib` is a positive integer; when present, `cores` is a positive integer used with
 the pod cgroup. `cpu-offload` is the supported class. Home executors run in a pod whose cgroup
 is the memory barrier: the pod carries a small CPU request, a memory limit equal to the step's
 `MemoryMax`, and an `emptyDir` workspace. The executor needs a POSIX login shell, Bash, Git, GNU
-coreutils 8.31 or later and `setsid` of util-linux over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
+coreutils 8.31 or later and `setsid` and `flock` of util-linux over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
 workstation.
 
 Admission reads `/proc/loadavg`, `/proc/meminfo`, and the pod cgroup counters under
-`/sys/fs/cgroup/` (`memory.max`, `memory.current`, `memory.stat`, `cpu.max`, `cpu.pressure`) over SSH with a
-two-second bound per executor. Free memory for ranking is the lesser of `MemAvailable` and
+`/sys/fs/cgroup/` (`memory.max`, `memory.current`, `memory.stat`, `cpu.max`, `cpu.pressure`) and the
+[work folder](#room-in-the-work-folder) over SSH with a ten-second bound per executor. Free memory for ranking is the lesser of `MemAvailable` and
 `memory.max` minus the memory in use. `inactive_file` from `memory.stat` does not count as in use:
 it is file cache, such as warm build caches, that the kernel gives back on demand. It is taken off
 `memory.current` and off the sum of `anon`, `file`, `kernel` and `sock` from the same read of
@@ -468,12 +476,36 @@ Build parallelism is `cores` divided by concurrent admitted steps on that execut
 job), passed as `MAKEFLAGS=-jN` and `GOMAXPROCS=N`; the admission line names the executor, core
 source, concurrent steps and jobs. Up to 256 lease lock files are scanned per executor, and a
 lease directory past that bound refuses admission by name rather than undercounting active steps.
-If the SSH session ends without the step's exit status (for example SSH status 255, wrapper signal
-exit 129, 130 or 143, a reset, or the pod gone), admit fails with `executor <name> lost the step
-mid-run (evicted or unreachable)` and does not rerun on its own. Pass `--fallback=local` to run the
-step on the workstation instead; the command prints the substitution on stderr. The remote session
-removes its working directory as it exits, also when its stderr is already closed; a session that is
-killed outright leaves the directory behind.
+The script on the executor reports the status of the step on standard error as soon as nothing can
+change it: right after the step ends, or, for a green step that was sent automatically, after the check
+for [writes into the checkout](#a-step-that-writes-into-the-checkout). The report line names the run by
+a random word that admit sends as the first line of the session's input. It is in no argument and no
+variable of the step, so the line of another run, such as one the step itself starts at the same commit,
+counts for nothing. A step that reads the memory of the session's shell, which the same user may do where
+the kernel allows it, can still forge the line. Admit takes the reported status whatever happens to the
+connection afterwards, with one exception: where the script ends red after a green report, as when it
+cannot remove its working folder, the step is red. A connection that drops at that moment too leaves it
+green, and for a step sent with `--remote` admit then says that the note on what the step wrote into the
+checkout may be missing.
+
+If the connection ends before the report (SSH status 255 after a reset or with the pod gone, or a stopped
+wrapper with status 129, 130 or 143), the machine is lost and nothing about the step was judged. Admit says
+`executor <name> lost the step mid-run (evicted or unreachable): machine lost, nothing about the step
+was judged`, exits 74 and does not rerun on its own. The step may have run in part or whole: check what
+it already did before you run it again. A step that never started, because no executor was admitted
+within `--wait`, ends with 75, so the status tells the two apart. A step that ends with 74 or 75 on its
+own keeps it, and a line says `status 74 is the step's own` or `status 75 is the step's own`. Any other
+status without a report is passed on too, and it alone does not say whether the step ran: 124 and 137 mean
+that a time bound ended the run, that of the step or the outer one, which also covers the checkout in front
+of it, and a refusal before the step, as with status 1 where the memory limit of the
+pod is not the declared one, always has a line of the script on stderr. Take a step as not started only
+where that line says so. Pass
+`--fallback=local` to run a lost step again on the workstation, so only for a step that is safe to run
+twice; the command prints the substitution on stderr. The remote session removes the folder of its own
+run as it exits, after a failed step, a cancel or a lost connection too, also when its stderr is already
+closed, and no other folder. A step can leave folders that nobody may write into, as the Go module cache
+does: the session then gives their owner the rights back and removes the folder once more. A session that
+is killed outright leaves the directory behind.
 
 At `--timeout` every process of the step gets TERM, and what still runs gets KILL 5 seconds later. Admit
 then reports status 124, or 137 after a KILL. A cancel and a lost connection send TERM and KILL at once.
@@ -491,6 +523,102 @@ its readings. An executor that lacks one is skipped. When every listed executor 
 at once with status 69 and starts no step.
 Use named local mode for steps that require the workstation checkout or stdin.
 
+### The Go build cache of an executor
+
+One Go build cache on the executor serves every run: a cache of its own for each run would be compiled
+anew every time, which costs a step minutes. Where `go` is on the executor, the session asks it for the
+cache before the step and removes the oldest entries until the entries take at most 8 GiB. Only files named
+as entries go, a hash of 64 hex digits in a folder of two, so other data in the same folder stays. The
+programs that `go run` and `go tool` keep there are neither counted nor removed. An entry that was changed
+within the last two hours stays as well, and so does one read within the last hour: Go sets the time of an
+entry it reads when that is over an hour old. A step that sets `GOCACHE`
+itself has its own cache, which admission does not trim. The trim runs only where a step starts, so it
+frees nothing on a held executor: what has to shrink there without a step needs a job of the executor's own.
+
+### Room in the work folder
+
+A step writes its checkout, and often its build caches, below `workspaceRoot`. In a pod that folder is
+an `emptyDir` with a size limit, and the kubelet evicts the pod once the folder passes it, with every
+step on it. `df` does not know this limit: it shows the disk of the node. So, unless the floor is 0, the
+probe reads the free space of that disk with `df` and, where a limit is known, what the folder holds.
+
+#### Which number belongs in `workspaceGiB`
+
+The kubelet also evicts a pod that passes its limit for all local storage, `ephemeral-storage`: the work
+folder, the writable layer of the containers and their logs together. So `workspaceGiB` is the smaller of
+the size limit of the work folder and the pod's `ephemeral-storage` limit less what the pod holds outside
+the work folder. Module and package caches in the home folder of the SSH user count there and grow to
+several GiB; `du -sxh` of that folder on a busy executor says how much to keep back. With a limit of 40 GiB
+for the pod, 34 GiB for the folder and 10 GiB of caches in the home folder, the number is 30.
+
+An executor may publish the number itself, a whole number of GiB in
+`/etc/praetor-admit/workspace-gib`. Admission then judges by the smaller of the published and the declared
+one, also where the inventory declares none. An empty file, or one of blanks alone, publishes no limit. A
+file that holds anything else holds the executor by name.
+
+#### How the folder is read
+
+`du` of a folder with a million files takes several seconds, longer while the executor works. So it does
+not run inside the probe. The probe starts it detached, one at a time on an executor and under a bound of
+300 seconds, and keeps what it wrote in `.praetor-admit-du` in the work folder. `flock` on
+`.praetor-admit-du.flock` beside it keeps a second one away; the lock ends with the `du` that holds it, so a
+killed one leaves none:
+
+| Age of the kept reading | What the probe does |
+| :--- | :--- |
+| under 2 minutes | takes it, starts no `du` |
+| 2 to 10 minutes | starts `du`, waits up to 6 seconds, else takes the kept one |
+| over 10 minutes, or none | starts `du`, waits up to 6 seconds, else holds the executor until a later probe |
+
+However slow `du` is under its bound, a later probe takes its result, and any number of waiting sessions
+cause one `du`. The admission line says how old the reading is.
+
+The room is the limit less the use, or the free space when that is less. Without a limit it is the free
+space alone, and the line says `limit undeclared`. Each step of the same user on this workstation that
+already holds a lease on the executor takes 3 GiB off the room, for what it may still write. The executor
+is held while the room is below `--min-workspace-free-gib`, 6 GiB by default. A hold names its cause, the
+next step and, where `du` ran, the three largest folders in the work folder with their size and the time
+since their own content changed; a hidden one is named a cache:
+
+```text
+10:20:01 admission test: build-executor-0 held: workspace room 5.0 GiB < 6.0 GiB floor (used 25.0 GiB of 30.0 GiB limit, read 40s ago, 100.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s)); next: if no step runs there, remove what a killed session left or trim the caches; largest folders: ".cache" (cache) 14.0 GiB, changed 5m0s ago, ".tmp" (cache) 6.0 GiB, changed 10s ago, "praetor-admit.a1b2c3d4e5" (run folder) 2.0 GiB, changed 13h0m0s ago; swap floor skipped (executor has no swap); pod cpu pressure 0.0% (0.0 of 3.0 waiting cores allowed) (available 20.0 GiB, swap free 0.0 GiB)
+```
+
+Admission removes none of these folders and ends no process of an earlier run: a name, an age and a
+missing process do not prove that nobody works there.
+
+| Line says | Cause | Next step it names |
+| :--- | :--- | :--- |
+| `workspace room ... < ... floor` | the folder or the disk is full | wait for running steps; with none, remove leftovers |
+| `workspace use unread: du is still reading the folder` | no reading young enough yet | wait |
+| `workspace room at most ... < ... floor` | the disk alone is too full, whatever the folder holds; `du` may have had no room to write its reading | wait for running steps; with none, remove leftovers |
+| `workspace use unread: du could not start` | the SSH user may not write into the work folder, or the lock file there cannot be used | the cause in the line |
+| `workspace use unread: du over its 300s bound` | too much to read at all | wait for running steps; with none, remove leftovers |
+| `workspace use unread: ... Permission denied` | a folder `du` may not read, such as one of mode 000 | `chmod u+rwx` or remove it |
+| `workspace free space unread: ...` | `df` could not read the folder | check that the folder exists |
+| `published workspace limit unread: ...` | the published file holds no number | correct the file |
+| `workspace limit ... is not above the ... floor` | no step ever fits | raise `workspaceGiB` or lower the floor |
+
+The 3 GiB per running step rest on the leases, which admit keeps under the executor's name below
+`XDG_RUNTIME_DIR`, or without it below `TMPDIR` (`/tmp` by default). So every launcher of one user that
+shares an executor needs the same one of these and one name for that executor in every list: a service or a
+cron job without `XDG_RUNTIME_DIR`, or a second list with another name for the machine, counts its steps
+apart. A list that names one host and port twice is refused.
+
+Where every executor declares a limit that is not above the floor, admission refuses at once with status
+1 and does not wait; a folder is never wholly empty, so a limit equal to the floor leaves too little. An
+executor whose lease count fails is skipped by name; where it fails for every executor, admission
+refuses. Files that a step removes while `du` reads are no fault. `--min-workspace-free-gib 0` judges
+nothing and reads nothing of the folder.
+
+The gate has these limits:
+
+- What a running step has written is in the use and in its 3 GiB at once, so the gate holds early rather than late.
+- A kept reading is up to 10 minutes old: what grew since is not in it.
+- Steps of other users and other workstations show in the use only.
+- Two waiters that read at the same moment can both be admitted: counting the leases and taking one are two acts.
+- What the pod holds outside the work folder is not read; it is part of the number above.
+
 ## Thresholds
 
 | Flag | Default | Meaning |
@@ -498,6 +626,7 @@ Use named local mode for steps that require the workstation checkout or stdin.
 | `--min-available-gib` | `12` | least `MemAvailable` the host must report |
 | `--min-swap-free-gib` | `15` | least `SwapFree` the host must report |
 | `--max-load` | 1.25 per CPU | highest one-minute load average, and highest number of threads that run or wait for a CPU |
+| `--min-workspace-free-gib` | `6` | least [room in the work folder](#room-in-the-work-folder) of an executor; `0` judges none |
 | `--landing` | off | the step pushes or lands a change ([pushes go first](#pushes-and-landings-go-first)) |
 | `--wait` | `6h` | longest the step is held; after it the step is refused |
 | `--poll` | `1m` | time between readings while held |
@@ -668,8 +797,15 @@ from `/proc/loadavg`.
 
 ## Evidence
 
-The tests in `internal/admission/admission_test.go` and `cmd/standardsctl/admit_test.go` cover the
-cases this guide describes:
+The tests in `internal/admission/admission_test.go`, `internal/admission/remote_workspace_test.go` and
+`cmd/standardsctl/admit_test.go` cover the cases this guide describes:
+
+- `TestWorkspaceGate`: a full work folder is held although its disk has room.
+- `TestRunAdmit_RemoteWorkspaceTwoSteps`: with room for one more step, the second waits while the first
+  holds its lease.
+- `TestRunAdmit_RemoteStatusSurvivesLostConnection`: a status the script reported stands when the connection
+  drops afterwards, red or green, and a step's own 74 or 75 is told apart from a lost machine and a refusal.
+- `TestRunAdmit_RemoteForeignEndLine`: the report of another run at the same commit counts for nothing.
 
 - `TestRunAdmit_Negative_UnderThresholdRefused`: a step asked to start under a threshold the host
   cannot meet is held, then refused, and never runs.

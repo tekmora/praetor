@@ -19,7 +19,9 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-const executorProbeTimeout = 2 * time.Second
+// executorProbeTimeout bounds one probe: the SSH connection and then its readings, among them a wait of up to six seconds
+// for a new reading of the work folder.
+const executorProbeTimeout = 10 * time.Second
 
 // ErrNoExecutor identifies a transient refusal after the executor readings were exhausted.
 var ErrNoExecutor = errors.New("no remote executor admitted")
@@ -41,6 +43,8 @@ type executorReading struct {
 	cores      int
 	coreSource string
 	cpuStall   float64 // pod cpu.pressure some avg10, percent
+	disk       workspaceReading
+	leaseErr   error // the steps that run there could not be counted
 	err        error
 }
 
@@ -48,21 +52,20 @@ type executorReading struct {
 // load per core. A final tie follows the inventory order.
 func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteAdmitInfo, Verdict, error) {
 	if err := w.validate(); err != nil {
-		return Executor{}, RemoteAdmitInfo{}, Verdict{}, err
+		return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w", label, err)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, w.MaxWait)
 	defer cancel()
 	var last string
 	for range maxPolls {
-		readings := probeExecutors(waitCtx, w.Executors)
+		readings := probeExecutors(waitCtx, w.Executors, w.Policy.MinWorkspaceFreeBytes)
+		if err := w.countRunningSteps(waitCtx, readings); err != nil {
+			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w", label, err)
+		}
 		selected, info, verdict, skipped := w.choose(readings)
 		last = strings.Join(skipped, "; ")
 		if err := ctx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				// The caller's wait budget ran out: the same refusal as this waiter's own MaxWait, with the reasons.
-				return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
-			}
-			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: %w", label, err)
+			return Executor{}, RemoteAdmitInfo{}, Verdict{}, waitEnded(ctx, err, label, last)
 		}
 		if unfit(readings) {
 			return Executor{}, RemoteAdmitInfo{}, Verdict{}, fmt.Errorf("admission %s: REFUSED: %w: %s; run it with --local or install what is named",
@@ -79,6 +82,15 @@ func (w RemoteWaiter) Wait(ctx context.Context, label string) (Executor, RemoteA
 		}
 	}
 	return Executor{}, RemoteAdmitInfo{}, Verdict{}, noExecutorError(ctx, label, last)
+}
+
+// waitEnded turns the end of the caller's context into the refusal of the wait. A wait budget that ran out is the same
+// refusal as this waiter's own MaxWait, with the reasons; anything else is its own error.
+func waitEnded(ctx context.Context, err error, label, last string) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return noExecutorError(ctx, label, last)
+	}
+	return fmt.Errorf("admission %s: %w", label, err)
 }
 
 // unfit reports that no executor of readings can run a step, however long admission waits.
@@ -107,12 +119,13 @@ type RemoteAdmitInfo struct {
 	Jobs       int
 }
 
-// validate checks that the RemoteWaiter has valid executors, positive intervals, and a log writer.
+// validate checks that the RemoteWaiter has valid executors, positive intervals, and a log writer, and refuses at once a
+// wait that no reading can end (neverFits).
 func (w RemoteWaiter) validate() error {
 	if len(w.Executors) == 0 || len(w.Executors) > maxExecutors || w.Poll <= 0 || w.MaxWait <= 0 || w.Log == nil {
 		return errors.New("invalid remote admission waiter")
 	}
-	return nil
+	return w.neverFits()
 }
 
 // waitForNextReading sleeps for the polling interval or until context cancellation, reporting whether time remains.
@@ -141,12 +154,8 @@ func (w RemoteWaiter) choose(readings []executorReading) (Executor, RemoteAdmitI
 	var skipped []string
 	for i := 0; i < len(readings) && i < maxExecutors; i++ {
 		e, reading := w.Executors[i], readings[i]
-		if reading.err != nil {
-			skipped = append(skipped, fmt.Sprintf("%s skipped: probe failed: %q", e.Name, reading.err.Error()))
-			continue
-		}
-		if reading.cores < 1 {
-			skipped = append(skipped, fmt.Sprintf("%s skipped: %q", e.Name, "no core count"))
+		if why := unjudged(reading); why != "" {
+			skipped = append(skipped, fmt.Sprintf("%s skipped: %s", e.Name, why))
 			continue
 		}
 		verdict, load := w.judgeRemote(e, reading)
@@ -165,10 +174,24 @@ func (w RemoteWaiter) choose(readings []executorReading) (Executor, RemoteAdmitI
 	return selected, bestInfo, best, skipped
 }
 
+// unjudged says why the reading of an executor cannot be judged, "" when it can.
+func unjudged(reading executorReading) string {
+	switch {
+	case reading.err != nil:
+		return fmt.Sprintf("probe failed: %q", reading.err.Error())
+	case reading.leaseErr != nil:
+		return fmt.Sprintf("lease count failed: %q", reading.leaseErr.Error())
+	case reading.cores < 1:
+		return `"no core count"`
+	}
+	return ""
+}
+
 // judgeRemote applies the memory policy to one executor reading and gates its CPU on the pod cgroup: the node's load
 // average is not judged, the pod's cpu.pressure is (podCPUGate), and an executor without swap (SwapTotal 0, as a
-// container on a swapless node reports) skips the swap floor (order engine-admit-remote-swap-gate-20261130). The
-// verdict names both. The node load per core stays the tie-breaker among admitted executors: a preference, not a gate.
+// container on a swapless node reports) skips the swap floor (order engine-admit-remote-swap-gate-20261130). The work
+// folder is gated too (workspaceGate). The verdict names them. The node load per core stays the tie-breaker among
+// admitted executors: a preference, not a gate.
 func (w RemoteWaiter) judgeRemote(e Executor, reading executorReading) (Verdict, float64) {
 	policy := w.Policy
 	perCore := defaultMaxLoadPerCore
@@ -184,26 +207,33 @@ func (w RemoteWaiter) judgeRemote(e Executor, reading executorReading) (Verdict,
 	}
 	verdict := Judge(stats, policy)
 	cpuOK, cpuText := podCPUGate(reading.cpuStall, reading.cores, perCore)
-	notes = append(notes, cpuText)
-	if verdict.Admit && !cpuOK {
-		verdict = Verdict{Reason: cpuText + " over its allowance"}
-		notes = notes[:len(notes)-1]
-	}
+	verdict, notes = withGate(verdict, notes, cpuOK, cpuText, cpuText+" over its allowance")
+	diskOK, diskText := workspaceGate(e.WorkspaceGiB, reading.disk, policy.MinWorkspaceFreeBytes)
+	verdict, notes = withGate(verdict, notes, diskOK, diskText, diskText)
 	if len(notes) > 0 {
 		verdict.Reason += "; " + strings.Join(notes, "; ")
 	}
 	return verdict, reading.stats.CPULoad1Min / float64(reading.cores)
 }
 
+// withGate adds one executor gate to the verdict: the first gate that fails names the hold, and every other reading
+// is a note.
+func withGate(verdict Verdict, notes []string, ok bool, note, hold string) (Verdict, []string) {
+	if verdict.Admit && !ok {
+		return Verdict{Reason: hold}, notes
+	}
+	return verdict, append(notes, note)
+}
+
 // probeExecutors queries all configured remote executors concurrently to obtain system statistics.
-func probeExecutors(ctx context.Context, executors []Executor) []executorReading {
+func probeExecutors(ctx context.Context, executors []Executor, floor uint64) []executorReading {
 	ctx, cancel := context.WithTimeout(ctx, executorProbeTimeout)
 	defer cancel()
 	results := make([]chan executorReading, len(executors))
 	for i := 0; i < len(executors) && i < maxExecutors; i++ {
 		result := make(chan executorReading, 1)
 		results[i] = result
-		go func(e Executor) { result <- probeExecutor(ctx, e) }(executors[i])
+		go func(e Executor) { result <- probeExecutor(ctx, e, floor) }(executors[i])
 	}
 	readings := make([]executorReading, len(executors))
 	for i := 0; i < len(results) && i < maxExecutors; i++ {
@@ -227,13 +257,14 @@ func receiveReading(ctx context.Context, result <-chan executorReading) executor
 	}
 }
 
-// probeExecutor connects to a remote executor via SSH to collect resource statistics and cgroup limits.
-func probeExecutor(ctx context.Context, e Executor) executorReading {
+// probeExecutor connects to a remote executor via SSH to collect resource statistics, cgroup limits and the state of
+// its work folder, as far as the floor needs it.
+func probeExecutor(ctx context.Context, e Executor, floor uint64) executorReading {
 	const procOutputLimit = 64 << 10
 	if err := e.validate(); err != nil {
 		return executorReading{err: err}
 	}
-	args, err := e.sshArgs(ctx, remoteProbeCommand())
+	args, err := e.sshArgs(ctx, remoteProbeCommand(e, floor))
 	if err != nil {
 		return executorReading{err: err}
 	}
@@ -249,8 +280,9 @@ func probeExecutor(ctx context.Context, e Executor) executorReading {
 }
 
 // readingFromSections turns the probe sections (load, meminfo, memory.max, memory.current, cpu.max, cpu.pressure,
-// memory.stat, lacking programs) into one executor reading; a lacking program and an unreadable counter of the middle
-// four fail closed by name.
+// memory.stat, lacking programs, df, published limit, usage) into one executor reading; a lacking program and an unreadable
+// counter of the middle four fail closed by name. An unread work folder figure stays in the reading, where workspaceGate
+// holds on it.
 func readingFromSections(e Executor, sections [][]byte) executorReading {
 	if lacking := strings.TrimSpace(string(sections[7])); lacking != "" {
 		return executorReading{err: fmt.Errorf("executor %s: %w: %s", e.Name, ErrExecutorUnfit, lacking)}
@@ -277,7 +309,8 @@ func readingFromSections(e Executor, sections [][]byte) executorReading {
 	if err != nil {
 		return executorReading{err: err}
 	}
-	return executorReading{stats: stats, cores: cores, coreSource: source, cpuStall: stall}
+	return executorReading{stats: stats, cores: cores, coreSource: source, cpuStall: stall,
+		disk: readWorkspace(e.WorkspaceRoot, sections[8], sections[9], sections[10])}
 }
 
 // sshArgs constructs standard hardened SSH command-line arguments for remote executor execution: the inventory's
