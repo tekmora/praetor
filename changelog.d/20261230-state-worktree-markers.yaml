@@ -1,0 +1,3 @@
+type: fixed
+title: Syncing a shared state ledger keeps other unchanged worktrees current and still detects edits to ledger history.
+issue: '#2289'

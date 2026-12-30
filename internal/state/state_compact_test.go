@@ -40,7 +40,8 @@ func TestStateEntryRenderTemplate(t *testing.T) {
 	}
 }
 
-func TestSyncStateKeepsOnlyTheLastMarker(t *testing.T) {
+// Positive: each sync writes one marker, and the marker in front of it stays with its entry.
+func TestSyncStateKeepsOneMarkerPerEntry(t *testing.T) {
 	root := t.TempDir()
 	for _, summary := range []string{"first", "", "Git post-commit synchronization"} {
 		if _, err := SyncState(t.Context(), root, summary); err != nil {
@@ -52,8 +53,8 @@ func TestSyncStateKeepsOnlyTheLastMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(data)
-	if strings.Count(text, "<!-- praetor-state:v1") != 1 || strings.Count(text, "\n### [") != 3 {
-		t.Fatalf("superseded markers kept or entries lost:\n%s", text)
+	if strings.Count(text, "<!-- praetor-state:v2") != 3 || strings.Count(text, "\n### [") != 3 {
+		t.Fatalf("expected one v2 marker per entry:\n%s", text)
 	}
 	for _, want := range []string{"\n- first | ", "\n- sync | ", "\n- post-commit sync | "} {
 		if !strings.Contains(text, want) {

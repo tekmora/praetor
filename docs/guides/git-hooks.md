@@ -104,7 +104,8 @@ stopping session touched (recorded per session from its tool calls; without a se
 recent worktree, and the finding says ownership is unknown). Gate scratch
 (`.standards/worktrees/gate-<pid>-<time>` under any checkout of the repository) is skipped only
 while that pid is a live `praetorctl gate` or `standardsctl gate` process, read from
-`/proc/<pid>/cmdline` or, on Windows, from the system, and started before `<time>`; a reused or unreadable pid fails closed. Abandoned gate scratch counts whichever session made it, and the
+`/proc/<pid>/cmdline` or, on Windows, from the system, and started before `<time>`
+(on Linux up to two seconds after it, on Windows not); a reused or unreadable pid fails closed. Abandoned gate scratch counts whichever session made it, and the
 finding names the dead gate pid. Unfinished work in a judged worktree that
 `.workingdir/OPEN.md` does not name keeps the stop due, and a branch whose change already landed
 in the remote base counts as finished, as does one a merged pull request carried: its exact HEAD,
@@ -1379,13 +1380,15 @@ existing incomplete, malformed, or P0-blocked state still fails. Post hooks cann
 undo an operation that already succeeded;
 resolve any reported refresh failure before continuing.
 
-`praetorctl state sync --verify .` is read-only. It requires a versioned SHA-256
-binding in the final STATE entry covering its complete preceding history, the
-absolute worktree root, branch and full HEAD (or explicitly verified unborn
-branch), index entries, staged and unstaged binary Git diffs, visible Git status,
-untracked files, and OPEN, BACKLOG, BUGS and QUESTIONS bytes. STATE records
-the observed Git state, clean flag and dirty count. `state status` reports an
-inspection time, never a fabricated last-sync timestamp.
+`praetorctl state sync --verify .` is read-only. The final v2 marker covers all
+preceding history, the canonical ledger root, the OPEN, BACKLOG, BUGS and QUESTIONS
+files and any bug and question metadata sidecars. The newest marker for this
+worktree covers its canonical root, branch, full HEAD (or verified unborn branch),
+index, staged and unstaged diffs, visible Git status and untracked files.
+Linked worktrees can sync in either order. If a hook reports a missing worktree
+marker, run `praetorctl state sync .` in that checkout. A final v1 marker still
+uses the original combined check. STATE records the observed Git state, clean
+flag and dirty count. `state status` reports the inspection time.
 
 Only these canonical ledgers are read inside `.workingdir`; evidence, memories
 and caches are excluded. Git-ignored public paths are also outside the binding.

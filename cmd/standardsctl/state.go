@@ -46,6 +46,7 @@ func runState(args []string) error {
 	return run(args[1:])
 }
 
+// printStateUsage lists the subcommands of state.
 func printStateUsage() {
 	fmt.Println("Usage: praetorctl state <subcommand> [args]")
 	fmt.Println("\nSubcommands:")
@@ -54,7 +55,7 @@ func printStateUsage() {
 	fmt.Println("  status [dir|--dir=.]           Inspect active session state and backlog caps (read-only; never writes)")
 	fmt.Println("  batch [dir|--dir=.] [--date=YYYY-MM-DD] Write a batch file per category over its backlog cap")
 	fmt.Println("  audit [dir|--dir=.]            Audit .workingdir/ for required files and P0 blockers")
-	fmt.Println("  compact [dir|--dir=.]          One-time: rewrite old STATE.md entries compact, drop old markers, resync")
+	fmt.Println("  compact [dir|--dir=.]          One-time: rewrite old STATE.md entries compact, drop superseded markers, resync")
 	fmt.Println("  migrate-bugs [dir|--dir=.]     One-time: move BUGS.md inline metadata to bugs.meta.json, verify, resync")
 	fmt.Println("  task [add|complete|list|archive] Manage active tasks in OPEN.md & BACKLOG.md")
 	fmt.Println("  bug [add|list|resolve|kind] [args] Manage bugs ledger (BUGS.md)")
@@ -341,7 +342,7 @@ func printStateSyncSummary(snap *state.StateSnapshot) {
 	fmt.Printf("Synchronized state for %s (%s, %s, bugs: %d, questions: %d)\n",
 		filepath.Base(snap.RepoPath), snap.Branch, statusStr, snap.OpenBugs, snap.PendingQs)
 	if snap.ArchivedEntries > 0 {
-		fmt.Printf("Rotated %d oldest STATE.md entries into %s/%s\n", snap.ArchivedEntries, state.WorkingDirName, snap.HistoryArchive)
+		fmt.Printf("Rotated %d STATE.md entries into %s/%s\n", snap.ArchivedEntries, state.WorkingDirName, snap.HistoryArchive)
 	}
 }
 

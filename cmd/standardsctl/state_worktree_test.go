@@ -168,8 +168,12 @@ func TestBacklogCap_LinkedWorktreeManifestDiffersFromMain(t *testing.T) {
 	}
 }
 
+// Positive: a sync in a linked worktree writes to the ledger of the main checkout, and both verify.
 func TestStateSync_LinkedWorktree(t *testing.T) {
 	mainRepo, linkedWT := setupStateWorktreeFixture(t)
+	if err := dispatchCommand("state", []string{"sync", mainRepo}); err != nil {
+		t.Fatal(err)
+	}
 
 	out, err := captureStdout(t, func() error {
 		return dispatchCommand("state", []string{"sync", linkedWT})
@@ -187,6 +191,9 @@ func TestStateSync_LinkedWorktree(t *testing.T) {
 		t.Fatalf("state sync --verify failed: %v\n%s", err, verifyOut)
 	}
 
+	if err := dispatchCommand("state", []string{"sync", "--verify", mainRepo}); err != nil {
+		t.Fatalf("main verification after linked sync: %v", err)
+	}
 	stateContent := readFixtureFile(t, mainRepo, ".workingdir/STATE.md")
 	if !strings.Contains(stateContent, "on `feature/wt`") {
 		t.Fatalf("main ledger STATE.md does not name worktree branch:\n%s", stateContent)
@@ -225,13 +232,8 @@ func requireNoticeNames(t *testing.T, out, want string) {
 // /private/var for /var) passes; a notice naming another directory, or none, fails.
 func TestNoticeNames_SameDirectoryOtherSpelling(t *testing.T) {
 	root := t.TempDir()
-	want := filepath.Join(root, "main", ".workingdir")
-	other := filepath.Join(root, "other", ".workingdir")
-	for _, dir := range []string{want, other} {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			t.Fatal(err)
-		}
-	}
+	want := mkdirAll(t, filepath.Join(root, "main", ".workingdir"))
+	other := mkdirAll(t, filepath.Join(root, "other", ".workingdir"))
 	notice := func(dir string) string { return "x\nstate: using the main worktree's .workingdir at " + dir + "\ny\n" }
 	respelled := root + string(filepath.Separator) + "other" + string(filepath.Separator) + ".." + string(filepath.Separator) + "main" + string(filepath.Separator) + ".workingdir"
 	if got := noticeDir(notice(respelled)); got != respelled || !sameDir(got, want) {

@@ -32,7 +32,7 @@ type StateSnapshot struct {
 	PendingQs      int       `json:"pending_questions"`
 	LastUpdated    time.Time `json:"last_updated"`
 	StateHash      string    `json:"state_hash,omitempty"`
-	// ArchivedEntries counts the oldest STATE.md entries this sync rotated into
+	// ArchivedEntries counts the STATE.md entries this sync rotated into
 	// HistoryArchive; zero when the log stayed within its rotation triggers.
 	ArchivedEntries int `json:"archived_entries,omitempty"`
 	// HistoryArchive names the working-directory file that received the rotated entries.
@@ -43,7 +43,7 @@ type StateSnapshot struct {
 }
 
 // SyncState captures git HEAD and updates STATE.md with a session activity entry. Once
-// the log crosses its rotation trigger, the oldest entries move verbatim into a new
+// the log crosses its rotation trigger, older entries move verbatim into a new
 // STATE.history-*.md file beside it before the entry is appended.
 func SyncState(ctx context.Context, rootPath string, sessionSummary string) (*StateSnapshot, error) {
 	if ctx == nil {
@@ -69,8 +69,7 @@ func SyncState(ctx context.Context, rootPath string, sessionSummary string) (*St
 		return nil, err
 	}
 	lRoot := ledgerRoot(ctx, rootPath)
-	snap.StateHash, err = syncStateBinding(ctx, lRoot, snap)
-	if err != nil {
+	if err := warnOpenLedgerSize(ctx, lRoot); err != nil {
 		return nil, err
 	}
 	if err := appendStateLog(ctx, lRoot, snap, sessionSummary); err != nil {
@@ -188,6 +187,7 @@ func populateLedgerSnapshot(ctx context.Context, rootPath string, snap *StateSna
 	return nil
 }
 
+// appendStateLog adds the entry of snap to STATE.md with a new marker, and rotates the history where it has grown past its bounds.
 func appendStateLog(ctx context.Context, rootPath string, snap *StateSnapshot, summary string) error {
 	lRoot := ledgerRoot(ctx, rootPath)
 	stateFile := filepath.Join(lRoot, WorkingDirName, "STATE.md")
@@ -198,17 +198,21 @@ func appendStateLog(ctx context.Context, rootPath string, snap *StateSnapshot, s
 	if size := len(entryFromSnapshot(snap, summary).render()); size > maxStateEntryBytes {
 		return fmt.Errorf("STATE.md entry is %d bytes, above the %d-byte bound for one entry; shorten the --log text", size, maxStateEntryBytes)
 	}
-	base, summary, err := rotateStateHistory(ctx, lRoot, supersededBase(content), snap, summary)
+	binding, err := bindStateV2(ctx, lRoot, snap)
 	if err != nil {
 		return err
 	}
-	_, err = writeStateEntry(ctx, stateFile, content, base, snap, summary)
+	base, summary, err := rotateStateHistory(ctx, lRoot, withoutLegacyMarker(content), snap, summary)
+	if err != nil {
+		return err
+	}
+	_, err = binding.writeStateEntry(ctx, stateFile, content, base, snap, summary)
 	return err
 }
 
-// supersededBase drops the trailing sync marker. Only the last marker is ever
-// verified, and the marker written with the new entry supersedes it.
-func supersededBase(content []byte) string {
+// withoutLegacyMarker drops only a terminal v1 marker. Earlier v2 markers
+// still carry the newest tree digest for other worktrees.
+func withoutLegacyMarker(content []byte) string {
 	if match := syncMarker.FindIndex(content); match != nil {
 		return string(content[:match[0]])
 	}
@@ -216,12 +220,13 @@ func supersededBase(content []byte) string {
 }
 
 // writeStateEntry appends one compact entry and its sync marker to base and
-// replaces STATE.md, provided the file still holds expected. snap.StateHash
-// carries the binding in and the marker hash out. It returns the bytes written.
-func writeStateEntry(ctx context.Context, stateFile string, expected []byte, base string, snap *StateSnapshot, summary string) (int, error) {
-	updated := base + "\n" + entryFromSnapshot(snap, summary).render()
-	snap.StateHash = stateLogHash(snap.StateHash, []byte(updated))
-	updated += "\n<!-- praetor-state:v1 sha256:" + snap.StateHash + " -->\n"
+// replaces STATE.md only if it still holds expected. StateHash reports the log digest.
+func (b syncBinding) writeStateEntry(ctx context.Context, stateFile string, expected []byte, base string,
+	snap *StateSnapshot, summary string) (int, error) {
+	updated := supersedeMarkers(base) + "\n" + entryFromSnapshot(snap, summary).render() + "\n"
+	marker, digest := b.marker(updated)
+	snap.StateHash = digest
+	updated += marker
 
 	if len(updated) > contextopt.MaxSourceBytes {
 		return 0, fmt.Errorf("STATE.md append exceeds %d bytes", contextopt.MaxSourceBytes)

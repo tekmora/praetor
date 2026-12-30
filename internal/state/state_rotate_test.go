@@ -71,7 +71,7 @@ func TestSyncStateRotatesHistoryPastTheTrigger(t *testing.T) {
 	}
 	text := string(data)
 	preamble := defaultStateMD() + "\n"
-	kept := strings.TrimPrefix(supersededBase(data), preamble)
+	kept := strings.TrimPrefix(string(data), preamble)
 	lastNew := strings.LastIndex(kept, "\n### [")
 	if preamble+string(moved)+kept[:lastNew] != body {
 		t.Fatal("preamble + archive + kept entries do not reassemble the original log byte for byte")
