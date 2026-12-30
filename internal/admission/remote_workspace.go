@@ -281,7 +281,7 @@ func unreadUseNext(disk workspaceReading) string {
 		return "wait, a later reading takes what du writes"
 	case errors.Is(disk.usedErr, errScanBound):
 		return clearNext(disk)
-	case strings.Contains(disk.usedErr.Error(), "Permission denied"):
+	case strings.Contains(util.FailureText(disk.usedErr), "Permission denied"):
 		return "chmod u+rwx or remove the folder du names on the executor, unless a running step uses it"
 	}
 	return "check the work folder on the executor"
