@@ -1,5 +1,3 @@
-<!-- cordanaLLM/praetor Pull Request Verification Gate -->
-
 # Pull Request
 
 ## Summary of Changes
