@@ -480,13 +480,13 @@ mkdir -p "$check/info" "$check/objects/info"
 printf '%s\n' "$physical/.git/objects" >"$check/objects/info/alternates"
 echo '* -text !eol -ident -filter !working-tree-encoding' >"$check/info/attributes"
 # One Go build cache serves every run, since a cold one costs each step minutes. Before the step its oldest entries go until
-# it holds at most the cap. Only files named as entries go, and none that was read within the last hour: Go sets the time of
+# it holds at most the cap. The cache itself may be a link, which -H follows. Only files named as entries go, and none that was read within the last hour: Go sets the time of
 # an entry it reads when that is over an hour old, so two hours leave room for it.
 trim_go_cache() {
     [ "$1" -gt 0 ] || return 0
     cache=$(cd / && GOTOOLCHAIN=local go env GOCACHE 2>/dev/null) || return 0
     case $cache in /*) ;; *) return 0 ;; esac
-    find "$cache" -mindepth 2 -maxdepth 2 -type f -name '*-[ad]' -printf '%T@ %k %p\n' 2>/dev/null | sort -n |
+    find -H "$cache" -mindepth 2 -maxdepth 2 -type f -name '*-[ad]' -printf '%T@ %k %p\n' 2>/dev/null | sort -n |
         awk -v cap="$1" -v old="$(($(date +%s) - 7200))" '
             { at[NR] = $1; size[NR] = $2; held += $2; sub(/^[^ ]+ [^ ]+ /, ""); path[NR] = $0 }
             END { for (i = 1; i <= NR && held > cap && at[i] < old; i++) { held -= size[i]; print path[i] } }' |

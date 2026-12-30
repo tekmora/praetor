@@ -496,7 +496,8 @@ it already did before you run it again. A step that never started, because no ex
 within `--wait`, ends with 75, so the status tells the two apart. A step that ends with 74 or 75 on its
 own keeps it, and a line says `status 74 is the step's own` or `status 75 is the step's own`. Any other
 status without a report is passed on too, and it alone does not say whether the step ran: 124 and 137 mean
-that it ran up to `--timeout`, and a refusal before the step, as with status 1 where the memory limit of the
+that a time bound ended the run, that of the step or the outer one, which also covers the checkout in front
+of it, and a refusal before the step, as with status 1 where the memory limit of the
 pod is not the declared one, always has a line of the script on stderr. Take a step as not started only
 where that line says so. Pass
 `--fallback=local` to run a lost step again on the workstation, so only for a step that is safe to run
@@ -588,6 +589,7 @@ missing process do not prove that nobody works there.
 | :--- | :--- | :--- |
 | `workspace room ... < ... floor` | the folder or the disk is full | wait for running steps; with none, remove leftovers |
 | `workspace use unread: du is still reading the folder` | no reading young enough yet | wait |
+| `workspace room at most ... < ... floor` | the disk alone is too full, whatever the folder holds; `du` may have had no room to write its reading | wait for running steps; with none, remove leftovers |
 | `workspace use unread: du could not start` | the SSH user may not write into the work folder, or the lock file there cannot be used | the cause in the line |
 | `workspace use unread: du over its 300s bound` | too much to read at all | wait for running steps; with none, remove leftovers |
 | `workspace use unread: ... Permission denied` | a folder `du` may not read, such as one of mode 000 | `chmod u+rwx` or remove it |

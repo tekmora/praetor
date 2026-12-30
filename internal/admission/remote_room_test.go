@@ -65,7 +65,14 @@ func TestWorkspaceGate(t *testing.T) {
 func TestWorkspaceGate_Unread(t *testing.T) {
 	noUse, noFree := heldFolder(0, 50, 0), heldFolder(1, 0, 0)
 	noUse.usedErr = fmt.Errorf("du %w", errScanBound)
+	full, taken, enough, sealed := heldFolder(0, 1, 0), heldFolder(0, 11, 2), heldFolder(0, 12, 2), heldFolder(0, 1, 0)
+	full.usedErr, taken.usedErr, enough.usedErr = errStillReading, errStillReading, errStillReading
+	sealed.usedErr = errors.New("du ended with status 1: Permission denied")
 	noFree.freeErr = errors.New("df ended with status 1")
+	blind, aged, unpublished := noFree, full, full
+	blind.usedErr = errStillReading
+	aged.folders = []folderUse{{".cache", 14 * gib, 5 * time.Minute}}
+	unpublished.publishedErr = errors.New("not a number")
 	for _, tc := range []struct {
 		name  string
 		limit uint64
@@ -79,6 +86,15 @@ func TestWorkspaceGate_Unread(t *testing.T) {
 		{"free space unread", 20, noFree, 6 * gib, false, "workspace free space unread: df ended with status 1; next: check that"},
 		{"free space unread, no limit declared", 0, noFree, 6 * gib, false, "workspace free space unread"},
 		{"floor 0", 20, noFree, 0, true, "workspace not judged (floor 0)"},
+		{"no reading on a full disk", 20, full, 6 * gib, false, "workspace room at most 1.0 GiB < 6.0 GiB floor (limit 20.0 GiB, " +
+			"1.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), use unread: du is still reading the folder); next: if no step runs there, remove"},
+		{"an old reading on a full disk", 20, aged, 6 * gib, false, `or trim the caches; largest folders: ".cache" (cache) 14.0 GiB, changed 5m0s ago`},
+		{"no reading on a full disk, no limit declared", 0, full, 6 * gib, false, "workspace room 1.0 GiB < 6.0 GiB floor (limit undeclared, 1.0 GiB free"},
+		{"no reading of use or free space", 20, blind, 6 * gib, false, "workspace free space unread: df ended with status 1"},
+		{"no reading and a bad published limit", 20, unpublished, 6 * gib, false, "published workspace limit unread: not a number"},
+		{"no reading, running steps take the disk", 20, taken, 6 * gib, false, "workspace room at most 5.0 GiB < 6.0 GiB floor"},
+		{"no reading, just enough on the disk", 20, enough, 6 * gib, false, "workspace use unread: du is still reading the folder; next: wait"},
+		{"another fault on a full disk", 20, sealed, 6 * gib, false, "Permission denied; next: chmod"},
 	} {
 		admit, text := workspaceGate(tc.limit, tc.disk, tc.floor)
 		if admit != tc.admit || !strings.Contains(text, tc.want) {

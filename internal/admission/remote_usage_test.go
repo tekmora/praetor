@@ -260,6 +260,7 @@ func TestRemoteProbe_ManyAtOnce(t *testing.T) {
 
 // TestRemoteProbe_RootNamedLikeItsFiles reads a work folder whose own name begins as the files of a reading do.
 func TestRemoteProbe_RootNamedLikeItsFiles(t *testing.T) {
+	skipUnlessWorkspaceHost(t)
 	for _, name := range []string{".praetor-admit-du-work", ".praetor-admit-du.work", ".praetor-admit-du"} {
 		root := filepath.Join(t.TempDir(), name)
 		plantAged(t, root, 0)

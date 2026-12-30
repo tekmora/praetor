@@ -66,6 +66,10 @@ func trimCache(t *testing.T, cache, capKiB string) []string {
 		t.Fatalf("workspace script: %v", err)
 	}
 	var left []string
+	cache, err = filepath.EvalSymlinks(cache) // WalkDir follows no link
+	if err != nil {
+		t.Fatal(err)
+	}
 	walk := func(path string, entry os.DirEntry, err error) error {
 		if err == nil && !entry.IsDir() {
 			left = append(left, strings.TrimPrefix(path, cache+"/"))
@@ -102,5 +106,24 @@ func TestRemoteWorkspace_TrimsGoCache(t *testing.T) {
 				t.Errorf("cap %s KiB: left %q, want %q", tc.cap, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestRemoteWorkspace_TrimsGoCacheBehindALink trims a cache whose own path is a link, and follows none inside it.
+func TestRemoteWorkspace_TrimsGoCacheBehindALink(t *testing.T) {
+	const entry, inside = "00/aa-d", "01/bb-d"
+	folder, elsewhere := t.TempDir(), t.TempDir()
+	cache, link := filepath.Join(folder, "real"), filepath.Join(folder, "link")
+	plantCacheEntry(t, cache, entry, 72*time.Hour)
+	plantCacheEntry(t, elsewhere, "kept-d", 72*time.Hour)
+	if err := errors.Join(os.Symlink(cache, link), os.Symlink(elsewhere, filepath.Join(cache, "02"))); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	plantCacheEntry(t, cache, inside, 90*time.Minute)
+	if got := trimCache(t, link, "1"); !slices.Equal(got, []string{inside, "02"}) {
+		t.Errorf("left %q, want the recent entry and the link", got)
+	}
+	if _, err := os.Stat(filepath.Join(elsewhere, "kept-d")); err != nil {
+		t.Errorf("a file behind a link inside the cache: %v", err)
 	}
 }

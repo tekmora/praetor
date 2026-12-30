@@ -297,6 +297,18 @@ func unreadUseNext(disk workspaceReading) string {
 	return "check the work folder on the executor"
 }
 
+// shortDisk names a disk with less room than floor while du has given no reading: more use would only take room away, and a full
+// disk can be why there is none, so waiting for a reading is the wrong advice. It is "" for enough room and for any other fault.
+func shortDisk(limitGiB uint64, disk workspaceReading, floor uint64) string {
+	reserved := uint64(max(0, disk.running)) * stepWorkspaceBytes
+	room := disk.free - min(disk.free, reserved)
+	if limitGiB == 0 || disk.publishedErr != nil || disk.freeErr != nil || !errors.Is(disk.usedErr, errStillReading) || room >= floor {
+		return ""
+	}
+	return fmt.Sprintf("workspace room at most %.1f GiB < %.1f GiB floor (limit %.1f GiB, %.1f GiB free on its disk, %.1f GiB reserved for %d running step(s), use unread: %v); next: %s; %s",
+		gibs(room), gibs(floor), gibs(limitGiB*gib), gibs(disk.free), gibs(reserved), disk.running, disk.usedErr, clearNext(disk), disk.largest())
+}
+
 // unreadHold names the first figure of a work folder that could not be read, "" when there is none. The use is needed
 // only where a limit is declared or published.
 func unreadHold(limitGiB uint64, disk workspaceReading) string {
@@ -322,6 +334,9 @@ func workspaceGate(declaredGiB uint64, disk workspaceReading, floor uint64) (boo
 		return true, "workspace not judged (floor 0)"
 	case limitBelowFloor(limitGiB, floor):
 		return false, belowFloorText(limitGiB, floor)
+	}
+	if hold := shortDisk(limitGiB, disk, floor); hold != "" {
+		return false, hold
 	}
 	if hold := unreadHold(limitGiB, disk); hold != "" {
 		return false, hold
