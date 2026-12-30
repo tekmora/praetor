@@ -117,8 +117,8 @@ var ErrNoProfile = errors.New("flavor: no profile classifies this repository")
 // none (ErrFlavorNotApplicable) or none of the profile's flavors matches it (ErrNoFlavorMatched).
 // A repository no profile classifies (ErrNoProfile) is not skipped.
 // It is the one decision every caller that audits without a named flavor makes -- `flavor audit`,
-// the gate's Flavor Conformance stage, the generated pre-push hook that runs the audit, adoption
-// and the Hindsight distiller -- so they reach the same verdict on one checkout (#1111). A
+// the gate's Flavor Conformance stage, the generated pre-push hook that runs the audit and
+// adoption -- so they reach the same verdict on one checkout (#1111). A
 // repository whose markers match a flavor is never skipped, and a pin (ResolveTargets) is read
 // before detection, so it never reaches this decision.
 func IsNotApplicable(err error) bool {

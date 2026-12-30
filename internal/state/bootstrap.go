@@ -52,8 +52,8 @@ type bootstrapDeps struct {
 
 // InitWorkingDirIfAbsentContext initializes a private ledger that does not yet
 // exist. Initialization is keyed on the ledger files rather than on the
-// directory alone: another module (milestone, forge, docdistill, dedupe,
-// hindsight) routinely creates .workingdir first, and keying on the directory
+// directory alone: another module (milestone, forge, docdistill, dedupe)
+// routinely creates .workingdir first, and keying on the directory
 // left that ledger empty and every later state command failing. A directory
 // that already holds ledger files is left exactly as it stands, partial ones
 // included, as are an existing non-directory path and a ledgerless directory

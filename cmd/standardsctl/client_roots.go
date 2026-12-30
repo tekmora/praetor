@@ -55,16 +55,3 @@ func harvestClientRoots(env clientsetup.Env) (harvester.ClientRoots, error) {
 	}
 	return harvester.ClientRoots{AGYConfig: agyConfig, AGYBrains: brains, ClaudeDesktopConfig: desktop, PowerShellHistory: history}, nil
 }
-
-// resolveBrainRoots returns the explicit --brain directory, or every existing
-// Antigravity brain directory under the user's home, winner first.
-func resolveBrainRoots(explicit string) ([]string, error) {
-	if explicit != "" {
-		return []string{explicit}, nil
-	}
-	home, err := resolveHomeSubdir("", "--brain")
-	if err != nil {
-		return nil, err
-	}
-	return clientsetup.ExistingBrainRoots(hostClientEnv(home, false))
-}

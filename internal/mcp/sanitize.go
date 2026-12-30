@@ -47,7 +47,7 @@ func HasToolInjection(t Tool) bool {
 
 // SanitizeResult returns a copy of res whose every text item has passed
 // lockdown.SanitizePrompt. Tool results carry text the server did not write (transcripts,
-// memory facts, package documentation, scanned repository files), and a model reads that
+// package documentation, scanned repository files), and a model reads that
 // text in the same context as its instructions, so role delimiters and override phrases
 // are neutralized before the result is served. Output above MaxResultContentItems or
 // MaxResultTextBytes fails closed with ErrResultTooLarge; res is never modified.

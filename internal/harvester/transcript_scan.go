@@ -10,6 +10,13 @@ import (
 	"io"
 )
 
+const (
+	// MaxTranscriptsScan bounds how many conversation directories are inspected in one brain.
+	MaxTranscriptsScan = 50
+	// MaxTranscriptLineBytes bounds one JSONL record accepted by the transcript reader.
+	MaxTranscriptLineBytes = 8 * 1024 * 1024
+)
+
 // ScanLimits bounds one JSONL scan. MaxRecords counts physical lines and MaxBytes counts
 // the bytes read; a zero MaxBytes leaves the byte count to the caller, which already holds
 // a bounded snapshot. Overflow of either bound is an error, never a silent stop.

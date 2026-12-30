@@ -5,7 +5,7 @@ Keep cluster connection guides, backend notes and raw evidence there; publish
 only reviewed, sanitized documents under `docs/`. Run `make state-audit` in a fresh
 checkout to initialize an absent ledger and audit it. Initialization is keyed on
 the ledger files, not on the directory: `.workingdir` is routinely created first
-by another command (milestone, forge, docdistill, dedupe, hindsight), and such a
+by another command (milestone, forge, docdistill, dedupe), and such a
 directory is seeded with the five ledger files rather than left empty. A
 directory that already holds some of them is a *partial* ledger — a file was
 removed or corrupted — and is left exactly as it stands, so the audit and
@@ -105,8 +105,8 @@ and
 
 Bug mutations validate the entire `.workingdir/BUGS.md` before changing it. A
 malformed row, duplicate or noncanonical ID, invalid severity/status, unreadable
-file, symlink, or exceeded size limit returns an error. Audit, state sync and
-Hindsight ingestion propagate that error instead of reporting an empty ledger.
+file, symlink, or exceeded size limit returns an error. Audit and state sync
+propagate that error instead of reporting an empty ledger.
 
 The agent stop engine runs the same audit through `state.AuditWorkingDirContext`
 (`internal/state/audit.go`), the context-taking form that `AuditWorkingDir` wraps, so

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,51 @@ func TestDispatchCommand_HelpAndVersion(t *testing.T) {
 	// Negative: Unknown command
 	if err := dispatchCommand("unknown-cmd", []string{}); err == nil {
 		t.Fatal("expected error for unknown command")
+	}
+}
+
+// TestRemovedMemoryCommandsMatchUnknownCommand proves that each removed memory command ends like one that never existed.
+func TestRemovedMemoryCommandsMatchUnknownCommand(t *testing.T) {
+	unknownOut, unknownErr := captureStdout(t, func() error { return dispatchCommand("unknown-cmd", nil) })
+	if unknownErr == nil {
+		t.Fatal("unknown command unexpectedly succeeded")
+	}
+
+	for _, command := range []string{"sync", "distill", "recall", "audit"} {
+		t.Run("hindsight "+command, func(t *testing.T) {
+			assertRemovedHindsightCommand(t, command, unknownOut)
+		})
+	}
+
+	assertRemovedHarvestMemoryCommand(t)
+}
+
+// assertRemovedHindsightCommand runs one former hindsight command and compares its end with that of an unknown command.
+func assertRemovedHindsightCommand(t *testing.T, command, unknownOut string) {
+	t.Helper()
+	out, err := captureStdout(t, func() error { return dispatchCommand("hindsight", []string{command}) })
+	if err == nil || err.Error() != "unknown command: hindsight" || out != unknownOut {
+		t.Fatalf("removed command result = (%q, %v), want unknown-command output and diagnostic", out, err)
+	}
+	if got := commandExitCode(io.Discard, err); got != 1 {
+		t.Fatalf("removed command exit code = %d, want 1", got)
+	}
+}
+
+// assertRemovedHarvestMemoryCommand runs harvest memory and compares its end with that of an unknown harvest command.
+func assertRemovedHarvestMemoryCommand(t *testing.T) {
+	t.Helper()
+	unknownOut, unknownErr := captureStdout(t, func() error {
+		return dispatchCommand("harvest", []string{"not-a-subcommand"})
+	})
+	removedOut, removedErr := captureStdout(t, func() error {
+		return dispatchCommand("harvest", []string{"memory"})
+	})
+	if unknownErr == nil || removedErr == nil || removedErr.Error() != "unknown harvest subcommand: memory" || removedOut != unknownOut {
+		t.Fatalf("removed harvest command result = (%q, %v), want unknown-subcommand output and diagnostic", removedOut, removedErr)
+	}
+	if got := commandExitCode(io.Discard, removedErr); got != 1 {
+		t.Fatalf("removed harvest command exit code = %d, want 1", got)
 	}
 }
 
@@ -1357,9 +1403,6 @@ func TestDispatchCommand_HarvestSubcommandsAreInjectable(t *testing.T) {
 	}
 	if err := dispatchCommand("harvest", []string{"skills", "--gemini=" + tmpDir}); err != nil {
 		t.Fatalf("harvest skills failed: %v", err)
-	}
-	if err := dispatchCommand("harvest", []string{"memory", "--brain=" + tmpDir}); err != nil {
-		t.Fatalf("harvest memory failed: %v", err)
 	}
 	if err := dispatchCommand("harvest", []string{"ingest", "--bundle=" + tmpDir, "--skills-dir=" + tmpDir}); err == nil {
 		t.Fatal("expected ingest of a directory without a manifest to fail")

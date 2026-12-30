@@ -198,8 +198,6 @@ func (s *Server) registerStandardTools() error {
 		s.createHarvestWorkstationTool,
 		s.createPackageDocsTool,
 		s.createVersionAuditTool,
-		s.createMemoryRecallTool,
-		s.createHindsightOptimizeTool,
 		s.createTranscriptIngestTool,
 		s.createNotebookPrepareTool,
 		s.createPlanningValidateTool,

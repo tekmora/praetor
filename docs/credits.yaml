@@ -992,12 +992,10 @@ entries:
     license: "MIT"
     notice: "© 2025 Vectorize AI, Inc."
     use: >-
-      Memory server the `hindsight` commands and MCP tools read and write (`internal/hindsight`); interfig, above,
-      comes from the same repository
+      Hindsight coding-agent integration used by `clients bind-memory` (`internal/clientsetup/memory.go`); interfig,
+      above, comes from the same repository
     paths:
-      - "internal/hindsight/client.go"
-      - "cmd/standardsctl/hindsight.go"
-      - "cmd/standards-mcp/tools_hindsight.go"
+      - "internal/clientsetup/memory.go"
   - name: "LiteLLM"
     url: "https://github.com/BerriAI/litellm"
     section: "integrations"

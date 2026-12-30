@@ -29,7 +29,6 @@ var harvestSubcommands = map[string]func(context.Context, []string) error{
 	"drift":       runHarvestDrift,
 	"skills":      runHarvestSkills,
 	"fleet":       runHarvestFleet,
-	"memory":      runHarvestMemory,
 	"transcript":  runHarvestTranscript,
 	"onboard":     runHarvestOnboard,
 }
@@ -62,7 +61,6 @@ func printHarvestUsage() {
 	fmt.Println("  drift [--dir=path] [--path=prefix]... [--json] Compare same-path files across local repositories (read-only)")
 	fmt.Println("  skills [--gemini=path] [--dedupe] [--dry-run] Audit and deduplicate agent skills")
 	fmt.Println("  fleet                                       Display multi-org remote fleet topology")
-	fmt.Println("  memory [--brain=path]                       Extract agent memory insights from transcripts")
 	fmt.Println("  transcript --source=path --cache=dir       Ingest a bounded page of observed transcript events; emit JSON metadata and resume cursor")
 	fmt.Println("  onboard [--repo=path] [--dry-run]           Scaffold governance and harnesses into repos")
 }
@@ -278,41 +276,6 @@ func printHarvestFleet(ctx context.Context, rootDir string) error {
 	return nil
 }
 
-func runHarvestMemory(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("harvest memory", flag.ContinueOnError)
-	brainFlag := fs.String("brain", "", "Path to brain directory (default: every existing Antigravity brain under $HOME/.gemini)")
-	if _, err := parseInterspersed(fs, args); err != nil {
-		return err
-	}
-
-	brainDirs, err := resolveBrainRoots(*brainFlag)
-	if err != nil {
-		return fmt.Errorf("harvest memory: %w", err)
-	}
-	if len(brainDirs) > 1 {
-		fmt.Printf("Reading %d brain directories: %s\n", len(brainDirs), strings.Join(brainDirs, ", "))
-	}
-
-	insights := make([]harvester.MemoryInsight, 0)
-	for i := 0; i < len(brainDirs) && i < harvester.MaxBrainRoots; i++ {
-		found, extractErr := harvester.ExtractMemoryInsights(ctx, brainDirs[i])
-		if extractErr != nil {
-			return fmt.Errorf("failed extracting memory insights: %w", extractErr)
-		}
-		insights = append(insights, found...)
-	}
-
-	fmt.Printf("=== Agent Memory & Rule Mining (%d insights discovered) ===\n", len(insights))
-	for i, ins := range insights {
-		if i >= 20 {
-			fmt.Printf("... and %d more insights.\n", len(insights)-20)
-			break
-		}
-		fmt.Printf("  [%s] %s: %s\n", ins.Category, ins.Source, ins.Summary)
-	}
-	return nil
-}
-
 func runHarvestOnboard(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("harvest onboard", flag.ContinueOnError)
 	repoPath := fs.String("repo", "", "Target repository path to onboard")
@@ -446,7 +409,7 @@ func runHarvestBundle(ctx context.Context, args []string) error {
 }
 
 // printBundleCategories lists the bundle's category tally in sorted order, for the same
-// reason as the docs and hindsight reports: two harvests of one workstation must print the
+// reason as the docs report: two harvests of one workstation must print the
 // same lines in the same order.
 func printBundleCategories(categories map[string]int) {
 	fmt.Println("Categories:")

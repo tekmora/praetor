@@ -12,8 +12,7 @@
 //
 // A flavor (internal/flavor) is not a fifth answer. It names the stack within the archetype
 // decided here, and flavor.Resolve picks it only among the flavors implementing that archetype,
-// so adoption, flavor apply, the flavor audit and the Hindsight distiller agree with this package
-// and with each other.
+// so adoption, flavor apply and the flavor audit agree with this package and with each other.
 package classify
 
 import (

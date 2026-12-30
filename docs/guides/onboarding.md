@@ -200,9 +200,9 @@ a Go library.
 - The profile decides which flavors are candidates. A flavor names the stack within a profile, so
   `flavor.Resolve` (`internal/flavor/resolve.go`) first takes the profile `.standards.yaml` declares,
   else the one `internal/classify` reads from the markers, and then picks among the flavors
-  implementing it. `flavor audit`, `flavor apply`, `praetorctl adopt` and the Hindsight distiller
-  all resolve this way, so they name the same flavor for one checkout. Where the profile has no
-  flavors, they report not applicable (`internal/flavor/resolve_test.go`).
+  implementing it. `flavor audit`, `flavor apply` and `praetorctl adopt` all resolve this way, so
+  they name the same flavor for one checkout. Where the profile has no flavors, they report not
+  applicable (`internal/flavor/resolve_test.go`).
 - `python-ml` requires a declared machine-learning dependency. It previously fired on any
   `pyproject.toml`, so every Python repository was reported as a PyTorch pipeline and then audited
   against ML tooling it had no reason to install.
@@ -272,8 +272,7 @@ a Go library.
       path: web
   ```
 
-  `flavor apply`, `adopt` and the Hindsight distiller read the same pin through the same resolver,
-  so they act on the flavor the audit measures. A scaffold writes one flavor at the repository
+  `flavor apply` and `adopt` read the same pin through the same resolver, so they act on the flavor the audit measures. A scaffold writes one flavor at the repository
   root: with a root pin it scaffolds that flavor. A directory-scoped or a second pin gets no
   scaffold: `flavor apply` refuses (`flavor.ErrPinNotScaffoldable`) and `adopt` skips the flavor
   step with that reason and no `--flavor` suggestion. For such pins, keep the repository-level files (`.github/`, `.vscode/`, `.paperclip/`,
