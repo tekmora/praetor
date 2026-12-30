@@ -48,7 +48,7 @@ func TestStopReviewCacheKeyAndTTL(t *testing.T) {
 	} {
 		cache.Verdict.Outcome = scenario.outcome
 		writeStopReviewCache(t, path, cache)
-		if _, hit := loadStopReviewCache(t.Context(), path, scenario.repo, scenario.head, scenario.when); hit != scenario.hit {
+		if _, hit := loadStopReviewCache(t.Context(), path, scenario.repo, cache.Account, scenario.head, scenario.when); hit != scenario.hit {
 			t.Fatalf("cache scenario=%+v hit=%t", scenario, hit)
 		}
 	}
@@ -63,6 +63,15 @@ func TestStopReviewCacheKeyAndTTL(t *testing.T) {
 
 // writeStopReviewCache serializes and atomically writes a test stopReviewCache entry to disk.
 func writeStopReviewCache(t *testing.T, path string, cache stopReviewCache) {
+	t.Helper()
+	if cache.Account == "" {
+		cache.Account = fixtureStopReviewAccount
+	}
+	writeStopReviewRecord(t, path, cache)
+}
+
+// writeStopReviewRecord stores a complete verdict with the account as given, also with none.
+func writeStopReviewRecord(t *testing.T, path string, cache stopReviewCache) {
 	t.Helper()
 	cache.Complete = true
 	data, err := json.Marshal(cache)

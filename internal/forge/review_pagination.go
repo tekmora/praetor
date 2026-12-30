@@ -39,18 +39,23 @@ func reviewPageArgs(request reviewReadRequest, kind, cursor string) []string {
 	return args
 }
 
-// completeReviewPages collects each connection independently before decoding any snapshot.
-func (r GHReviewReader) completeReviewPages(ctx context.Context, request reviewReadRequest, pull *reviewPullRaw) error {
-	fetch := func(ctx context.Context, kind, cursor string) (*reviewPullRaw, error) {
+// furtherPages reads one more page of a pull request and refuses it when the state or the head moved since the first page.
+func (r GHReviewReader) furtherPages(request reviewReadRequest, state, head string) reviewPageReader {
+	return func(ctx context.Context, kind, cursor string) (*reviewPullRaw, error) {
 		next, err := r.reviewPage(ctx, request, kind, cursor)
 		if err != nil {
 			return nil, err
 		}
-		if next.State != pull.State || next.HeadRefOID != pull.HeadRefOID {
+		if next.State != state || next.HeadRefOID != head {
 			return nil, errors.New("review pull request changed during pagination")
 		}
 		return next, nil
 	}
+}
+
+// completeReviewPages collects each connection independently before decoding any snapshot.
+func (r GHReviewReader) completeReviewPages(ctx context.Context, request reviewReadRequest, pull *reviewPullRaw) error {
+	fetch := r.furtherPages(request, pull.State, pull.HeadRefOID)
 	var err error
 	pull.ReviewThreads, err = paginateReviewConnection(ctx, pull.ReviewThreads, "threads", fetch,
 		func(p *reviewPullRaw) reviewConnection[reviewThreadRaw] { return p.ReviewThreads })
@@ -84,46 +89,38 @@ func reviewCheckConnection(pull *reviewPullRaw) reviewConnection[reviewCheckRaw]
 	return pull.Commits.Nodes[0].Commit.StatusCheckRollup.Contexts
 }
 
-// paginateReviewConnection follows at most ten pages, rejecting cursor cycles and partial results.
+// paginateReviewConnection follows at most ten pages, rejecting cursor cycles and partial results. Beside an error the
+// connection holds the nodes of every page that was read and no page information, so no caller can take it for complete.
 func paginateReviewConnection[T any](ctx context.Context, current reviewConnection[T], kind string,
 	fetch reviewPageReader, selectConnection func(*reviewPullRaw) reviewConnection[T],
 ) (reviewConnection[T], error) {
 	nodes := make([]T, 0, len(current.Nodes))
 	seen := make(map[string]bool, maxReviewPages)
 	for page := 0; page < maxReviewPages; page++ {
-		if err := ctx.Err(); err != nil {
-			return reviewConnection[T]{}, fmt.Errorf("review pagination cancelled: %w", err)
+		if err := validateReviewConnection(current, reviewPageSize); err != nil {
+			return reviewConnection[T]{Nodes: nodes}, err
 		}
-		cursor, err := reviewPageCursor(current, seen)
-		if err != nil {
-			return reviewConnection[T]{}, err
+		nodes = append(nodes, current.Nodes...)
+		cursor := current.PageInfo.EndCursor
+		if seen[cursor] || current.PageInfo.HasNextPage && cursor == "" {
+			return reviewConnection[T]{Nodes: nodes}, errors.New("missing or repeated connection cursor")
 		}
 		seen[cursor] = true
-		nodes = append(nodes, current.Nodes...)
 		if !current.PageInfo.HasNextPage {
 			current.Nodes = nodes
 			return current, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return reviewConnection[T]{Nodes: nodes}, fmt.Errorf("review pagination cancelled: %w", err)
 		}
 		if page == maxReviewPages-1 {
 			break
 		}
 		next, err := fetch(ctx, kind, cursor)
 		if err != nil {
-			return reviewConnection[T]{}, fmt.Errorf("next review page: %w", err)
+			return reviewConnection[T]{Nodes: nodes}, fmt.Errorf("next review page: %w", err)
 		}
 		current = selectConnection(next)
 	}
-	return reviewConnection[T]{}, errors.New("connection exceeds page bound; refusing incomplete read")
-}
-
-// reviewPageCursor validates one page and refuses missing or previously consumed continuation cursors.
-func reviewPageCursor[T any](page reviewConnection[T], seen map[string]bool) (string, error) {
-	if err := validateReviewConnection(page, reviewPageSize); err != nil {
-		return "", err
-	}
-	cursor := page.PageInfo.EndCursor
-	if seen[cursor] || page.PageInfo.HasNextPage && cursor == "" {
-		return "", errors.New("missing or repeated connection cursor")
-	}
-	return cursor, nil
+	return reviewConnection[T]{Nodes: nodes}, errors.New("connection exceeds page bound; refusing incomplete read")
 }

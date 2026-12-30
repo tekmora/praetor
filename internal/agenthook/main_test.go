@@ -5,6 +5,7 @@
 package agenthook
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,15 @@ func TestMain(m *testing.M) {
 		os.Exit(2)
 	}
 	testConfigRoot = root
+	// gh's account decides whether a stored review verdict counts, so no test may see the one of the host. The tests run as
+	// fixtureStopReviewAccount.
+	gh := filepath.Join(root, "gh")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a folder needs the owner search bit; 0o700 is least privilege
+	if err := errors.Join(os.Setenv("GH_CONFIG_DIR", gh), os.Unsetenv("GH_TOKEN"), os.Unsetenv("GITHUB_TOKEN"), os.MkdirAll(gh, 0o700),
+		os.WriteFile(filepath.Join(gh, "hosts.yml"), []byte("github.com:\n    user: fixture\n"), 0o600)); err != nil {
+		fmt.Fprintf(os.Stderr, "isolate gh account: %v\n", err)
+		os.Exit(2)
+	}
 
 	code := m.Run()
 	cleanup()

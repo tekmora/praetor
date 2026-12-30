@@ -24,6 +24,7 @@ const stopReviewForeignInstruction = "not blocking: this checkout has no such he
 // The zero value and an unreadable branch list own every pull request, so the denial stays.
 type stopReviewOwner struct {
 	repository string
+	account    string // whose pull requests gh lists (readStopReviewAccount)
 	head       string // commit the checkout is at, which a detached HEAD names without a branch
 	branches   map[string]bool
 	err        error

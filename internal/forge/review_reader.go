@@ -38,13 +38,15 @@ type ReviewSnapshot struct {
 	HeadRefOID       string
 	HeadRefName      string // Empty when the forge did not name the head branch.
 	Threads          []ReviewThread
+	Partial          bool // Threads holds the pages that were read; the pull request was not read to its end.
 	Reviews          []PullRequestReview
 	ChecksTerminal   bool
 	ChecksConclusion string
 }
 
 // ReviewReader is shared by the background wait and stop evaluator.
-// ReadBatch returns complete thread snapshots by number; absent entries are unread.
+// ReadBatch returns complete thread snapshots by number; absent entries are unread. A Partial entry comes only beside an
+// error: its pull request is unread too, and its threads are what was seen before the read failed.
 type ReviewReader interface {
 	OwnOpen(context.Context, string) ([]int, error)
 	ReadBatch(context.Context, string, []int) (map[int]ReviewSnapshot, error)

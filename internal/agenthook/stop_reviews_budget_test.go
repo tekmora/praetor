@@ -242,7 +242,7 @@ func TestStopReviewLongFailureNotice(t *testing.T) {
 	path := filepath.Join(root, "praetor-stop-reviews.json")
 	writeStopReviewCache(t, path, stopReviewCache{Repository: "example/widget", Head: "fixture-head",
 		CheckedAt: now.Add(-5 * time.Minute), Verdict: Verdict{Outcome: Allow}})
-	verdict := stopReviewFallback(t.Context(), path, stopReviewOwner{repository: "example/widget", head: "fixture-head"}, now, Verdict{Outcome: Deny}, errors.New(strings.Repeat("planted ", 2000)))
+	verdict := stopReviewFallback(t.Context(), path, stopReviewOwner{repository: "example/widget", account: fixtureStopReviewAccount, head: "fixture-head"}, now, Verdict{Outcome: Deny}, errors.New(strings.Repeat("planted ", 2000)))
 	for _, client := range []string{"claude", "codex", "gemini", "agy"} {
 		dialect, ok := DialectFor(client)
 		if !ok {
@@ -314,7 +314,7 @@ func TestStopReviewOlderObservationCannotOverwrite(t *testing.T) {
 	root, reader, now := installBudgetStopReviews(t, 1, 0)
 	stopReviewNow = func() time.Time { return now }
 	path := filepath.Join(root, "praetor-stop-reviews.json")
-	newer := stopReviewCache{Repository: "example/widget", Head: "fixture-head", CheckedAt: now.Add(time.Minute), Verdict: Verdict{Outcome: Deny}}
+	newer := stopReviewCache{Repository: "example/widget", Account: fixtureStopReviewAccount, Head: "fixture-head", CheckedAt: now.Add(time.Minute), Verdict: Verdict{Outcome: Deny}}
 	reader.onRead = func() {
 		reader.onRead = nil
 		now = now.Add(time.Minute)
@@ -348,7 +348,7 @@ func TestStopReviewCanceledCacheRead(t *testing.T) {
 func TestStopReviewLegacyIncompleteDeny(t *testing.T) {
 	root, reader, now := installBudgetStopReviews(t, 1, 0)
 	reader.fail = 1
-	cache := stopReviewCache{Repository: "example/widget", Head: "fixture-head", CheckedAt: now.Add(-5 * time.Minute), Verdict: Verdict{Outcome: Deny, Reason: "Own pull request review state not read for #99 within the stop budget"}}
+	cache := stopReviewCache{Repository: "example/widget", Account: fixtureStopReviewAccount, Head: "fixture-head", CheckedAt: now.Add(-5 * time.Minute), Verdict: Verdict{Outcome: Deny, Reason: "Own pull request review state not read for #99 within the stop budget"}}
 	data, err := json.Marshal(cache)
 	if err != nil {
 		t.Fatal(err)
