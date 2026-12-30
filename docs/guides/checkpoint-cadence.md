@@ -106,11 +106,14 @@ dir>/praetor-checkpoint/sessions/<sha256(session_id)[:16]>.json`, recording work
 whose resolved paths are named as whole paths or entered via `EnterWorktree`. On
 `Stop` and `AfterAgent`, both paths pass `PRAETOR_CHECKPOINT_SESSION` so only
 worktrees owned by the stopping session are judged. A gate scratch worktree at
-`<linked checkout>/.standards/worktrees/gate-<pid>-<n>` is skipped only while
-`/proc/<pid>/cmdline` identifies a live `praetorctl gate` process. This applies
+`<linked checkout>/.standards/worktrees/gate-<pid>-<time>` is skipped only while
+the command line of that PID, read from `/proc/<pid>/cmdline` or from Windows itself,
+identifies a live `praetorctl gate` or `standardsctl gate` process that started before
+`<time>`, when the worktree was made. This applies
 beneath every linked checkout of the same repository. A dead, reused, or unreadable
 PID keeps the scratch worktree due with a named owner-PID reason, even outside the
-session record. Systems without `/proc` retain those worktrees. Session records are
+session record. A system with neither source, such as macOS, retains those worktrees.
+Session records are
 bounded and atomically replaced; raw session IDs are never stored. A session with an
 ID and no record owns no other worktree, as long as records can be written: the evaluator
 tries that with a `probe-` file, which it removes and never reads. A list that is there is

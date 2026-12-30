@@ -519,7 +519,8 @@ class LintCase(unittest.TestCase):
                 output += step_output
             if name in LISTING_LINTS and output.strip():
                 code = code or 1
-            return code, output
+            # The Go tools name files with the platform's separator.
+            return code, output.replace(os.sep, "/") if name in GO_LINTS else output
 
     def assertLintPasses(self, name, files, **options):
         code, output = self.lint(name, files, **options)

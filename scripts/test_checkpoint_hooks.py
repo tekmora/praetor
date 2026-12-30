@@ -1256,14 +1256,27 @@ class NativeLefthook(unittest.TestCase):
         self.assertIn("gate owner pid 2147483647 is not a live praetorctl gate run", result.stderr)
         self.assertIn(str((other / ".standards/worktrees").resolve()), result.stderr)  # resolved, as above
 
-    @unittest.skipUnless(Path("/proc/self/cmdline").is_file(), "live gate identity requires Linux /proc")
+    @unittest.skipUnless(os.name == "nt" or Path("/proc/self/cmdline").is_file(), "live gate identity requires /proc or Windows")
     def test_live_gate_worktrees_skip_here_and_under_other_linked_checkout(self):
         """A live gate can own scratch worktrees under either linked checkout."""
-        scratch = self.root / ".workingdir/gate-process"
+        self.assert_live_gate_skipped("praetorctl")
+
+    @unittest.skipUnless(os.name == "nt" or Path("/proc/self/cmdline").is_file(), "live gate identity requires /proc or Windows")
+    def test_live_gate_started_from_source_is_skipped(self):
+        """`go run ./cmd/standardsctl gate run` owns its scratch worktrees as well (#2170)."""
+        self.assert_live_gate_skipped("standardsctl")
+
+    def assert_live_gate_skipped(self, name):
+        """Run a process named as a gate and require a stop that ignores its dirty worktrees."""
+        scratch = self.root / f".workingdir/gate-process-{name}"
         scratch.mkdir(parents=True)
-        executable = scratch / "praetorctl"
+        options = {"cwd": scratch, "timeout": 70, "check": False}
         # A relocated Python binary can lose the path to its standard library.
-        executable.symlink_to(sys.executable)
+        if os.name == "nt":  # a symlink needs a privilege; the command line names the program
+            executable, options["executable"] = scratch / f"{name}.exe", sys.executable
+        else:
+            executable = scratch / name
+            executable.symlink_to(sys.executable)
         (scratch / "gate").write_text(
             "import os, time\nfrom pathlib import Path\n"
             "Path('pid.tmp').write_text(str(os.getpid()))\n"
@@ -1273,7 +1286,7 @@ class NativeLefthook(unittest.TestCase):
             "    time.sleep(0.05)\n")
         results = []
         runner = threading.Thread(target=lambda: results.append(run_child(
-            [str(executable), "gate"], cwd=scratch, timeout=70, check=False)))
+            [str(executable), "gate"], **options)))
         runner.start()
         try:
             for _ in range(200):
@@ -1281,9 +1294,9 @@ class NativeLefthook(unittest.TestCase):
                     break
                 time.sleep(0.01)
             pid = int((scratch / "pid").read_text())
-            other = self.linked_worktree(self.root / ".claude/worktrees/other", "checkpoint/other")
+            other = self.linked_worktree(self.root / f".claude/worktrees/{name}", f"checkpoint/{name}")
             for index, parent in enumerate((self.root, other)):
-                gate = self.linked_worktree(parent / f".standards/worktrees/gate-{pid}-1", f"checkpoint/live-{index}")
+                gate = self.linked_worktree(parent / f".standards/worktrees/gate-{pid}-{time.time_ns()}", f"checkpoint/live-{name}-{index}")
                 (gate / "README.md").write_text("live gate dirty\n")
             result = self.engine_checkpoint("stop", "live-session")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
