@@ -95,19 +95,15 @@ def fixture_checks(client, root):
 
 
 def failure_checks(client, root):
+    """Refusals the server owes: an unknown tool and a lock that is no JSON."""
     unknown = client.call("dev_mcp_nonexistent_tool", {})
     require("error" in unknown, "unknown tool returned a success envelope")
-    memory = root / ".workingdir/memory/distilled.json"
-    memory.parent.mkdir(parents=True)
-    memory.write_text("{invalid json\n")
-    result = tool_text(client.call("standards_memory_recall", {"query": "fixture"}), error=True)
-    require("memory recall failed" in result, "malformed cache did not reach strict recall")
     (root / ".standards.yaml").write_text(
         'version: 1\nrepository:\n  owner: fixture\n  name: repo\nprofiles: [framework]\n')
     (root / ".standards.lock").write_text("{invalid json\n")
     result = tool_text(client.call("standards_audit", {}), error=True)
     require("lock" in result.lower(), "malformed lock was not the audit failure")
-    return ["unknown tool rejected", "corrupt cache rejected", "malformed lock rejected"]
+    return ["unknown tool rejected", "malformed lock rejected"]
 
 
 def client_capability_checks(client):
@@ -560,6 +556,7 @@ def audit_checks(client, root):
 
 
 def probe(binary, root, metadata):
+    """Run every check against one started server and return what passed."""
     from dev_mcp import check_identity, server_command
     with RPCClient(server_command(binary, root)) as client:
         check_identity(client, metadata)
@@ -569,7 +566,7 @@ def probe(binary, root, metadata):
         require(0 < len(tools) <= 100, "empty or oversized tool inventory")
         names = [tool["name"] for tool in tools]
         required = {"standards_inspect_symbols", "standards_compile_context",
-                    "standards_memory_recall", "standards_audit", "standards_transcript_ingest",
+                    "standards_audit", "standards_transcript_ingest",
                     "standards_context_analyze", "standards_dogfood_suite", "standards_dogfood_schedule_status",
                     "standards_dogfood_repair_status", "standards_wishes_status",
                     "standards_wishes_update", "standards_client_capabilities",

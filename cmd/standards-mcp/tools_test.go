@@ -12,7 +12,6 @@ import (
 	"github.com/cordanaLLM/praetor/internal/adopt"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/docdistill"
-	"github.com/cordanaLLM/praetor/internal/hindsight"
 )
 
 // ---- compile_context -------------------------------------------------------------------------
@@ -113,45 +112,6 @@ func TestServer_CompileContextCavemanLint(t *testing.T) {
 	expectError(t, "prose audit", callTool(t, srv, "standards_audit", nil), "fails the caveman lint")
 }
 
-// TestServer_HindsightRejectsEscapingCacheSymlinks refuses file and directory escapes.
-func TestServer_HindsightRejectsEscapingCacheSymlinks(t *testing.T) {
-	for _, directory := range []bool{false, true} {
-		t.Run(fmt.Sprintf("directory=%t", directory), func(t *testing.T) {
-			checkEscapingCacheSymlink(t, directory)
-		})
-	}
-}
-
-// checkEscapingCacheSymlink preserves the outside marker when either cache path escapes.
-func checkEscapingCacheSymlink(t *testing.T, directory bool) {
-	t.Helper()
-	srv, root := newFixtureServer(t)
-	outside := t.TempDir()
-	marker := filepath.Join(outside, "distilled.json")
-	if err := os.WriteFile(marker, []byte("protected\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	link, target := filepath.Join(root, hindsight.MemoryFileRel), marker
-	if directory {
-		link, target = filepath.Join(root, hindsight.MemoryDirRel), outside
-	}
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
-	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	res := callTool(t, srv, "standards_hindsight_optimize", nil)
-	expectError(t, "escaping cache", res, "outside the server root")
-	got, err := os.ReadFile(marker)
-	if err != nil || string(got) != "protected\n" {
-		t.Fatalf("outside cache changed: %q %v", got, err)
-	}
-	recall := callTool(t, srv, "standards_memory_recall", map[string]any{"query": "protected"})
-	expectError(t, "escaping recall", recall, "outside the server root")
-}
-
 func TestServer_InspectionRejectsEscapingChildrenAndOverflow(t *testing.T) {
 	srv, root := newFixtureServer(t)
 	outside := filepath.Join(t.TempDir(), "outside.go")
@@ -223,24 +183,6 @@ func TestFormatAdoptionBaselineStatesAndDryRunLabels(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestServer_MemoryRecallRejectsCorruptCache(t *testing.T) {
-	srv, root := newFixtureServer(t)
-	empty := callTool(t, srv, "standards_memory_recall", map[string]any{"query": "cache"})
-	expectText(t, "missing cache", empty, "No local memory facts")
-	writeFixtureFile(t, root, hindsight.MemoryFileRel, "{invalid json\n")
-	corrupt := callTool(t, srv, "standards_memory_recall", map[string]any{"query": "cache"})
-	expectError(t, "corrupt cache", corrupt, "memory recall failed")
-	if err := os.Remove(filepath.Join(root, hindsight.MemoryFileRel)); err != nil {
-		t.Fatal(err)
-	}
-	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directories need owner traversal.
-	if err := os.Mkdir(filepath.Join(root, hindsight.MemoryFileRel), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	directory := callTool(t, srv, "standards_memory_recall", map[string]any{"query": "cache"})
-	expectError(t, "directory cache", directory, "memory recall failed")
 }
 
 func TestServer_Negative_CompileContext(t *testing.T) {
@@ -519,54 +461,6 @@ func TestServer_VersionAudit(t *testing.T) {
 	expectError(t, "version audit typed", typed, "prerelease must be a boolean")
 	outside := callTool(t, empty, "standards_version_audit", map[string]any{"path": t.TempDir()})
 	expectError(t, "version audit outside", outside, "outside the server root")
-}
-
-// ---- memory_recall and hindsight_optimize --------------------------------------------------------
-
-func TestServer_MemoryRecallAndHindsightOptimize(t *testing.T) {
-	srv, root := newFixtureServer(t)
-
-	none := callTool(t, srv, "standards_memory_recall", map[string]any{"query": "yaml"})
-	expectText(t, "recall empty cache", none, "No local memory facts match 'yaml'")
-
-	facts := []hindsight.MemoryFact{{ID: "f1", Category: hindsight.CategoryDependencyDoc, Subject: "gopkg.in/yaml.v3", Statement: "yaml.v3 decodes YAML.", Evidence: "catalog", Tags: []string{"yaml"}}}
-	if err := hindsight.SaveLocalCache(root, facts); err != nil {
-		t.Fatal(err)
-	}
-	hit := callTool(t, srv, "standards_memory_recall", map[string]any{"query": "yaml", "category": "dependency_doc"})
-	expectText(t, "recall hit", hit, "gopkg.in/yaml.v3")
-
-	missing := callTool(t, srv, "standards_memory_recall", nil)
-	expectError(t, "recall missing query", missing, "query argument required")
-	typed := callTool(t, srv, "standards_memory_recall", map[string]any{"query": 3})
-	expectError(t, "recall typed query", typed, "query must be a string")
-
-	optimized := callTool(t, srv, "standards_hindsight_optimize", nil)
-	expectText(t, "optimize", optimized, "Successfully distilled")
-	if _, err := os.Stat(filepath.Join(root, hindsight.MemoryFileRel)); err != nil {
-		t.Errorf("distilled cache not written: %v", err)
-	}
-	outside := callTool(t, srv, "standards_hindsight_optimize", map[string]any{"path": t.TempDir()})
-	expectError(t, "optimize outside", outside, "outside the server root")
-}
-
-// A malformed doc catalog must surface as a named warning in a partial report, not as a
-// clean success that silently lacks the package-doc facts.
-func TestServer_HindsightOptimizeNamesFailedSources(t *testing.T) {
-	srv, root := newFixtureServer(t)
-	clean := callTool(t, srv, "standards_hindsight_optimize", nil)
-	if strings.Contains(clean.Content[0].Text, "Warning:") {
-		t.Errorf("clean fixture reported warnings:\n%s", clean.Content[0].Text)
-	}
-
-	writeFixtureFile(t, root, ".workingdir/docs/catalog.json", "{not json")
-	partial := callTool(t, srv, "standards_hindsight_optimize", nil)
-	expectText(t, "partial optimize", partial, "Partially distilled")
-	expectText(t, "partial optimize", partial, "failed fact sources: 1")
-	expectText(t, "partial optimize", partial, "Warning: distill workspace package docs: load package doc catalog")
-	if strings.Contains(partial.Content[0].Text, "Successfully distilled") {
-		t.Errorf("partial report claimed success:\n%s", partial.Content[0].Text)
-	}
 }
 
 func TestServer_AdoptionStepErrorRetainsIncompleteReport(t *testing.T) {

@@ -400,8 +400,8 @@ type Manifest struct {
 	Profiles   []string           `yaml:"profiles"`
 	Facets     []string           `yaml:"facets"`
 	// Flavors pins the flavor each component is audited against, replacing detection for
-	// every command that resolves a flavor (`flavor audit`, `flavor apply`, `gate run`, adoption,
-	// the Hindsight distiller and the pre-push hook) and winning over the not-applicable skip
+	// every command that resolves a flavor (`flavor audit`, `flavor apply`, `gate run`, adoption
+	// and the pre-push hook) and winning over the not-applicable skip
 	// (FlavorPin, #1103, #1111).
 	Flavors   []FlavorPin `yaml:"flavors,omitempty"`
 	Overrides Overrides   `yaml:"overrides,omitempty"`

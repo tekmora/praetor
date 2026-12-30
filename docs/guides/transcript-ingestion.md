@@ -48,9 +48,9 @@ temporary fixtures.
 Codex/Pi/Copilot JSONL,
 OpenCode and other live SQLite stores, protobuf histories, global rules and
 skills need their own format adapters and consistent snapshots. They are tracked
-in the workstation replay work. Existing `harvest memory` and
-`standards_memory_recall` retain their separate contracts; this cache is not
-silently promoted into either verified-fact store.
+in the workstation replay work. Transcript ingestion remains separate from the
+memory of the Hindsight plugin, which reads the sessions itself; this cache is not
+silently promoted into that memory.
 
 ## Claude Code session JSONL
 

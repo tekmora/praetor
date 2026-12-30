@@ -92,11 +92,9 @@ are not relocations: both add a directory after the global root, which stays loa
 
 Antigravity keeps a brain directory per product under `$HOME/.gemini`:
 `antigravity/brain`, `antigravity-ide/brain` and `antigravity-cli/brain`.
-`harvest bundle` and `harvest memory` used to read one directory each, and not the
-same one. Both now read every directory that exists, in that order, and report when
+`harvest bundle` reads every directory that exists, in that order, and reports when
 more than one exists. When two directories hold the same conversation, the first
-wins and the bundle report records the skip. `harvest memory --brain=<dir>` still
-reads exactly that directory.
+wins and the bundle report records the skip.
 
 `harvest bundle --home=<dir>` describes a foreign home, so the `APPDATA`,
 `LOCALAPPDATA` and `XDG_CONFIG_HOME` of the running process are not applied to it.

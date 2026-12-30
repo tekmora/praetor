@@ -11,6 +11,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/config"
 )
 
+// TestMCPRuntimeDescriptionsMatchSourceCensus holds the served tool descriptions against those the source names.
 func TestMCPRuntimeDescriptionsMatchSourceCensus(t *testing.T) {
 	root := sourceCheckoutRoot(t)
 	input := config.RegisterSourceInput{Path: "cmd/standards-mcp", Surface: config.SurfaceMCP,
@@ -34,11 +35,12 @@ func TestMCPRuntimeDescriptionsMatchSourceCensus(t *testing.T) {
 			got[property.Description]++
 		}
 	}
-	if len(result.Sources) != 117 || !equalTextCensus(want, got) {
+	if len(result.Sources) != 111 || !equalTextCensus(want, got) {
 		t.Fatalf("runtime description census differs: extracted=%d runtime=%d", len(result.Sources), censusSize(got))
 	}
 }
 
+// TestMCPRuntimeOutputsHaveNoUnclassifiedCallsites fails on a tool output whose text no class covers.
 func TestMCPRuntimeOutputsHaveNoUnclassifiedCallsites(t *testing.T) {
 	root := sourceCheckoutRoot(t)
 	callsites, inventory, err := independentMCPOutputCallsites(t.Context(), root)
@@ -49,10 +51,10 @@ func TestMCPRuntimeOutputsHaveNoUnclassifiedCallsites(t *testing.T) {
 	for _, callsite := range callsites {
 		kinds[callsite.kind]++
 	}
-	wantKinds := map[string]int{"builder-append": 1, "builder-external": 12, "builder-template": 50,
-		"classified-result": 81, "governed-result": 17, "http-error": 14, "result": 42,
+	wantKinds := map[string]int{"builder-append": 1, "builder-external": 12, "builder-template": 43,
+		"classified-result": 75, "governed-result": 15, "http-error": 14, "result": 35,
 		"template": 1, "wire-format": 4}
-	if len(callsites) != 222 || !equalTextCensus(kinds, wantKinds) {
+	if len(callsites) != 200 || !equalTextCensus(kinds, wantKinds) {
 		t.Fatalf("independent MCP output inventory drift: records=%d kinds=%v", len(callsites), kinds)
 	}
 	productionKinds, productionCount := productionOutputCensus(t, root)

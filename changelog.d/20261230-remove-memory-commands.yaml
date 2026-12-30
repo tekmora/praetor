@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: removed
+title: '`praetorctl hindsight` with sync, distill, recall and audit, `praetorctl harvest memory` and the tools `standards_memory_recall` and `standards_hindsight_optimize` are gone; the Hindsight plugin of the coding clients keeps the memory, and `docs/guides/development-mcp.md` names what takes the place of each'
+breaking: true

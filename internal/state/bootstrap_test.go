@@ -208,9 +208,10 @@ func watchLedgerSizes(working string, sizes map[string]int64, stop <-chan struct
 	return ""
 }
 
+// TestBootstrapSeedsADirectoryAnotherWriterCreated covers a .workingdir that another command made before the ledger.
 func TestBootstrapSeedsADirectoryAnotherWriterCreated(t *testing.T) {
 	dir := t.TempDir()
-	// milestone, forge, docdistill, dedupe and hindsight all create .workingdir
+	// milestone, forge, docdistill and dedupe all create .workingdir
 	// before any state command runs; the ledger must still be initialized.
 	if err := os.Mkdir(filepath.Join(dir, WorkingDirName), 0700); err != nil {
 		t.Fatal(err)

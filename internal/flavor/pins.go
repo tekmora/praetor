@@ -44,8 +44,8 @@ type Target struct {
 }
 
 // ResolveTargets names the flavors a repository is audited and scaffolded against, once, for
-// every caller: `flavor audit`, `flavor apply`, adoption, `gate run`, the pre-push hook that
-// runs the audit and the Hindsight distiller.
+// every caller: `flavor audit`, `flavor apply`, adoption, `gate run` and the pre-push hook that
+// runs the audit.
 //
 // A repository pinning flavors in .standards.yaml (config.FlavorPin) gets exactly those, each
 // with its directory; an unknown flavor name or a missing directory is refused, never skipped.

@@ -1009,30 +1009,26 @@ Before this rule the tool ranged the catalog map, so two calls against one cache
 return different versions and a suffix match could win over an exact one
 (`internal/docdistill/catalog_lookup_test.go` pins all three points).
 
-The fact tallies printed by `standards_hindsight_optimize` and by `praetorctl hindsight
-distill|audit` are sorted by category for the same reason: two runs over an unchanged
-repository produce identical output, so a diff between them shows a real change.
+## Memory lives in the Hindsight plugin
 
-## Hindsight distillation names the sources it could not read
+Praetor had a memory of its own beside the [Hindsight](https://github.com/vectorize-io/hindsight) plugin of the
+coding clients. Two stores of one kind drift apart, so its commands and tools are gone. What takes the place of each
+one, where something has to:
 
-`standards_hindsight_optimize` and `praetorctl hindsight distill` harvest facts from four
-sources (`workspaceSources`, `internal/hindsight/distiller.go`):
-
-| Source | On failure |
+<!-- praetor:docs-references:off removed commands named for the migration -->
+| Removed | Use instead |
 | --- | --- |
-| bug ledger (`.workingdir/BUGS.md`) | required: the run fails and the cache is not written |
-| flavor (`flavor.Resolve`) | optional: recorded as a warning |
-| dedupe scan | optional: recorded as a warning |
-| package docs (`.workingdir/docs/catalog.json`) | optional: recorded as a warning |
+| `praetorctl hindsight sync` | nothing: the plugin stores each session itself, and `hindsight_ingest_document` adds a text under a title |
+| `praetorctl hindsight distill`, `standards_hindsight_optimize` | the pages the plugin keeps: `hindsight_list_pages`, `hindsight_read_page` |
+| `praetorctl hindsight recall`, `standards_memory_recall` | `hindsight_search_pages`, or `hindsight_reflect` for an answer in words |
+| `praetorctl hindsight audit` | `hindsight_sync_status` and `hindsight_diagnose` |
+| `praetorctl harvest memory` | nothing: `praetorctl harvest bundle` still collects the brain folders |
+<!-- praetor:docs-references:on -->
 
-Each optional failure lands in `DistillationReport.Warnings` with the source name, and the
-remaining sources still run. The MCP tool then heads its result `Partially distilled` instead
-of `Successfully distilled`, and both surfaces print one `Warning:` line per failed source.
-When sources failed and nothing was harvested, the run is an error, so an empty result never
-replaces a populated `.workingdir/memory/distilled.json`.
-
-Tests: `internal/hindsight/distiller_warnings_test.go`, `TestServer_HindsightOptimizeNamesFailedSources`
-(`cmd/standards-mcp/tools_test.go`) and `cmd/standardsctl/hindsight_cli_test.go`.
+`praetorctl clients bind-memory` stays. It writes the plugin's `mapPathToBank`, so every worktree of a repository
+uses one bank ([client connections](client-connections.md)). Praetor reads and writes
+`.workingdir/memory/distilled.json` no longer. Its facts came from the bug ledger, the flavor, the duplicate scan
+and the package docs, which are all still there; delete the file when you like.
 
 ## Issue claim tools write to the forge
 

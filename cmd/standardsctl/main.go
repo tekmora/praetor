@@ -100,7 +100,6 @@ func printCoreCommands() {
 	fmt.Println("  flavors            Plan or sync moving version flavor tags (bleeding, latest, lts)")
 	fmt.Print("  docs               Harvest, compress, and audit package documentation sheets\n" +
 		"  docstrings         Check diff-scoped docstring coverage against .coderabbit.yaml\n")
-	fmt.Println("  hindsight          Manage local zero-token memory cache and sync with Hindsight server")
 	fmt.Println("  state              Manage .workingdir/ session state, bugs ledger, and questions")
 	fmt.Println("  exceptions         List declared exceptions or migrate legacy category metadata")
 	fmt.Println("  linters            Manage generated .golangci.yml exclusion rules (strip-config, generate)")
@@ -266,7 +265,6 @@ func coreCommandTable() map[string]commandFunc {
 		"flavors":                  runFlavors,
 		"docs":                     runDocs,
 		"docstrings":               runDocstrings,
-		"hindsight":                runHindsight,
 		"state":                    runState,
 		"exceptions":               runExceptions,
 		"linters":                  runLinters,

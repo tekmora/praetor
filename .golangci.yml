@@ -280,11 +280,6 @@ linters:
           - gocyclo
         text: func `TestPlanningMCPValidatePrepareParityAndReadback`
       # baseline #1030
-      - path: ^cmd/standards-mcp/tools_test\.go$
-        linters:
-          - gocognit
-        text: func `TestServer_HindsightRejectsEscapingCacheSymlinks`
-      # baseline #1030
       - path: ^cmd/standards-mcp/transport_test\.go$
         linters:
           - gocyclo
@@ -3419,11 +3414,6 @@ linters:
           - gocyclo
         text: func `TestOnboardRepository_Positive`
       # baseline #1030
-      - path: ^internal/harvester/memory_bounds_test\.go$
-        linters:
-          - gocognit
-        text: func `TestExtractMemoryInsightsLineBoundary`
-      # baseline #1030
       - path: ^internal/harvester/onboard_safety_test\.go$
         linters:
           - gocognit
@@ -3499,25 +3489,6 @@ linters:
           - gocyclo
         text: func `TestIngestTranscriptRejectsCacheSymlinksAndConflicts`
       # baseline #1030
-      - path: ^internal/hindsight/cache_test\.go$
-        linters:
-          - gocognit
-        text: func `TestRecallLocalFactsWithError_Negative`
-      # baseline #1030
-      - path: ^internal/hindsight/distiller_integrity_test\.go$
-        linters:
-          - gocognit
-        text: func `TestDistillFlavorFacts`
-      # baseline #1030
-      - path: ^internal/hindsight/distiller_integrity_test\.go$
-        linters:
-          - gocyclo
-        text: func `TestDistillFlavorFacts`
-      # baseline #1030
-      - path: ^internal/hindsight/distiller_warnings_test\.go$
-        linters:
-          - gocyclo
-        text: func `TestDistillSources_Boundary_NothingHarvested`
       # baseline #1030
       - path: ^internal/hiss/anchor_test\.go$
         linters:

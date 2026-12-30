@@ -27,7 +27,7 @@ type transcriptCursor struct {
 
 // IngestTranscript validates a stable explicitly selected source, then persists one bounded
 // batch of observed events in an explicit private cache. It never calls external
-// services or executes tool arguments. Existing harvest memory behavior is unchanged.
+// services or executes tool arguments. Transcript ingestion is independent of memory plugins.
 func IngestTranscript(ctx context.Context, opts TranscriptIngestOptions) (*TranscriptIngestReport, error) {
 	if err := validateTranscriptOptions(ctx, &opts); err != nil {
 		return nil, err

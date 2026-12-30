@@ -8,12 +8,6 @@ import (
 	"testing"
 )
 
-func setHome(t *testing.T, home string) {
-	t.Helper()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-}
-
 func mkdirAll(t *testing.T, path string) string {
 	t.Helper()
 	if err := os.MkdirAll(path, 0o700); err != nil {
@@ -101,34 +95,5 @@ func TestHarvestClientRootsRejectsAnEmptyHome(t *testing.T) {
 	t.Parallel()
 	if _, err := harvestClientRoots(hostClientEnv("", true)); err == nil {
 		t.Fatal("an empty home must be rejected")
-	}
-}
-
-func TestResolveBrainRoots(t *testing.T) {
-	home := t.TempDir()
-	setHome(t, home)
-
-	got, err := resolveBrainRoots("")
-	if err != nil || len(got) != 0 {
-		t.Fatalf("no brain directory exists: got %v, %v", got, err)
-	}
-	cli := mkdirAll(t, filepath.Join(home, ".gemini", "antigravity-cli", "brain"))
-	got, err = resolveBrainRoots("")
-	if err != nil || !slices.Equal(got, []string{cli}) {
-		t.Fatalf("got %v, %v; want %s", got, err, cli)
-	}
-	got, err = resolveBrainRoots("explicit/brain")
-	if err != nil || !slices.Equal(got, []string{"explicit/brain"}) {
-		t.Fatalf("an explicit directory is used as given: got %v, %v", got, err)
-	}
-}
-
-func TestHarvestMemoryReadsEveryExistingBrain(t *testing.T) {
-	home := t.TempDir()
-	setHome(t, home)
-	mkdirAll(t, filepath.Join(home, ".gemini", "antigravity", "brain", "conv-a"))
-	mkdirAll(t, filepath.Join(home, ".gemini", "antigravity-ide", "brain", "conv-b"))
-	if err := dispatchCommand("harvest", []string{"memory"}); err != nil {
-		t.Fatalf("harvest memory over two brain roots: %v", err)
 	}
 }

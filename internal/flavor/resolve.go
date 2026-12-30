@@ -18,8 +18,8 @@ import (
 // profile's stack needs, so it is picked only among the flavors implementing the profile
 // (Flavor.HISSProfile), by their markers.
 //
-// Flavor detection used to scan the whole catalog on its own, and adoption, flavor apply and the
-// Hindsight distiller acted on its answer (BUG-940). A repository declaring native-gpu-systems
+// Flavor detection used to scan the whole catalog on its own, and adoption and flavor apply
+// acted on its answer (BUG-940). A repository declaring native-gpu-systems
 // with a PyTorch dependency was scaffolded as python-ml, and one declaring gitops-infra received
 // python-ml templates its profile never asked for. Only the flavor audit consulted the
 // declaration, so audit and apply disagreed about the same checkout.
