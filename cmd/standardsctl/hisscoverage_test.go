@@ -152,3 +152,51 @@ func TestRunHiss_Boundary_NoArgsPrintsUsageAndSucceeds(t *testing.T) {
 	}
 	mustContain(t, out, "Usage: praetorctl hiss")
 }
+
+// looseCoverageRepo stages one manual claim and count files below the undeclared HISS-03 rule.
+func looseCoverageRepo(t *testing.T, count int) string {
+	t.Helper()
+	root := coverageRepo(t, "version: 1\nrules:\n  - id: HISS-14\n"+coverageClaim)
+	dir := filepath.Join(root, filepath.FromSlash(hisscoverage.FixtureDir), "HISS-03")
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- corpus directories need the owner execute bit to be listed
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("create corpus dir: %v", err)
+	}
+	for i := 0; i < count; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("loose-%02d.go", i)), nil, 0o600); err != nil {
+			t.Fatalf("write loose file: %v", err)
+		}
+	}
+	return root
+}
+
+// TestRunHissCoverage_Negative_FindingsAreCountedApartFromClaims fails two unowned files against
+// one claim and counts each on its own.
+func TestRunHissCoverage_Negative_FindingsAreCountedApartFromClaims(t *testing.T) {
+	out, err := runCoverage(t, "--path="+looseCoverageRepo(t, 2), "--verify")
+	mustErrContain(t, err, "2 finding(s); 1 claim(s) checked")
+	mustContain(t, out, "Coverage verification findings", "loose-00.go", "loose-01.go")
+	if strings.Contains(out, "not printed") {
+		t.Fatalf("two findings fit the cap:\n%s", out)
+	}
+}
+
+// TestRunHissCoverage_Boundary_FindingsAtThePrintCap prints exactly the cap with nothing left over.
+func TestRunHissCoverage_Boundary_FindingsAtThePrintCap(t *testing.T) {
+	out, err := runCoverage(t, "--path="+looseCoverageRepo(t, maxCoverageFindingsPrinted), "--verify")
+	mustErrContain(t, err, "40 finding(s)")
+	if strings.Count(out, "[FAIL]") != maxCoverageFindingsPrinted || strings.Contains(out, "not printed") {
+		t.Fatalf("exactly the cap must print in full:\n%s", out)
+	}
+}
+
+// TestRunHissCoverage_Boundary_SubtreeSummarySurvivesThePrintCap keeps the omitted-file summary
+// visible past the cap, although it sorts after the paths.
+func TestRunHissCoverage_Boundary_SubtreeSummarySurvivesThePrintCap(t *testing.T) {
+	out, err := runCoverage(t, "--path="+looseCoverageRepo(t, 75), "--verify")
+	mustErrContain(t, err, "65 finding(s); 1 claim(s) checked")
+	mustContain(t, out, "11 further unowned file(s) omitted", "... and 25 more finding(s) not printed")
+	if got := strings.Count(out, "[FAIL]"); got != maxCoverageFindingsPrinted {
+		t.Fatalf("printed %d findings, want the cap %d:\n%s", got, maxCoverageFindingsPrinted, out)
+	}
+}

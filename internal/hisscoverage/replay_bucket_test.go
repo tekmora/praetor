@@ -109,7 +109,7 @@ func TestVerifyBucketPast256RegularFilesIsIncomplete(t *testing.T) {
 // TestVerifyBucketDirectoriesDoNotConsumeFixtureBound verifies that subdirectories neither
 // consume maxFixturesPerBucket nor replay nested files: a violating regular file sorted after
 // 260 subdirectories is still scanned and fails Verify, while a file inside a subdirectory is
-// ignored.
+// not replayed and is named as unowned.
 func TestVerifyBucketDirectoriesDoNotConsumeFixtureBound(t *testing.T) {
 	root := corpusRoot(t, "HISS-01", "go", bucketPositive, "backed.go", recursiveGo)
 	negDir := bucketPath(root, "HISS-01", "go", bucketNegative)
@@ -130,8 +130,9 @@ func TestVerifyBucketDirectoriesDoNotConsumeFixtureBound(t *testing.T) {
 	if report.Passed() {
 		t.Fatal("subdirectories ahead of z-overmatch.go hid a violating negative fixture")
 	}
-	if report.Fixtures != 2 || len(report.Findings) != 1 || report.Findings[0].Fixture != "z-overmatch.go" {
-		t.Fatalf("Fixtures=%d Findings=%+v, want 2 regular fixtures and over-match on z-overmatch.go",
+	if report.Fixtures != 2 || len(report.Findings) != 2 || report.Findings[0].Fixture != "dir-000/nested.go" ||
+		report.Findings[1].Fixture != "z-overmatch.go" {
+		t.Fatalf("Fixtures=%d Findings=%+v, want 2 regular fixtures, unowned dir-000/nested.go and over-match on z-overmatch.go",
 			report.Fixtures, report.Findings)
 	}
 }
@@ -161,9 +162,9 @@ func TestVerifyBucketDirectoryEntryBoundary(t *testing.T) {
 	})
 	t.Run("overflow only on second read", func(t *testing.T) {
 		reads := 0
-		reader := func(ctx context.Context, dir string) ([]os.DirEntry, error) {
+		reader := func(ctx context.Context, dir pinnedDir) ([]os.DirEntry, error) {
 			entries, err := readBucketEntries(ctx, dir)
-			if err != nil || dir != negDir {
+			if err != nil || dir.path != negDir {
 				return entries, err
 			}
 			reads++
@@ -203,9 +204,9 @@ func TestVerifyCanceledDuringFinalGapRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	reads := 0
-	reader := func(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	reader := func(ctx context.Context, dir pinnedDir) ([]os.DirEntry, error) {
 		entries, err := readBucketEntries(ctx, dir)
-		if err != nil || dir != gap {
+		if err != nil || dir.path != gap {
 			return entries, err
 		}
 		reads++
@@ -226,10 +227,10 @@ func TestVerifyCanceledDuringFinalGapRead(t *testing.T) {
 // TestListBucketEntriesEscapesReadError proves a listing error keeps its filesystem cause and prints the bucket and entry names escaped.
 func TestListBucketEntriesEscapesReadError(t *testing.T) {
 	cause := &os.PathError{Op: "fstatat", Path: "bad\nname.go", Err: fs.ErrPermission}
-	ctx := withBucketReader(t.Context(), func(ctx context.Context, _ string) ([]os.DirEntry, error) {
+	ctx := withBucketReader(t.Context(), func(ctx context.Context, _ pinnedDir) ([]os.DirEntry, error) {
 		return readBucketBatches(ctx, func(int) ([]os.DirEntry, error) { return nil, cause })
 	})
-	_, err := listBucketEntries(ctx, "gap\tbucket")
+	_, err := listBucketEntries(ctx, pinnedDir{path: "gap\tbucket"})
 	var pathErr *os.PathError
 	if !errors.As(err, &pathErr) || pathErr != cause || !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("listing error lost filesystem cause: %v", err)
@@ -242,10 +243,10 @@ func TestListBucketEntriesEscapesReadError(t *testing.T) {
 // TestListBucketEntriesEscapesRootNewline checks the root in both the bucket path and the listing cause.
 func TestListBucketEntriesEscapesRootNewline(t *testing.T) {
 	dir := bucketPath("root\nname", "HISS-01", "go", bucketPositive)
-	ctx := withBucketReader(t.Context(), func(_ context.Context, path string) ([]os.DirEntry, error) {
-		return nil, &os.PathError{Op: "open", Path: path, Err: fs.ErrPermission}
+	ctx := withBucketReader(t.Context(), func(_ context.Context, pinned pinnedDir) ([]os.DirEntry, error) {
+		return nil, &os.PathError{Op: "open", Path: pinned.path, Err: fs.ErrPermission}
 	})
-	_, err := listBucketEntries(ctx, dir)
+	_, err := listBucketEntries(ctx, pinnedDir{path: dir})
 	escaped := bucketPath(`root\nname`, "HISS-01", "go", bucketPositive)
 	want := "read fixtures " + escaped + ": open " + escaped + ": " + fs.ErrPermission.Error()
 	if err == nil || err.Error() != want {
@@ -334,9 +335,9 @@ func withBucketReader(ctx context.Context, reader bucketEntryReader) context.Con
 
 // wrapEntriesWithMode returns a bucketEntryReader that masks every entry of targetDir with mode.
 func wrapEntriesWithMode(targetDir string, mode fs.FileMode) bucketEntryReader {
-	return func(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	return func(ctx context.Context, dir pinnedDir) ([]os.DirEntry, error) {
 		entries, err := readBucketEntries(ctx, dir)
-		if err != nil || dir != targetDir {
+		if err != nil || dir.path != targetDir {
 			return entries, err
 		}
 		wrapped := make([]os.DirEntry, len(entries))
@@ -348,8 +349,9 @@ func wrapEntriesWithMode(targetDir string, mode fs.FileMode) bucketEntryReader {
 }
 
 // TestVerifyBucketUnknownTypeSubdirectoryIsSkipped verifies that a bucket subdirectory whose
-// directory entry carries unknown type bits (fs.ModeIrregular) is classified via os.Lstat
-// and skipped without failing or consuming the fixture bound.
+// directory entry carries unknown type bits (fs.ModeIrregular) is classified via Lstat and
+// skipped without replay or consuming the fixture bound; only the ownership walk names the file
+// inside it.
 func TestVerifyBucketUnknownTypeSubdirectoryIsSkipped(t *testing.T) {
 	root := corpusRoot(t, "HISS-01", "go", bucketPositive, "recursion.go", recursiveGo)
 	posDir := bucketPath(root, "HISS-01", "go", bucketPositive)
@@ -366,8 +368,9 @@ func TestVerifyBucketUnknownTypeSubdirectoryIsSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if !report.Passed() || report.Fixtures != 1 {
-		t.Fatalf("unknown-type subdirectory must be skipped: fixtures=%d findings=%+v", report.Fixtures, report.Findings)
+	if report.Fixtures != 1 || len(report.Findings) != 1 || report.Findings[0].Fixture != "nested-subdir/ignored.go" {
+		t.Fatalf("unknown-type subdirectory must be skipped by replay: fixtures=%d findings=%+v",
+			report.Fixtures, report.Findings)
 	}
 }
 
@@ -424,9 +427,9 @@ func TestVerifyBucketFileAddedDuringReplayIsIncomplete(t *testing.T) {
 	posDir := bucketPath(root, "HISS-01", "go", bucketPositive)
 
 	reads := 0
-	reader := func(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	reader := func(ctx context.Context, dir pinnedDir) ([]os.DirEntry, error) {
 		entries, err := readBucketEntries(ctx, dir)
-		if err != nil || dir != posDir {
+		if err != nil || dir.path != posDir {
 			return entries, err
 		}
 		reads++
@@ -470,8 +473,8 @@ func TestVerifyBucketFileRemovedDuringReplayIsIncomplete(t *testing.T) {
 	posDir := bucketPath(root, "HISS-01", "go", bucketPositive)
 
 	reads := 0
-	reader := func(ctx context.Context, dir string) ([]os.DirEntry, error) {
-		if dir == posDir {
+	reader := func(ctx context.Context, dir pinnedDir) ([]os.DirEntry, error) {
+		if dir.path == posDir {
 			reads++
 			if reads == 2 {
 				if rmErr := os.Remove(filepath.Join(posDir, "b-second.go")); rmErr != nil {
@@ -500,12 +503,12 @@ func TestVerifyBucketListedFileBecomesDirectoryIsIncomplete(t *testing.T) {
 	writeCorpusFixture(t, root, "HISS-01", "go", bucketNegative, fixture, cleanGo)
 	negDir := bucketPath(root, "HISS-01", "go", bucketNegative)
 	swapped := false
-	reader := func(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	reader := func(ctx context.Context, dir pinnedDir) ([]os.DirEntry, error) {
 		entries, err := readBucketEntries(ctx, dir)
-		if err != nil || dir != negDir || swapped {
+		if err != nil || dir.path != negDir || swapped {
 			return entries, err
 		}
-		path := filepath.Join(dir, fixture)
+		path := filepath.Join(dir.path, fixture)
 		if err := os.Remove(path); err != nil {
 			t.Fatalf("remove listed fixture: %v", err)
 		}
