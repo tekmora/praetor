@@ -75,6 +75,7 @@ func AuditBuildWarnings(ctx context.Context, opts BuildWarningsOptions) (string,
 			"or Go code, so no lane needs warnings as errors.", nil
 	}
 	judged := judgeBuildLanes(measured.Lanes, entries, opts.Today)
+	judged.declaredLinterEntries = config.ExceptionsFor(opts.Exceptions, config.ExceptionRuleDeclaredLinters)
 	if len(judged.unexcused) > 0 || len(judged.stale) > 0 {
 		return "", errors.New(judged.failure())
 	}
@@ -85,12 +86,13 @@ func AuditBuildWarnings(ctx context.Context, opts BuildWarningsOptions) (string,
 // live entry excuses (by workflow path, in lane order), failing lanes nothing excuses, the
 // expired entry of a workflow with such lanes, and the entries that excuse no lane.
 type buildLaneJudgement struct {
-	fatal     []forge.BuildLane
-	excused   []forge.BuildLane
-	unexcused []forge.BuildLane
-	live      map[string]config.Exception
-	expired   map[string]config.Exception
-	stale     []config.Exception
+	fatal                 []forge.BuildLane
+	excused               []forge.BuildLane
+	unexcused             []forge.BuildLane
+	live                  map[string]config.Exception
+	expired               map[string]config.Exception
+	stale                 []config.Exception
+	declaredLinterEntries []config.Exception
 }
 
 // judgeBuildLanes judges lanes against entries on today.
@@ -148,8 +150,12 @@ func (j buildLaneJudgement) failure() string {
 	lines := make([]string, 0, len(j.unexcused)+4)
 	for index := 0; index < len(j.unexcused) && index < maxBuildWarningsLanes; index++ {
 		lane := j.unexcused[index]
-		lines = append(lines, fmt.Sprintf("[FAIL] %s: %s: %s builds without warnings as errors: %s. Add: %s.",
-			buildWarningsGate, lane.Where(), lane.Toolchain, lane.Detail, lane.Remedy))
+		line := fmt.Sprintf("[FAIL] %s: %s: %s builds without warnings as errors: %s. Add: %s.",
+			buildWarningsGate, lane.Where(), lane.Toolchain, lane.Detail, lane.Remedy)
+		if lane.Toolchain == forge.ToolchainGo && strings.Contains(lane.Detail, "no binding step") {
+			line += generatedVetExceptionNote(j)
+		}
+		lines = append(lines, line)
 	}
 	if omitted := len(j.unexcused) - maxBuildWarningsLanes; omitted > 0 {
 		lines = append(lines, fmt.Sprintf("[FAIL] %s: %d more lanes build without warnings as errors.", buildWarningsGate, omitted))
@@ -161,6 +167,18 @@ func (j buildLaneJudgement) failure() string {
 		lines = append(lines, staleBuildWarningsEntries(j.stale, "the workflows they name hold no lane that builds without warnings as errors"))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// generatedVetExceptionNote names the entry by which adoption recorded the missing vet step: the step makes it stale, so the audit would
+// refuse again until the next adoption takes it out.
+func generatedVetExceptionNote(j buildLaneJudgement) string {
+	for _, entry := range j.declaredLinterEntries {
+		if entry.Tool == "govet" && isAdoptionDeclaredLinterException(entry) {
+			return fmt.Sprintf(" The declared-linters exception entry (rule %s, %s) records this gap: %q; after adding the vet step, run praetorctl adopt to remove it.",
+				entry.Rule, entry.Target(), entry.Reason)
+		}
+	}
+	return ""
 }
 
 // unexcusedLines says why no entry declares the failing lanes: an expired entry for each

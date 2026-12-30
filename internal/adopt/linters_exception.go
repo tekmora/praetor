@@ -9,12 +9,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"go.yaml.in/yaml/v3"
 )
+
+// adoptionLinterReason starts the reason of each declared-linters entry that adoption writes, in every release so far. It tells them
+// from entries written by hand, which adoption leaves alone.
+const adoptionLinterReason = "adoption scaffolds no CI job for "
 
 // reconcileDeclaredLintersExceptions measures which declared linters under the effective policy
 // are not run by any workflow after workflows are rendered, and reconciles declared-linters
@@ -77,11 +84,17 @@ func (s *adoptSession) syncDeclaredLintersExceptions(ctx context.Context, full s
 	if err != nil || len(data) == 0 {
 		return err
 	}
+	return s.reconcileDeclaredLinterManifest(ctx, full, data, missing)
+}
+
+// reconcileDeclaredLinterManifest writes the entries the manifest needs after this run and names what it took out or added.
+func (s *adoptSession) reconcileDeclaredLinterManifest(ctx context.Context, full string, data []byte, missing []config.DeclaredLinter) error {
 	manifest, err := config.DecodeManifest(data)
 	if err != nil {
 		return err
 	}
 	nextExceptions, changed := reconcileLintersExceptionsList(manifest.Exceptions, missing, time.Now())
+	removed := removedGeneratedDeclaredLinterExceptions(manifest.Exceptions, nextExceptions)
 	nextExceptions, recorded := s.withSupplyChainException(ctx, nextExceptions)
 	if !changed && recorded == nil {
 		return nil
@@ -90,7 +103,24 @@ func (s *adoptSession) syncDeclaredLintersExceptions(ctx context.Context, full s
 		s.report.addWarning("%s declared no %s exception, so this adoption recorded the one a first adoption records%s",
 			manifestFile, config.ExceptionRuleSupplyChain, supplyChainExceptionNote(*recorded))
 	}
-	updated, err := setManifestExceptions(ctx, data, nextExceptions)
+	s.reportRemovedDeclaredLinterExceptions(removed)
+	return s.writeDeclaredLinterManifest(ctx, full, data, nextExceptions)
+}
+
+// reportRemovedDeclaredLinterExceptions names each entry taken out because a workflow runs its linter now.
+func (s *adoptSession) reportRemovedDeclaredLinterExceptions(removed []config.Exception) {
+	done := "removed"
+	if s.opts.DryRun {
+		done = "would be removed"
+	}
+	for i := 0; i < len(removed) && i < config.MaxExceptions; i++ {
+		s.report.addWarning("%s declared-linters entry for %s %s: %s", manifestFile, removed[i].Tool, done, removed[i].Reason)
+	}
+}
+
+// writeDeclaredLinterManifest writes data with exceptions in place of its own.
+func (s *adoptSession) writeDeclaredLinterManifest(ctx context.Context, full string, data []byte, exceptions []config.Exception) error {
+	updated, err := setManifestExceptions(ctx, data, exceptions)
 	if err != nil {
 		return err
 	}
@@ -165,8 +195,8 @@ func reconcileLintersExceptionsList(existing []config.Exception, missing []confi
 }
 
 // filterExistingExceptions retains non-declared-linters entries and the first declared-linters
-// entry for each still-missing tool, whether live or expired, dropping entries whose tool is no
-// longer missing and collapsing repeated entries for the same tool.
+// entry for each still-missing tool, whether live or expired, dropping generated entries whose
+// tool is no longer missing and preserving hand-written stale entries.
 func filterExistingExceptions(existing []config.Exception, missingMap map[string]config.DeclaredLinter) ([]config.Exception, map[string]bool, bool) {
 	kept := make(map[string]bool, len(missingMap))
 	result := make([]config.Exception, 0, len(existing)+len(missingMap))
@@ -178,7 +208,11 @@ func filterExistingExceptions(existing []config.Exception, missingMap map[string
 			continue
 		}
 		if _, isMissing := missingMap[entry.Tool]; !isMissing {
-			changed = true
+			if isAdoptionDeclaredLinterException(entry) {
+				changed = true
+				continue
+			}
+			result = append(result, entry)
 			continue
 		}
 		if kept[entry.Tool] {
@@ -196,9 +230,31 @@ func newDeclaredLinterException(linter config.DeclaredLinter, today time.Time) c
 		Rule:     config.ExceptionRuleDeclaredLinters,
 		Tool:     linter.Name,
 		Category: "D",
-		Reason:   fmt.Sprintf("adoption scaffolds no CI job for %s declared by %s; run it in a workflow, or remove this entry", linter.Name, linter.Source),
+		Reason:   adoptionLinterReason + linter.Name + " declared by " + linter.Source + adoptionLinterRemedy,
 		Expires:  config.ExceptionDay(today).AddDate(0, 0, config.MaxExceptionDays).Format(config.ExceptionDateLayout),
 	}
+}
+
+// adoptionLinterRemedy ends the reason of an entry adoption writes, as adoptionLinterReason begins it.
+const adoptionLinterRemedy = "; run it in a workflow, or remove this entry"
+
+// isAdoptionDeclaredLinterException tells an entry that adoption wrote from one written by hand or carrying a note of the operator.
+func isAdoptionDeclaredLinterException(entry config.Exception) bool {
+	return entry.Rule == config.ExceptionRuleDeclaredLinters && strings.HasPrefix(entry.Reason, adoptionLinterReason+entry.Tool+" ") &&
+		strings.HasSuffix(entry.Reason, adoptionLinterRemedy)
+}
+
+// removedGeneratedDeclaredLinterExceptions returns the entries of adoption that before holds and after does not.
+func removedGeneratedDeclaredLinterExceptions(before, after []config.Exception) []config.Exception {
+	var removed []config.Exception
+	for i := 0; i < len(before) && i < config.MaxExceptions; i++ {
+		entry := before[i]
+		if !isAdoptionDeclaredLinterException(entry) || slices.ContainsFunc(after, func(kept config.Exception) bool { return reflect.DeepEqual(kept, entry) }) {
+			continue
+		}
+		removed = append(removed, entry)
+	}
+	return removed
 }
 
 func setManifestExceptions(ctx context.Context, data []byte, exceptions []config.Exception) ([]byte, error) {
