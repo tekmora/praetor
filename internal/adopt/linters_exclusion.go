@@ -7,6 +7,7 @@ package adopt
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -329,6 +330,8 @@ func filterDeclaredExclusionRules(rules []golangciExclusionRule, declared []conf
 	return filtered
 }
 
+// checkStaleExclusionRules returns one line for each rule that the lint log at logPath names as matching no finding. The log holds the
+// message as it is on a terminal and quoted once more in a file.
 func checkStaleExclusionRules(rules []golangciExclusionRule, logPath string) ([]string, error) {
 	data, err := util.ReadFileLimited(logPath, maxLintReportBytes)
 	if err != nil {
@@ -340,8 +343,9 @@ func checkStaleExclusionRules(rules []golangciExclusionRule, logPath string) ([]
 		r := rules[i]
 		ruleStr := r.String()
 		needle := fmt.Sprintf("Skipped 0 issues by rules: [%s]", ruleStr)
-		needleEscaped := fmt.Sprintf("Skipped 0 issues by rules: [%s]", strings.ReplaceAll(ruleStr, `"`, `\"`))
-		if strings.Contains(content, needle) || strings.Contains(content, needleEscaped) {
+		// Without a terminal the linter quotes the whole message once more, backslashes of a path pattern included.
+		quoted := strconv.Quote(needle)
+		if strings.Contains(content, needle) || strings.Contains(content, quoted[1:len(quoted)-1]) {
 			staleFailures = append(staleFailures,
 				formatExclusionFailure(r.file, r.line, r.linters, r.targetPath(), "matches no finding: remove it"))
 		}

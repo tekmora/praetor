@@ -223,6 +223,42 @@ linters:
 	}
 }
 
+// Planted negative: a stale rule whose path pattern holds a backslash fails too. The log line is the one golangci-lint 2.15.0 writes to a file.
+func TestAuditDeclaredLinters_Exclusion_Planted_StaleRule_EscapedPath(t *testing.T) {
+	root := t.TempDir()
+	writeGolangciWorkflow(t, root)
+	writeLinterFixtureFile(t, root, ".golangci.yml", `version: "2"
+linters:
+  enable:
+    - gocyclo
+  exclusions:
+    warn-unused: true
+    rules:
+      # category C, entered 2026-10-08, expires 2026-10-18, #133
+      - path: _test\.go
+        linters:
+          - gocyclo
+`)
+	for name, tc := range map[string]struct {
+		line  string
+		stale bool
+	}{
+		"file":       {`level=warning msg="[runner/exclusion_rules] Skipped 0 issues by rules: [Path: \"_test\\\\.go\", Linters: \"gocyclo\"]"`, true},
+		"terminal":   {`WARN [runner/exclusion_rules] Skipped 0 issues by rules: [Path: "_test\\.go", Linters: "gocyclo"]`, true},
+		"other path": {`level=warning msg="[runner/exclusion_rules] Skipped 0 issues by rules: [Path: \"_test\\\\.ts\", Linters: \"gocyclo\"]"`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			writeLinterFixtureFile(t, root, "lint.log", tc.line+"\n")
+			_, err := AuditDeclaredLinters(t.Context(), DeclaredLintersOptions{
+				RootDir: root, Policy: singleLinterPolicy("framework", "gocyclo"), Today: testToday, LintLogPath: root + "/lint.log",
+			})
+			if stale := err != nil && strings.Contains(err.Error(), "matches no finding: remove it"); stale != tc.stale {
+				t.Errorf("stale = %v, want %v: %v", stale, tc.stale, err)
+			}
+		})
+	}
+}
+
 // Positive: the same rule with Skipped 3 issues passes.
 func TestAuditDeclaredLinters_Exclusion_Planted_StaleRule_RuleWithIssuesPasses(t *testing.T) {
 	ctx := t.Context()

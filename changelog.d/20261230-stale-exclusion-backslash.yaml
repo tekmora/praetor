@@ -1,0 +1,3 @@
+type: fixed
+title: 'Declared linters: an exclusion rule that matches no finding fails also when its path holds a backslash, as in `_test\.go`'
+issue: '#2389'
