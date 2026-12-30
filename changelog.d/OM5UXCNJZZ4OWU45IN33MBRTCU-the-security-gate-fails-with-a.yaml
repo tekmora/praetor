@@ -1,0 +1,3 @@
+type: fixed
+title: The security gate fails with a scanner error when gosec could not load a package, naming the file and the scanner; before, such a scan was called a security infraction, or passed when its remaining findings were in the baseline.
+issue: '#2321'
