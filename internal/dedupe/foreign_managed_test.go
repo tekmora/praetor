@@ -31,8 +31,8 @@ func managedCloneFixture(t *testing.T, module string) (root string, managed func
 	writeFile(t, root, "own.py", "# a script of the repository\n")
 	gate, own := filepath.Join(root, "gate.py"), filepath.Join(root, "own.py")
 	plantFakeJscpdReport(t, fmt.Sprintf(`{"duplicates":[
-		{"format":"python","lines":10,"tokens":50,"firstFile":{"name":%q,"start":1,"end":10},"secondFile":{"name":%q,"start":30,"end":39}},
-		{"format":"python","lines":12,"tokens":60,"firstFile":{"name":%q,"start":50,"end":61},"secondFile":{"name":%q,"start":70,"end":81}}
+		{"format":"python","lines":10,"tokens":50,"fragment":"first","firstFile":{"name":%q,"start":1,"end":10},"secondFile":{"name":%q,"start":30,"end":39}},
+		{"format":"python","lines":12,"tokens":60,"fragment":"second","firstFile":{"name":%q,"start":50,"end":61},"secondFile":{"name":%q,"start":70,"end":81}}
 	]}`, gate, gate, gate, own))
 	return root, func(rel string, text []byte) (bool, string, error) {
 		return rel == "gate.py" && string(text) == managedEngineText, "", nil
@@ -201,8 +201,8 @@ func TestForeignScan_Negative_ExpiredEntriesStayApart(t *testing.T) {
 	root, managed := managedCloneFixture(t, "example.test/adopter")
 	gate := filepath.Join(root, "gate.py")
 	plantFakeJscpdReport(t, fmt.Sprintf(`{"duplicates":[
-		{"format":"python","lines":10,"tokens":50,"firstFile":{"name":%q,"start":1,"end":10},"secondFile":{"name":%q,"start":30,"end":39}},
-		{"format":"python","lines":12,"tokens":60,"firstFile":{"name":%q,"start":50,"end":61},"secondFile":{"name":%q,"start":70,"end":81}}
+		{"format":"python","lines":10,"tokens":50,"fragment":"first","firstFile":{"name":%q,"start":1,"end":10},"secondFile":{"name":%q,"start":30,"end":39}},
+		{"format":"python","lines":12,"tokens":60,"fragment":"second","firstFile":{"name":%q,"start":50,"end":61},"secondFile":{"name":%q,"start":70,"end":81}}
 	]}`, gate, gate, gate, gate))
 	opts := dedupe.ScanOptions{RepoPath: root, Managed: managed, Today: time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)}
 	report, err := dedupe.ScanRepoWithOptions(t.Context(), opts)

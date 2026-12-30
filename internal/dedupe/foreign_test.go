@@ -300,6 +300,7 @@ func buildCannedReport(root1, root2 string) string {
     },
     {
       "format": "python",
+      "fragment": "first",
       "lines": 12,
       "tokens": 60,
       "firstFile": {"name": %q, "start": 5, "end": 16},
@@ -519,6 +520,7 @@ func TestForeignScan_Positive_ThreeCopyFragmentMerged(t *testing.T) {
   "duplicates": [
     {
       "format": "python",
+      "fragment": "first",
       "lines": 10,
       "tokens": 50,
       "firstFile": {"name": %q, "start": 1, "end": 10},
@@ -854,8 +856,8 @@ func TestForeignScan_Negative_SplitBlockBesideItsOwnRepeat(t *testing.T) {
 	})
 }
 
-// TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups keeps two matches separate across a one-line gap.
-func TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups(t *testing.T) {
+// TestForeignScan_Boundary_GapOfOneLineYieldsOneV2Group groups identical fragment/file sets across line gaps.
+func TestForeignScan_Boundary_GapOfOneLineYieldsOneV2Group(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "main.go", "package main\n")
 	writeFile(t, root, "a.py", "# a\n")
@@ -865,6 +867,7 @@ func TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups(t *testing.T) {
   "duplicates": [
     {
       "format": "python",
+      "fragment": "first",
       "lines": 11,
       "tokens": 50,
       "firstFile": {"name": %q, "start": 10, "end": 20},
@@ -872,6 +875,7 @@ func TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups(t *testing.T) {
     },
     {
       "format": "python",
+      "fragment": "first",
       "lines": 11,
       "tokens": 50,
       "firstFile": {"name": %q, "start": 22, "end": 32},
@@ -890,13 +894,11 @@ func TestForeignScan_Boundary_GapOfOneLineYieldsTwoGroups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanRepoWithOptions: %v", err)
 	}
-	if len(report.ForeignDuplicates) != 2 {
-		t.Fatalf("ForeignDuplicates count = %d, want 2 groups for gap of one line", len(report.ForeignDuplicates))
+	if len(report.ForeignDuplicates) != 1 {
+		t.Fatalf("ForeignDuplicates count = %d, want one v2 group for identical fragment/file sets", len(report.ForeignDuplicates))
 	}
-	for i, g := range report.ForeignDuplicates {
-		if len(g.Locations) != 2 {
-			t.Fatalf("group[%d].Locations count = %d, want 2", i, len(g.Locations))
-		}
+	if len(report.ForeignDuplicates[0].Locations) != 4 {
+		t.Fatalf("group locations count = %d, want four copies in one v2 group", len(report.ForeignDuplicates[0].Locations))
 	}
 }
 
@@ -1049,8 +1051,11 @@ func TestForeignScan_Negative_DifferentTokensDifferentHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if base.ForeignDuplicates[0].Hash == alt.ForeignDuplicates[0].Hash {
-		t.Fatal("different token counts must yield different group hashes")
+	if base.ForeignDuplicates[0].Hash != alt.ForeignDuplicates[0].Hash {
+		t.Fatal("v2 hash changed with token count, which is not part of its identity")
+	}
+	if base.ForeignDuplicates[0].Locations[0].LegacyHash == alt.ForeignDuplicates[0].Locations[0].LegacyHash {
+		t.Fatal("v1 hash did not retain token-count sensitivity")
 	}
 }
 
@@ -1328,8 +1333,8 @@ func dualPythonCloneFixture(t *testing.T) (root, canned string) {
 	writeFile(t, root, "app.py", "# python fixture\n")
 	app := filepath.Join(root, "app.py")
 	canned = fmt.Sprintf(`{"duplicates":[
-		{"format":"python","lines":10,"tokens":50,"firstFile":{"name":%q,"start":1,"end":10},"secondFile":{"name":%q,"start":30,"end":39}},
-		{"format":"python","lines":10,"tokens":50,"firstFile":{"name":%q,"start":50,"end":59},"secondFile":{"name":%q,"start":70,"end":79}}
+		{"format":"python","lines":10,"tokens":50,"fragment":"first","firstFile":{"name":%q,"start":1,"end":10},"secondFile":{"name":%q,"start":30,"end":39}},
+		{"format":"python","lines":10,"tokens":50,"fragment":"second","firstFile":{"name":%q,"start":50,"end":59},"secondFile":{"name":%q,"start":70,"end":79}}
 	]}`, app, app, app, app)
 	return root, canned
 }

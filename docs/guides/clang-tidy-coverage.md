@@ -138,7 +138,7 @@ fixed-language glob for a function-scoped rule is refused with the rule, the glo
 | `ghsa` | For `rule: node-audit`, one exact `GHSA-xxxx-xxxx-xxxx` identifier; invalid on other rules. Requires `path: package.json`, explicit `category`, `entered`, `reason` and `expires`. |
 | `path` or `glob` | Exactly one, except for `declared-linters`, the backlog cap rules, and `ui-latency-source` (which may omit `path` or set `.standards.yaml`). Undelegated HISS scanner exceptions (`config.Exception.AppliesToHISSScanner`) and `HISS-11`, `S603`, Semgrep subprocess audit (`config.ExceptionRuleSemgrepSubprocessAudit`) and `shell-unread` entries use one `path`; no glob. A `HISS-11` entry names the release workflow whose declared supply chain falls short, or the file holding a container image reference without a digest pin (a Dockerfile, a compose or Kubernetes file, a workflow, a source file). `path` names one clean repository-relative file without glob characters. Other glob entries follow the `docs_surfaces` glob rules: `*` stays inside one segment and a `**` segment spans any number. |
 | `function` | Optional for an undelegated HISS exception in a rule and language cell the invariant scanner decides (`config.Exception.AppliesToHISSScanner`, `hisscatalog.ScannerDecides`). Matches the scanner finding's function symbol or `fn:` anchor and narrows that file's exception; omitted means the entry covers matching scanner findings anywhere in that file. |
-| `fingerprint` | For `HISS-19`, an 8–64 hexadecimal character prefix of the clone group's reported hash, matched case-insensitively: required to excuse foreign `jscpd` clone groups (`config.DedupeExceptionForForeign`) and optional for Go AST clone groups (`config.DedupeExceptionFor`). For `HISS-12`, the existing optional finding fingerprint. |
+| `fingerprint` | For `HISS-19`, an 8–64 hexadecimal character prefix of the clone group's reported version-2 hash, matched case-insensitively: required to excuse foreign `jscpd` clone groups (`config.DedupeExceptionForForeign`) and optional for Go AST clone groups (`config.DedupeExceptionFor`). One older version-1 foreign hash remains readable and prints `old hash; write new one` once per manifest entry. For `HISS-12`, the existing optional finding fingerprint. |
 | `lines` | Optional for `HISS-19` only: `"START-END"`, positive 1-based inclusive bounds on a clone location's start line. Malformed or reversed ranges are refused. When both `fingerprint` and `lines` are present, both must match. Omitting `fingerprint` retains whole-path or `lines`-only matching for Go AST clones only; an entry matching no scoped location stays stale. |
 | `tool` | Required for `declared-linters` (the linter name), backlog cap rules (`backlog`), and `HISS-12` secret-scan entries (the gitleaks rule id); optional on HISS scanner rule IDs (`hisscatalog.ScannerRuleIDs()`) to delegate an entry to another decider such as `golangci-lint` or `semgrep` so the invariant scanner route does not judge it. Neither `declared-linters` nor backlog cap rules set `path` or `glob`, and no other rule takes `tool` (`config.ValidateExceptions`). |
 | `reason` | One line, at most 1024 bytes. |
@@ -205,6 +205,47 @@ Filter entries due to expire soon by passing `--expiring-within=<days>`
 ```bash
 praetorctl exceptions list --expiring-within=14
 ```
+
+### Generated foreign-copy exceptions
+
+A repository that comes to this check with thousands of old copies keeps their exceptions in the
+tracked root file `.dedupe-exceptions.json`, apart from the 1024 entries of `.standards.yaml`. The
+writer makes it:
+
+```bash
+praetorctl dedupe exceptions write --reason="two generated bindings share one protocol" --category=C
+praetorctl dedupe exceptions write --reason="two generated bindings share one protocol" --category=C --apply
+```
+
+The first call shows the numbers and writes nothing. Each entry holds one file of one clone group:
+`path`, the `group` hash, the number of `places` of that group in the file, `reason`, `category`,
+`entered` and `expires`, under the date, category and reason rules of `.standards.yaml`. The reader
+refuses unknown or repeated keys, wrong types, entries out of order, a second entry for the same
+file and group, a hash with capital letters, more than 20,000 entries and more than 16 MiB. The
+writer writes no file that the reader would refuse. `path` is one exact file, so `app/[id]/page.py`
+needs no escape.
+
+The hash comes from the copied text, the names of the files, and the number of copies and of their
+lines in each file. It holds no line numbers, so an edit above a copy or between two copies with other
+text between them changes nothing. Copies that stand right below each other count as one place: a new
+line between them parts them, and the writer has to run again. These fail the scan
+(`TestForeignExceptionHoldsForItsCopiesAlone`): a copy in another file, one copy more
+or fewer in the same file, also one pasted right below another, an expired entry, and an entry that
+excuses nothing any more. An entry of `.standards.yaml` with this hash holds for the same copies.
+
+A second run keeps the reason and the dates of the entries that still apply and removes the others.
+A group with another number of copies is a new group, so its entries get the reason of that run. On
+an unchanged tree it writes the same bytes. A copy that `.standards.yaml` excuses gets no entry;
+where both name one, the generated entry is stale. Where such an entry of `.standards.yaml` has expired
+and a live generated one names the same copy, the scan passes and `praetorctl audit` fails. The writer needs the pinned jscpd and writes
+nothing without it. `praetorctl audit` does not warn before a generated entry expires; the scan fails on the
+day after. A reason names why the copy exists, such as
+generated bindings, a compatibility shim or a retained fixture. Go function duplicates are never
+excused here.
+
+Before this file the hash held line numbers as well. An entry of `.standards.yaml` with such a hash
+still holds in this version, and the scan says `old hash; write new one` beside a group that such
+entries excuse. A later version reads the new hash alone.
 
 ### Migrate legacy exception metadata
 

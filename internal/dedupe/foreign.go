@@ -100,11 +100,37 @@ func scanForeign(ctx context.Context, repoPath string, acrossRoots []string, sco
 	if err != nil {
 		return fmt.Errorf("parse jscpd report: %w", err)
 	}
-	groups := mergeDuplicatePairs(duplicates, roots, mainAbs, isCrossRoot)
+	groups := combineForeignGroupsByHash(mergeDuplicatePairs(duplicates, roots, mainAbs, isCrossRoot))
 	report.ForeignDuplicates = filterDuplicateGroups(groups, repoPath, isCrossRoot)
 	updateForeignScannedLanguages(files, report)
 	reconcileForeignUnscanned(report)
 	return nil
+}
+
+// combineForeignGroupsByHash makes one group of the blocks that share their text and their files, and then takes how much of each file the
+// whole group fills into its hash: one more block of the same text is another group than the one an exception names.
+func combineForeignGroupsByHash(groups []DuplicateGroup) []DuplicateGroup {
+	byHash := make(map[string]int, len(groups))
+	combined := make([]DuplicateGroup, 0, len(groups))
+	for i := 0; i < len(groups) && i < maxDuplicatePairs; i++ {
+		group := groups[i]
+		at, ok := byHash[group.Hash]
+		if !ok {
+			byHash[group.Hash] = len(combined)
+			combined = append(combined, group)
+			continue
+		}
+		combined[at].Locations = append(combined[at].Locations, group.Locations...)
+		if group.LOC > combined[at].LOC {
+			combined[at].LOC = group.LOC
+		}
+	}
+	for i := range combined {
+		sortLocations(combined[i].Locations)
+		combined[i].Hash = foreignExtentHash(combined[i])
+	}
+	sortDuplicateGroups(combined)
+	return combined
 }
 
 // normalizeScanRoots resolves the scanned roots once, each to an absolute path without links. The detector reports files by their real
@@ -528,6 +554,7 @@ func buildDuplicateGroup(dups []rawJscpdDuplicate, roots []rootMapping, mainAbs 
 				Path:    span.path,
 				Line:    span.start,
 				EndLine: endLine,
+				lines:   spanLen,
 			})
 		}
 	}
@@ -535,6 +562,10 @@ func buildDuplicateGroup(dups []rawJscpdDuplicate, roots []rootMapping, mainAbs 
 
 	lang := determineLanguage(dups[0].Format, locations)
 	hash := computeJscpdGroupHash(lang, dups, locations, mainAbs, roots)
+	legacy := computeLegacyJscpdGroupHash(lang, dups, locations, mainAbs, roots)
+	for i := range locations {
+		locations[i].LegacyHash = legacy
+	}
 
 	return DuplicateGroup{
 		Language:  lang,
@@ -565,9 +596,9 @@ func determineLanguage(format string, locations []FileLocation) string {
 	return format
 }
 
-// computeJscpdGroupHash fingerprints a foreign clone group from jscpd pair fragments, metadata and merged spans.
+// computeLegacyJscpdGroupHash fingerprints a foreign clone group from jscpd pair fragments, metadata and merged spans.
 // Main-root paths omit a root key so adding --across roots does not change their hashes.
-func computeJscpdGroupHash(language string, dups []rawJscpdDuplicate, locations []FileLocation, mainAbs string, roots []rootMapping) string {
+func computeLegacyJscpdGroupHash(language string, dups []rawJscpdDuplicate, locations []FileLocation, mainAbs string, roots []rootMapping) string {
 	var buf strings.Builder
 	buf.WriteString(language)
 	buf.WriteByte('\n')
@@ -706,21 +737,21 @@ func filterDuplicateGroups(groups []DuplicateGroup, mainRoot string, isCrossRoot
 
 // classifyDuplicates moves the native and foreign duplicate groups that lie only in engine text to Managed and ForeignManaged
 // (managedTexts.split), after classifyForeignDuplicates has set the excepted foreign groups aside.
-func classifyDuplicates(exceptions []config.Exception, today time.Time, used []bool, managed *managedTexts, report *DedupeReport) error {
+func classifyDuplicates(exceptions []config.Exception, today time.Time, used []bool, generated *foreignExceptionIndex, managed *managedTexts, report *DedupeReport) error {
 	var err error
 	if report.Duplicates, report.Managed, err = managed.split(report.Duplicates, report); err != nil {
 		return err
 	}
-	return classifyForeignDuplicates(exceptions, today, used, managed, report)
+	return classifyForeignDuplicates(exceptions, today, used, generated, managed, report)
 }
 
 // classifyForeignDuplicates partitions the foreign duplicate groups of a report: ForeignExcepted by active exceptions, ForeignManaged when
 // every location lies in engine text (managedTexts.split), ForeignDuplicates otherwise.
-func classifyForeignDuplicates(exceptions []config.Exception, today time.Time, used []bool, managed *managedTexts, report *DedupeReport) error {
+func classifyForeignDuplicates(exceptions []config.Exception, today time.Time, used []bool, generated *foreignExceptionIndex, managed *managedTexts, report *DedupeReport) error {
 	groups := report.ForeignDuplicates
 	open := make([]DuplicateGroup, 0, len(groups))
 	for i := 0; i < len(groups) && i < maxDuplicatePairs; i++ {
-		group, allExcepted := classifyDuplicateGroup(groups[i], managed.root, exceptions, today, used, true)
+		group, allExcepted := classifyDuplicateGroup(groups[i], managed.root, exceptions, today, used, generated, true)
 		if allExcepted {
 			report.ForeignExcepted = append(report.ForeignExcepted, group)
 		} else {

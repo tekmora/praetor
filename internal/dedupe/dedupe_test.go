@@ -1890,8 +1890,8 @@ func two(n int) int {
 		writeFile(t, root, path, "print('fixture')\n")
 		file := filepath.Join(root, path)
 		canned := fmt.Sprintf(`{"duplicates":[
-{"format":"python","lines":7,"tokens":50,"firstFile":{"name":%q,"start":1,"end":7},"secondFile":{"name":%q,"start":10,"end":16}},
-{"format":"python","lines":7,"tokens":50,"firstFile":{"name":%q,"start":30,"end":36},"secondFile":{"name":%q,"start":50,"end":56}}]}`, file, file, file, file)
+{"format":"python","lines":7,"tokens":50,"fragment":"first","firstFile":{"name":%q,"start":1,"end":7},"secondFile":{"name":%q,"start":10,"end":16}},
+{"format":"python","lines":7,"tokens":50,"fragment":"second","firstFile":{"name":%q,"start":30,"end":36},"secondFile":{"name":%q,"start":50,"end":56}}]}`, file, file, file, file)
 		testsupport.UseFakeJscpd(t, "")
 		t.Setenv("PRAETOR_TEST_FAKE_JSCPD_REPORT_CONTENT", canned)
 	}

@@ -9,14 +9,17 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/adopt"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/dedupe"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
+// runDedupe runs the dedupe subcommand that args name, and prints the usage without one.
 func runDedupe(args []string) error {
 	if len(args) == 0 {
 		printDedupeUsage()
@@ -31,6 +34,8 @@ func runDedupe(args []string) error {
 		return runDedupeScan(subArgs)
 	case "cadence":
 		return runDedupeCadence(subArgs)
+	case "exceptions":
+		return runDedupeExceptions(subArgs)
 	default:
 		if isHelpToken(sub) {
 			printDedupeUsage()
@@ -40,13 +45,167 @@ func runDedupe(args []string) error {
 	}
 }
 
+// printDedupeUsage prints the subcommands of dedupe.
 func printDedupeUsage() {
 	fmt.Println("Usage: praetorctl dedupe <subcommand> [args]")
 	fmt.Println("\nSubcommands:")
 	fmt.Println("  " + dedupeScanSynopsis)
 	fmt.Println("                                     Scan repository for AST clones and utility sprawl")
+	fmt.Println("  exceptions write --reason=TEXT --category=C [--expires=DATE] [--apply] [--path=.]\n                                     Write generated foreign HISS-19 exceptions")
 	fmt.Println("  cadence [--threshold=20] [--added-lines=1000] [--added-files=10] [--record]")
 	fmt.Println("                                     Trigger a sweep every N commits or on Go source growth")
+}
+
+// runDedupeExceptions runs the subcommand write, the only one there is.
+func runDedupeExceptions(args []string) error {
+	opts, err := parseDedupeExceptionWriteArgs(args)
+	if err != nil {
+		return err
+	}
+	return writeDedupeExceptions(opts)
+}
+
+type dedupeExceptionWriteOptions struct {
+	path, reason, category, expires string
+	apply                           bool
+}
+
+// parseDedupeExceptionWriteArgs reads the options of dedupe exceptions write; reason and category are required.
+func parseDedupeExceptionWriteArgs(args []string) (dedupeExceptionWriteOptions, error) {
+	if len(args) == 0 || args[0] != "write" {
+		return dedupeExceptionWriteOptions{}, fmt.Errorf("dedupe exceptions requires the write subcommand")
+	}
+	fs := flag.NewFlagSet("dedupe exceptions", flag.ContinueOnError)
+	pathFlag := fs.String("path", ".", "Repository root to scan")
+	reason := fs.String("reason", "", "Reason why the foreign copy exists")
+	category := fs.String("category", "", "Exception category A, B, C or D")
+	expires := fs.String("expires", "", "Optional exception expiry date")
+	apply := fs.Bool("apply", false, "Write the generated exception file")
+	if _, err := parseInterspersed(fs, args[1:]); err != nil {
+		return dedupeExceptionWriteOptions{}, err
+	}
+	if strings.TrimSpace(*reason) == "" || strings.TrimSpace(*category) == "" {
+		return dedupeExceptionWriteOptions{}, errors.New("dedupe exceptions requires --reason and --category")
+	}
+	return dedupeExceptionWriteOptions{path: positionalAt(fs.Args(), 0, *pathFlag), reason: *reason, category: *category, expires: *expires, apply: *apply}, nil
+}
+
+// writeDedupeExceptions scans the repository and shows what the generated file would hold; with --apply it writes it.
+func writeDedupeExceptions(opts dedupeExceptionWriteOptions) error {
+	dir := opts.path
+	today := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	report, err := dedupe.ScanRepoWithOptions(ctx, dedupe.ScanOptions{RepoPath: dir, Managed: engineTexts(ctx, dir), Today: today})
+	if err != nil {
+		return fmt.Errorf("dedupe exceptions scan failed: %w", err)
+	}
+	if report.ForeignSkipped != "" {
+		return fmt.Errorf("dedupe exceptions not written: the foreign clone scan did not run: %s", report.ForeignSkipped)
+	}
+	existing, err := dedupe.LoadDedupeExceptions(ctx, dir, today)
+	if err != nil {
+		return err
+	}
+	entries, change, err := buildDedupeExceptionEntries(report, existing, opts.reason, opts.category, opts.expires, today)
+	if err != nil {
+		return err
+	}
+	data, err := dedupe.RenderDedupeExceptions(entries)
+	if err != nil {
+		return err
+	}
+	mode := "dry run"
+	if opts.apply {
+		if err := util.WriteFileConfined(dir, dedupe.DedupeExceptionsFileName, data, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", dedupe.DedupeExceptionsFileName, err)
+		}
+		mode = "applied"
+	}
+	fmt.Printf("Dedupe exceptions %s: %d entries, %d added, %d stale removed\n", mode, len(entries), change.added, change.stale)
+	return nil
+}
+
+// dedupeExceptionChange is what a write does to the file.
+type dedupeExceptionChange struct{ added, stale int }
+
+// buildDedupeExceptionEntries is the content of the generated file after a scan, and what differs from existing.
+func buildDedupeExceptionEntries(report *dedupe.DedupeReport, existing []dedupe.DedupeFileException, reason, category, expires string, today time.Time) ([]dedupe.DedupeFileException, dedupeExceptionChange, error) {
+	days, ok := config.ExceptionCategoryDays(category)
+	if !ok {
+		return nil, dedupeExceptionChange{}, fmt.Errorf("invalid exception category %q", category)
+	}
+	if expires == "" {
+		expires = today.AddDate(0, 0, days).Format(config.ExceptionDateLayout)
+	}
+	// The options are checked on their own: a run that adds no entry would not notice a wrong one.
+	if err := config.ValidateExceptions([]config.Exception{{Rule: config.ExceptionRuleDedupe, Path: "options", Fingerprint: "00000000",
+		Reason: reason, Category: category, Entered: today.Format(config.ExceptionDateLayout), Expires: expires}}, today); err != nil {
+		return nil, dedupeExceptionChange{}, fmt.Errorf("options of the write: %w", err)
+	}
+	if expires < today.Format(config.ExceptionDateLayout) {
+		return nil, dedupeExceptionChange{}, fmt.Errorf("--expires %s is over", expires)
+	}
+	present, covered := collectDedupeExceptionCandidates(report)
+	return mergeDedupeExceptionEntries(present, covered, existing, reason, category, expires, today)
+}
+
+type dedupeExceptionKey struct{ path, group string }
+
+// collectDedupeExceptionCandidates counts the places of each foreign group in each file, and names the files whose places the manifest
+// excuses, all of them: those need no generated entry.
+func collectDedupeExceptionCandidates(report *dedupe.DedupeReport) (map[dedupeExceptionKey]int, map[dedupeExceptionKey]bool) {
+	present := make(map[dedupeExceptionKey]int)
+	covered := make(map[dedupeExceptionKey]bool)
+	groups := append(append([]dedupe.DuplicateGroup{}, report.ForeignDuplicates...), report.ForeignExcepted...)
+	for _, group := range groups {
+		open := make(map[string]bool)
+		for _, loc := range group.Locations {
+			if loc.Root == "" {
+				present[dedupeExceptionKey{path: loc.Path, group: group.Hash}]++
+				open[loc.Path] = open[loc.Path] || !loc.InManifest
+			}
+		}
+		for path, needs := range open {
+			covered[dedupeExceptionKey{path: path, group: group.Hash}] = !needs
+		}
+	}
+	return present, covered
+}
+
+// mergeDedupeExceptionEntries keeps the entries that still apply with their reason and dates, and adds one for each file and group without.
+func mergeDedupeExceptionEntries(present map[dedupeExceptionKey]int, covered map[dedupeExceptionKey]bool, existing []dedupe.DedupeFileException, reason, category, expires string, today time.Time) ([]dedupe.DedupeFileException, dedupeExceptionChange, error) {
+	var change dedupeExceptionChange
+	entries := make([]dedupe.DedupeFileException, 0, len(present))
+	kept := make(map[dedupeExceptionKey]bool, len(present))
+	for _, entry := range existing {
+		entryKey := dedupeExceptionKey{path: entry.Path, group: entry.Group}
+		places, ok := present[entryKey]
+		if !ok || covered[entryKey] {
+			continue
+		}
+		entry.Places = places
+		entries = append(entries, entry)
+		kept[entryKey] = true
+	}
+	for entryKey, places := range present {
+		if kept[entryKey] || covered[entryKey] {
+			continue
+		}
+		entries = append(entries, dedupe.DedupeFileException{
+			Path: entryKey.path, Group: entryKey.group, Places: places,
+			Reason: reason, Category: category, Entered: today.Format(config.ExceptionDateLayout), Expires: expires,
+		})
+		change.added++
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Path != entries[j].Path {
+			return entries[i].Path < entries[j].Path
+		}
+		return entries[i].Group < entries[j].Group
+	})
+	change.stale = len(existing) - len(kept)
+	return entries, change, dedupe.ValidateDedupeExceptions(entries, today)
 }
 
 // dedupeScanSynopsis is the argument form of `dedupe scan`, shared by the dedupe usage and
@@ -241,7 +400,7 @@ func printForeignDuplicates(report *dedupe.DedupeReport) {
 	for i, d := range report.ForeignDuplicates {
 		fmt.Printf("  [%d] %s, %d lines (hash: %s):\n", i+1, d.Language, d.LOC, d.Hash)
 		for _, loc := range d.Locations {
-			location := formatDedupeLocation(loc) + engineNote(loc)
+			location := formatDedupeLocation(loc) + engineNote(loc) + exceptionNote(loc)
 			if loc.Expired != "" {
 				fmt.Printf("      - %s (root: %s; its %s exception expired on %s)\n", location, loc.Root, config.ExceptionRuleDedupe, loc.Expired)
 				continue
@@ -253,6 +412,14 @@ func printForeignDuplicates(report *dedupe.DedupeReport) {
 			}
 		}
 	}
+}
+
+// exceptionNote is the text a finding shows behind a copy that an exception names without holding for it.
+func exceptionNote(loc dedupe.FileLocation) string {
+	if loc.ExceptionNote == "" {
+		return ""
+	}
+	return " [" + loc.ExceptionNote + "]"
 }
 
 // formatDedupeLocation renders one clone location as path:line or path:start-end through dedupe.FormatFileLocation.
@@ -304,6 +471,9 @@ func printExceptedBlocks(title string, excepted []dedupe.DuplicateGroup) {
 		for _, exc := range d.Exceptions {
 			fmt.Printf("      excepted until %s by the exceptions entry (rule %s, %s): %s\n",
 				exc.Expires, config.ExceptionRuleDedupe, exc.Path, exc.Reason)
+			if exc.Note != "" {
+				fmt.Printf("      note: %s\n", exc.Note)
+			}
 		}
 	}
 }
