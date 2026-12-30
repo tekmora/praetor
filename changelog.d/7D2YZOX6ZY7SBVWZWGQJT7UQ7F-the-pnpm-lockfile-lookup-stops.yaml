@@ -1,0 +1,2 @@
+type: fixed
+title: The pnpm lockfile lookup stops at the nearest workspace, so an unreadable directory above a complete source tree is no longer an error
