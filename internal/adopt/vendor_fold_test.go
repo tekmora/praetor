@@ -1,6 +1,7 @@
 package adopt
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,7 +119,7 @@ func TestFoldAuthoredVendorContext_Boundary_DryRunProjectionsAndEndings(t *testi
 	// The Cursor rule frontmatter is compile-context's frame, not text a person added.
 	const cursor = ".cursor/rules/hiss-invariants.mdc"
 	edited := agentcontext.ProjectionFrame(cursor) + agents + "- Cursor note.\n"
-	if got := vendorOnlyText(edited, agents, agentcontext.ProjectionFrame(cursor)); got != "- Cursor note." {
+	if got := vendorOnlyText(cursor, edited, agents, ""); got != "- Cursor note." {
 		t.Fatalf("edited Cursor projection folded %q, want only its added line", got)
 	}
 }
@@ -151,7 +152,7 @@ func assertFoldForProjectionFrame(t *testing.T, agents string, frameFor func(str
 
 	const cursor = ".cursor/rules/hiss-invariants.mdc"
 	editedCursor := frameFor(cursor) + note + "\n"
-	if only := vendorOnlyText(editedCursor, agents, agentcontext.ProjectionFrame(cursor)); only != note {
+	if only := vendorOnlyText(cursor, editedCursor, agents, ""); only != note {
 		t.Fatalf("Cursor vendorOnlyText = %q, want %q", only, note)
 	}
 
@@ -162,5 +163,47 @@ func assertFoldForProjectionFrame(t *testing.T, agents string, frameFor func(str
 	})
 	if same := fold(t, unedited, priorVendorProjections{}); same != agents || unedited.fold != nil {
 		t.Fatalf("unedited frame folded %q (fold=%v)", same, unedited.fold)
+	}
+}
+
+// TestVendorOnlyText_AuthoredLinksStay: the links of a file a person wrote are not touched.
+func TestVendorOnlyText_AuthoredLinksStay(t *testing.T) {
+	const authored = "# Mine\n\n- [Guide](../docs/guide.md)"
+	if got := vendorOnlyText(".gemini/GEMINI.md", authored, "# Harness\n", ""); got != authored {
+		t.Fatalf("folded %q, want the file as it stands", got)
+	}
+}
+
+// TestFoldAuthoredVendorContext_ProjectionLinks (Order: engine-adopt-windsurf-cap-vmafx-20261229): compile-context prefixes the relative
+// links of a projection in a subdirectory. The full projections of an earlier engine, which match no recorded one, hold no text that
+// AGENTS.md lacks, and a line someone added comes back once, with the link AGENTS.md needs.
+func TestFoldAuthoredVendorContext_ProjectionLinks(t *testing.T) {
+	const cursor, gemini = ".cursor/rules/hiss-invariants.mdc", ".gemini/GEMINI.md"
+	agents := "# Harness\n\n- [Guide](docs/guide.md) and `[code](docs/code.md)`.\n- [Site](https://example.invalid/a), [part](#part).\n\n[ref]: docs/ref.md\n"
+	projection := func(path, up, added string) string {
+		return agentcontext.ProjectionFrame(path) + "\n" + strings.NewReplacer("[Guide](docs/", "[Guide]("+up+"docs/", "[ref]: docs/", "[ref]: "+up+"docs/").Replace(agents) + added
+	}
+	for name, tc := range map[string]struct{ cursorLine, geminiLine, want string }{
+		"nothing added":       {"", "", ""},
+		"one line, two files": {"- [Mine](../../docs/mine.md)\n", "- [Mine](../docs/mine.md)\n", "- [Mine](docs/mine.md)\n"},
+		"one text, two links": {"- [Mine](../../../docs/mine.md)\n", "- [Mine](../docs/mine.md)\n", "- [Mine](../docs/mine.md)\n\n" + fmt.Sprintf(foldNoticeFormat, gemini) + "\n\n- [Mine](docs/mine.md)\n"},
+		"other directory":     {"", "- [Up](../../other/x.md)\n", "- [Up](../other/x.md)\n"},
+		"repository root":     {"", "- [Root](../)\n", "- [Root](./)\n"},
+		"links as they stand": {"- [Guide](docs/guide.md) and `[code](docs/code.md)`.\n", "[ref]: docs/ref.md\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := foldSession(t, false, map[string]string{agentsFile: agents, cursor: projection(cursor, "../../", tc.cursorLine), gemini: projection(gemini, "../", tc.geminiLine)})
+			if err := foldAuthoredVendorContext(t.Context(), s, []string{"cursor", string(clientid.Gemini)}, priorVendorProjections{}, ""); err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := s.agentsSource(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rest, kept := strings.CutPrefix(string(got), agents)
+			if _, added, _ := strings.Cut(rest, "-->\n\n"); !kept || added != tc.want || strings.Count(rest, "<!-- Folded") > 1+strings.Count(tc.want, "<!-- Folded") {
+				t.Fatalf("AGENTS.md got %q, want %q", rest, tc.want)
+			}
+		})
 	}
 }

@@ -15,11 +15,19 @@ import (
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/devcontainer"
 	"github.com/cordanaLLM/praetor/internal/harvester"
+	"github.com/cordanaLLM/praetor/internal/secretscan"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// adoptTimeout bounds one adoption run, including git and scanner subprocesses.
-const adoptTimeout = 2 * time.Minute
+// adoptTimeout bounds one adoption run, including git and scanner subprocesses. Its secret scan reads the full history and has a bound
+// of its own, so the run's bound lies above it: with two minutes for everything the scan of a long history was stopped, and the
+// repository could not be adopted. With --all-missing the repositories share it.
+const adoptTimeout = 2*time.Minute + secretscan.ScanTimeout
+
+// adoptContext is the context of one adoption run.
+func adoptContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), adoptTimeout)
+}
 
 // errAdoptIncomplete prevents a partially successful report from returning success.
 var errAdoptIncomplete = errors.New("adoption completed with errors")
@@ -65,7 +73,7 @@ func runAdopt(args []string) error {
 		*path = fs.Arg(0)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), adoptTimeout)
+	ctx, cancel := adoptContext()
 	defer cancel()
 	resolvedLockSource, err := resolveLockSourceRoot(*lockSource, "--lock-source-root")
 	if err != nil {

@@ -622,6 +622,29 @@ func rewriteRelativeLinks(text string, depth int) string {
 		return text
 	}
 	prefix := strings.Repeat("../", depth)
+	return mapRelativeLinks(text, func(dest string) string { return prefix + dest })
+}
+
+// CanonicalLinks returns text, a projection at the slash-separated path, with its relative links as AGENTS.md writes them:
+// the inverse of rewriteRelativeLinks. A relative link that does not carry the prefix of the directory depth stays as it is, and one to the
+// root itself, or to a heading of its page, becomes ./ and ./#heading.
+func CanonicalLinks(path, text string) string {
+	depth := strings.Count(path, "/")
+	if depth <= 0 {
+		return text
+	}
+	prefix := strings.Repeat("../", depth)
+	return mapRelativeLinks(text, func(dest string) string {
+		rest, found := strings.CutPrefix(dest, prefix)
+		if found && (rest == "" || strings.HasPrefix(rest, "#")) {
+			return "./" + rest
+		}
+		return rest
+	})
+}
+
+// mapRelativeLinks replaces the destination of every relative link and reference definition outside code by move of it.
+func mapRelativeLinks(text string, move func(dest string) string) string {
 	lines := strings.Split(text, "\n")
 	var fence util.MarkdownFence
 	for i := 0; i < len(lines) && i < maxCanonicalLines; i++ {
@@ -630,17 +653,17 @@ func rewriteRelativeLinks(text string, depth int) string {
 			continue
 		}
 		if sub := refDefRe.FindStringSubmatch(lines[i]); len(sub) == 4 {
-			newDest := rewriteDestination(sub[2], prefix)
+			newDest := rewriteDestination(sub[2], move)
 			lines[i] = sub[1] + newDest + sub[3]
 			continue
 		}
-		lines[i] = rewriteInlineLinks(lines[i], prefix)
+		lines[i] = rewriteInlineLinks(lines[i], move)
 	}
 	return strings.Join(lines, "\n")
 }
 
 // rewriteInlineLinks finds inline links and images on line outside code spans and rewrites their destinations.
-func rewriteInlineLinks(line, prefix string) string {
+func rewriteInlineLinks(line string, move func(string) string) string {
 	spans := util.MarkdownCodeSpans(line, maxSpansPerLine)
 	matches := util.MarkdownLinkRe.FindAllStringSubmatchIndex(line, -1)
 	if len(matches) == 0 {
@@ -656,7 +679,7 @@ func rewriteInlineLinks(line, prefix string) string {
 			continue
 		}
 		rawDest := line[m[4]:m[5]]
-		rewritten := rewriteInlineDest(rawDest, prefix)
+		rewritten := rewriteInlineDest(rawDest, move)
 		if rewritten != rawDest {
 			line = line[:m[4]] + rewritten + line[m[5]:]
 		}
@@ -665,8 +688,8 @@ func rewriteInlineLinks(line, prefix string) string {
 }
 
 // rewriteInlineDest parses the destination component from raw destination text (which may
-// include an optional title in quotes) and applies prefix if relative.
-func rewriteInlineDest(raw, prefix string) string {
+// include an optional title in quotes) and applies move if relative.
+func rewriteInlineDest(raw string, move func(string) string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return raw
@@ -688,12 +711,12 @@ func rewriteInlineDest(raw, prefix string) string {
 	} else {
 		dest = trimmed
 	}
-	return leading + rewriteDestination(dest, prefix) + rest + trailing
+	return leading + rewriteDestination(dest, move) + rest + trailing
 }
 
-// rewriteDestination prefixes a single destination if relative to the repository root.
+// rewriteDestination applies move to a single destination if it is relative.
 // Destinations starting with #, /, or a URL scheme remain unchanged.
-func rewriteDestination(dest, prefix string) string {
+func rewriteDestination(dest string, move func(string) string) string {
 	if dest == "" {
 		return ""
 	}
@@ -705,7 +728,7 @@ func rewriteDestination(dest, prefix string) string {
 	if raw == "" || strings.HasPrefix(raw, "#") || strings.HasPrefix(raw, "/") || urlSchemeRe.MatchString(raw) {
 		return dest
 	}
-	rewritten := prefix + raw
+	rewritten := move(raw)
 	if hasAngle {
 		return "<" + rewritten + ">"
 	}

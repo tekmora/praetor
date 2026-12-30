@@ -1,0 +1,2 @@
+type: fixed
+title: "praetorctl adopt --force no longer appends lines of .cursor and .gemini projections to AGENTS.md because their links start with ../, which pushed it over the size limit of Windsurf; and it no longer stops the secret scan of a long history after two minutes"

@@ -506,3 +506,23 @@ func TestCompileContent_RelativeLinks_Boundary(t *testing.T) {
 		}
 	}
 }
+
+// TestCanonicalLinks: the links of a projection come back as AGENTS.md writes them, code, addresses and foreign links as they are.
+func TestCanonicalLinks(t *testing.T) {
+	const source = "[a](docs/a.md \"t\") ![b](<docs/b c.png>) [c](#c) [d](/d) [e](https://example.invalid/e) `[f](docs/f.md)` [g](../g.md)\n[h]: docs/h.md\n"
+	for path, depth := range map[string]int{"CLAUDE.md": 0, ".gemini/GEMINI.md": 1, ".cursor/rules/hiss-invariants.mdc": 2} {
+		if got := CanonicalLinks(path, rewriteRelativeLinks(source, depth)); got != source {
+			t.Errorf("%s: %q, want %q", path, got, source)
+		}
+	}
+	for text, want := range map[string]string{
+		"[a](../a.md) [b](b.md)":                 "[a](../a.md) [b](b.md)",
+		"[root](../../) [top](../../#top)":       "[root](./) [top](./#top)",
+		"[root](<../../>)\n[r]: ../../\n":        "[root](<./>)\n[r]: ./\n",
+		"[up](../../../x.md) and `[c](../../c)`": "[up](../x.md) and `[c](../../c)`",
+	} {
+		if got := CanonicalLinks(".cursor/rules/x.mdc", text); got != want {
+			t.Errorf("%q became %q, want %q", text, got, want)
+		}
+	}
+}
