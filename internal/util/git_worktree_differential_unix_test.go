@@ -3,9 +3,14 @@
 package util
 
 import (
+	"context"
+	"fmt"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func platformDifferentialFixtures() []gitFixture {
@@ -21,4 +26,20 @@ func platformDifferentialFixtures() []gitFixture {
 			}
 		})},
 	}
+}
+
+// gitVersionAtLeast reports whether the installed git is at least major.minor.
+func gitVersionAtLeast(t *testing.T, major, minor int) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "--version").Output()
+	if err != nil {
+		t.Fatalf("git --version: %v", err)
+	}
+	var gotMajor, gotMinor int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "git version %d.%d", &gotMajor, &gotMinor); err != nil {
+		t.Fatalf("parse git version %q: %v", out, err)
+	}
+	return gotMajor > major || (gotMajor == major && gotMinor >= minor)
 }

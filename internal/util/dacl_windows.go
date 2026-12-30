@@ -82,6 +82,7 @@ func withDACL(sddl string, fn func(dacl uintptr) error) error {
 	// SAFETY: text is the NUL-terminated UTF-16 string UTF16PtrFromString returned and sd a
 	// local the call writes the descriptor address into; both are converted to uintptr inside
 	// the call expression, so they stay valid for the whole system call (unsafe.Pointer rule 4).
+	// #nosec G103 -- Win32 in- and out-parameter, live locals; see SAFETY above.
 	if ok, _, callErr := procConvertStringSDToSD.Call(uintptr(unsafe.Pointer(text)), sddlRevision1,
 		uintptr(unsafe.Pointer(&sd)), 0); ok == 0 {
 		return fmt.Errorf("util: convert security descriptor %q: %w", sddl, callErr)
@@ -92,6 +93,7 @@ func withDACL(sddl string, fn func(dacl uintptr) error) error {
 	// SAFETY: present, dacl and defaulted are locals that outlive the call, converted inside the
 	// call expression (unsafe.Pointer rule 4); sd is the descriptor converted above, freed only
 	// by the deferred LocalFree after fn has used the DACL that points into it.
+	// #nosec G103 -- Win32 out-parameters, live locals; see SAFETY above.
 	if ok, _, callErr := procGetSecurityDescriptorDacl.Call(sd, uintptr(unsafe.Pointer(&present)),
 		uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&defaulted))); ok == 0 {
 		return fmt.Errorf("util: read DACL of %q: %w", sddl, callErr)
@@ -116,6 +118,7 @@ func setNamedDACL(path, sddl string) error {
 	return withDACL(sddl, func(dacl uintptr) error {
 		// SAFETY: name is the NUL-terminated UTF-16 path UTF16PtrFromString returned, kept alive
 		// by the closure and converted inside the call expression (unsafe.Pointer rule 4).
+		// #nosec G103 -- Win32 in-parameter, live local; see SAFETY above.
 		if code, _, _ := procSetNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), seFileObject, info, //nolint:errcheck // the API returns its error as the result code, checked below
 			0, 0, dacl, 0); code != 0 {
 			return fmt.Errorf("util: set DACL of %q: %w", path, syscall.Errno(code))
@@ -172,13 +175,11 @@ func writeDACHandle(file *os.File, dir bool) (syscall.Handle, error) {
 	var opened, named syscall.ByHandleFileInformation
 	if err := errors.Join(syscall.GetFileInformationByHandle(syscall.Handle(file.Fd()), &opened),
 		syscall.GetFileInformationByHandle(handle, &named)); err != nil {
-		syscall.CloseHandle(handle) //nolint:errcheck // closing after a failed identity read
-		return 0, fmt.Errorf("util: identify %q to set its DACL: %w", file.Name(), err)
+		return 0, errors.Join(fmt.Errorf("util: identify %q to set its DACL: %w", file.Name(), err), syscall.CloseHandle(handle))
 	}
 	if opened.VolumeSerialNumber != named.VolumeSerialNumber || opened.FileIndexHigh != named.FileIndexHigh ||
 		opened.FileIndexLow != named.FileIndexLow {
-		syscall.CloseHandle(handle) //nolint:errcheck // closing a handle on the wrong object
-		return 0, fmt.Errorf("util: %q changed before its DACL could be set", file.Name())
+		return 0, errors.Join(fmt.Errorf("util: %q changed before its DACL could be set", file.Name()), syscall.CloseHandle(handle))
 	}
 	return handle, nil
 }
@@ -206,6 +207,7 @@ func namedDACLString(path string) (string, error) {
 	var dacl, sd uintptr
 	// SAFETY: name is the NUL-terminated UTF-16 path UTF16PtrFromString returned; dacl and sd are
 	// locals the call writes, all converted inside the call expression (unsafe.Pointer rule 4).
+	// #nosec G103 -- Win32 in- and out-parameters, live locals; see SAFETY above.
 	if code, _, _ := procGetNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), seFileObject, //nolint:errcheck // the API returns its error as the result code, checked below
 		daclSecurityInformation, 0, 0, uintptr(unsafe.Pointer(&dacl)), 0, uintptr(unsafe.Pointer(&sd))); code != 0 {
 		return "", fmt.Errorf("util: read DACL of %q: %w", path, syscall.Errno(code))
@@ -220,15 +222,18 @@ func formatDACL(sd uintptr, what string) (string, error) {
 	var text *uint16
 	// SAFETY: text is a local the call writes the address of a LocalAlloc'ed string into,
 	// converted inside the call expression (unsafe.Pointer rule 4).
+	// #nosec G103 -- Win32 out-parameter, live local; see SAFETY above.
 	if ok, _, callErr := procConvertSDToStringSD.Call(sd, sddlRevision1, daclSecurityInformation,
 		uintptr(unsafe.Pointer(&text)), 0); ok == 0 {
 		return "", fmt.Errorf("util: format DACL of %q: %w", what, callErr)
 	}
 	// SAFETY: text was allocated by the system with LocalAlloc, which LocalFree takes back by its
 	// address as a handle; it is freed once, after the last read below.
+	// #nosec G103 -- LocalFree takes the address as a handle; see SAFETY above.
 	defer syscall.LocalFree(syscall.Handle(unsafe.Pointer(text))) //nolint:errcheck // frees the string
 	// SAFETY: maxSDDLChars returns the index of the string's NUL terminator, which the system
 	// writes inside the allocation, so the slice covers only characters before it.
+	// #nosec G103 -- the slice ends at the string's NUL; see SAFETY above.
 	return syscall.UTF16ToString(unsafe.Slice(text, maxSDDLChars(text))), nil
 }
 
@@ -238,6 +243,7 @@ func maxSDDLChars(text *uint16) int {
 	const limit = 1 << 16
 	// SAFETY: the system NUL-terminates the string inside its allocation, and the loop below
 	// reads no element past the first NUL, so no character beyond the allocation is read.
+	// #nosec G103 -- no element past the first NUL is read; see SAFETY above.
 	chars := unsafe.Slice(text, limit)
 	for i, c := range chars {
 		if c == 0 {
@@ -278,6 +284,7 @@ func userTrustee(sid string) (string, error) {
 	// SAFETY: text is the NUL-terminated UTF-16 string UTF16PtrFromString returned and sd a
 	// local the call writes the descriptor address into; both are converted to uintptr inside
 	// the call expression, so they stay valid for the whole system call (unsafe.Pointer rule 4).
+	// #nosec G103 -- Win32 in- and out-parameter, live locals; see SAFETY above.
 	if ok, _, callErr := procConvertStringSDToSD.Call(uintptr(unsafe.Pointer(text)), sddlRevision1,
 		uintptr(unsafe.Pointer(&sd)), 0); ok == 0 {
 		return "", fmt.Errorf("util: convert the DACL naming %s: %w", sid, callErr)

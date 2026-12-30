@@ -7,6 +7,7 @@
 package contextopt
 
 import (
+	"errors"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -39,8 +40,7 @@ func markClaimPendingDelete(t *testing.T, dir string) (closeHandle func()) {
 	// (unsafe.Pointer rule 4); its 4 bytes cover FILE_DISPOSITION_INFO, a single BOOLEAN.
 	if ok, _, callErr := setInfo.Call(uintptr(handle), fileDispositionInfo,
 		uintptr(unsafe.Pointer(&disposition)), unsafe.Sizeof(disposition)); ok == 0 {
-		_ = syscall.CloseHandle(handle)
-		t.Fatalf("mark claim pending delete: %v", callErr)
+		t.Fatalf("mark claim pending delete: %v", errors.Join(callErr, syscall.CloseHandle(handle)))
 	}
 	closed := false
 	closeHandle = func() {

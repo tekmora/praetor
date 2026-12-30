@@ -1439,6 +1439,12 @@ make verify-all
 make sandbox-verify REF=HEAD
 ```
 
+golangci-lint and gosec read only the files the host builds. `make windows-source-checks` runs both pinned
+tools for the Windows build from any host, over the packages that `make lint` and `make sec` walk, nested modules
+included, and is part of `make verify-all`. So a finding in a Windows-only file, or in code that only Unix files
+use, shows before someone pushes from Windows. A file that imports `"C"` is left out. `TestWindowsSourceChecks`
+holds the commands.
+
 The `*-changed` targets compare committed `HEAD` against `BASE` and use exactly
 the same scope and process runner as pre-push. `make verify-all` retains the full
 repository checks. Independent checks run with at most three workers; command
