@@ -42,6 +42,7 @@ func TestReviewedWorkflowCommit(t *testing.T) {
 	}{
 		{PluranoHoristesLicenceAction, PluranoHoristesLicenceWorkflowSHA, true},
 		{PluranoHoristesLicenceAction, formerLicenceSHA, true},
+		{PluranoHoristesLicenceAction, PluranoHoristesHookCopyWorkflowSHA, true}, // that commit left this workflow alone
 		{PluranoHoristesLicenceAction, rawForgeSHA, false},
 		{PluranoHoristesLicenceAction, PluranoHoristesSecretScanWorkflowSHA, false},
 		{PluranoHoristesSecretScanAction, formerLicenceSHA, false},

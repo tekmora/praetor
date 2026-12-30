@@ -90,7 +90,7 @@ runs (`forge.UseWorkflowReader`, `TestDispatchGivesEveryCommandTheReader`,
 
 For the five known `plurano/horistes` workflows (`licence.yml`, `secret-scan.yml`,
 `release-please.yml`, `hook-copy.yml` and `workflow-check.yml`), each engine pin
-has an embedded job definition, which also serves the former commits listed below.
+has an embedded job definition, which also serves the other commits listed below.
 Any other full SHA requires a forge read. Praetor compares that commit with the workflow repository's default branch and
 reads the file only for an `identical` or `behind` result. Every nested
 `./.github/workflows/...` call uses the repository and commit of the workflow
@@ -106,8 +106,9 @@ reader never consults the CLI login (`TestRulesAuditRemoteReadsWithItsFlags`,
 `TestRemoteReaderChecksOrigin`).
 
 The definition serves every commit the engine lists as reviewed
-(`reviewedWorkflowCommits` in `internal/forge/workflow_reviewed.go`): each pin, and
-the former licence pin `5a2700ef`. A commit is listed after someone has read the file
+(`reviewedWorkflowCommits` in `internal/forge/workflow_reviewed.go`): each pin, for
+the licence workflow `5a2700ef` and `87c37408`, and for the hook copy workflow
+`c9632c6f` and `c3ff9778`. A commit is listed after someone has read the file
 at it and found its inputs and job names in the definition. A listed commit needs no
 forge read, so an audit without a token, an offline audit, the merge queue check and
 the commands that write a ruleset treat it as they treat the pin

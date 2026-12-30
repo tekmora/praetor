@@ -49,8 +49,8 @@ const (
 	// PluranoHoristesHookCopyAction is the reusable workflow path called for hook copy drift checks in plurano-owned repositories.
 	PluranoHoristesHookCopyAction = "plurano/horistes/.github/workflows/hook-copy.yml"
 	// PluranoHoristesHookCopyWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/hook-copy.yml
-	// pinned for hook copy drift verification (read 2026-10-26).
-	PluranoHoristesHookCopyWorkflowSHA = "c9632c6f9a06ccd560ffe4e1637649bcf19221db"
+	// pinned for hook copy drift verification (read 2026-12-30).
+	PluranoHoristesHookCopyWorkflowSHA = "87c374082a3d1b97c74d5d0d69ec4d8fdc91e0dd"
 	// PluranoHoristesWorkflowCheckAction is the reusable workflow path called for workflow checks in plurano-owned repositories.
 	PluranoHoristesWorkflowCheckAction = "plurano/horistes/.github/workflows/workflow-check.yml"
 	// PluranoHoristesWorkflowCheckWorkflowSHA is the commit SHA of plurano/horistes .github/workflows/workflow-check.yml
@@ -124,7 +124,7 @@ jobs:
 `
 
 // horistesHookCopyWorkflowYAML mirrors plurano/horistes .github/workflows/hook-copy.yml at
-// PluranoHoristesHookCopyWorkflowSHA (read 2026-10-26), limited to inputs and the job name
+// PluranoHoristesHookCopyWorkflowSHA (read 2026-12-30), limited to inputs and the job name
 // needed to compute check contexts.
 const horistesHookCopyWorkflowYAML = `on:
   workflow_call:
