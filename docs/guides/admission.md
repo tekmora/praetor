@@ -527,9 +527,11 @@ Use named local mode for steps that require the workstation checkout or stdin.
 
 One Go build cache on the executor serves every run: a cache of its own for each run would be compiled
 anew every time, which costs a step minutes. Where `go` is on the executor, the session asks it for the
-cache before the step and removes the oldest entries until the cache holds at most 8 GiB. Only files named
-as entries go, and none that was changed within the last two hours, so an entry read within the last hour
-stays: Go sets the time of an entry it reads when that is over an hour old. A step that sets `GOCACHE`
+cache before the step and removes the oldest entries until the entries take at most 8 GiB. Only files named
+as entries go, a hash of 64 hex digits in a folder of two, so other data in the same folder stays. The
+programs that `go run` and `go tool` keep there are neither counted nor removed. An entry that was changed
+within the last two hours stays as well, and so does one read within the last hour: Go sets the time of an
+entry it reads when that is over an hour old. A step that sets `GOCACHE`
 itself has its own cache, which admission does not trim. The trim runs only where a step starts, so it
 frees nothing on a held executor: what has to shrink there without a step needs a job of the executor's own.
 

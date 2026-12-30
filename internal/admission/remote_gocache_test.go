@@ -83,25 +83,36 @@ func trimCache(t *testing.T, cache, capKiB string) []string {
 	return left
 }
 
+// cacheEntry is the path of an entry as Go names it, in the folder of the first two digits of its hash.
+func cacheEntry(folder, kind string) string {
+	return folder + "/" + strings.Repeat(folder, 32) + "-" + kind
+}
+
 // TestRemoteWorkspace_TrimsGoCache removes the oldest entries of a build cache over its cap before the step: never an entry
 // changed within the last two hours, never a file that is no entry, and nothing from a cache under its cap.
 func TestRemoteWorkspace_TrimsGoCache(t *testing.T) {
-	const oldest, older, recent, other = "00/aa-d", "01/bb-a", "02/cc-d", "00/notes.txt" // other: no entry, though it lies among them
+	oldest, older, recent := cacheEntry("00", "d"), cacheEntry("01", "a"), cacheEntry("02", "d")
+	// Of someone who keeps more than the cache there: in a folder of any name, in one named like a folder of the cache, and a hash in a
+	// folder of two characters that are no hex digits.
+	foreign := []string{"00/notes.txt", "backup/important-d", "de/Anlage-a", "de/" + strings.Repeat("0", 63) + "-a", "zz/" + strings.Repeat("0", 64) + "-d"}
+	left := func(entries ...string) []string { return slices.Sorted(slices.Values(append(entries, foreign...))) }
 	for _, tc := range []struct {
 		name, cap string
 		want      []string
 	}{
-		{"under its cap", "4096", []string{oldest, other, older, recent}},
-		{"over by one entry: the oldest goes", "150", []string{other, older, recent}},
-		{"far over: what is recent and what is no entry stay", "1", []string{other, recent}},
-		{"no trim", "0", []string{oldest, other, older, recent}},
+		{"under its cap", "4096", left(oldest, older, recent)},
+		{"over by one entry: the oldest goes", "150", left(older, recent)},
+		{"far over: what is recent and what is no entry stay", "1", left(recent)},
+		{"no trim", "0", left(oldest, older, recent)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := filepath.Join(t.TempDir(), "go build") // a blank in the path
+			cache := filepath.Join(t.TempDir(), "ab", "go build") // a blank in the path, and a folder above named like one of the cache
 			plantCacheEntry(t, cache, oldest, 72*time.Hour)
 			plantCacheEntry(t, cache, older, 3*time.Hour)
 			plantCacheEntry(t, cache, recent, 90*time.Minute)
-			plantCacheEntry(t, cache, other, 72*time.Hour)
+			for _, name := range foreign {
+				plantCacheEntry(t, cache, name, 96*time.Hour)
+			}
 			if got := trimCache(t, cache, tc.cap); !slices.Equal(got, tc.want) {
 				t.Errorf("cap %s KiB: left %q, want %q", tc.cap, got, tc.want)
 			}
@@ -111,7 +122,7 @@ func TestRemoteWorkspace_TrimsGoCache(t *testing.T) {
 
 // TestRemoteWorkspace_TrimsGoCacheBehindALink trims a cache whose own path is a link, and follows none inside it.
 func TestRemoteWorkspace_TrimsGoCacheBehindALink(t *testing.T) {
-	const entry, inside = "00/aa-d", "01/bb-d"
+	entry, inside := cacheEntry("00", "d"), cacheEntry("01", "d")
 	folder, elsewhere := t.TempDir(), t.TempDir()
 	cache, link := filepath.Join(folder, "real"), filepath.Join(folder, "link")
 	plantCacheEntry(t, cache, entry, 72*time.Hour)

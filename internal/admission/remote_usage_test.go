@@ -83,6 +83,7 @@ func TestRemoteProbe_SlowDu(t *testing.T) {
 	if !errors.Is(first.usedErr, errStillReading) || time.Since(start) > 8*time.Second {
 		t.Fatalf("first probe: %+v after %s", first, time.Since(start))
 	}
+	first.free = workspaceFloorBytes // the slow du alone holds it, whatever room this disk has
 	if admit, text := workspaceGate(20, first, workspaceFloorBytes); admit ||
 		!strings.Contains(text, "workspace use unread: du is still reading the folder; next: wait, a later reading") {
 		t.Errorf("held by name: %v %q", admit, text)
