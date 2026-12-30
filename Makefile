@@ -264,6 +264,31 @@ sec: nosec-justified
 	python3 -B .config/lefthook/scripts/security_scope.py -- $(GO_SECURITY_TOOL) gosec -conf .gosec.json
 	$(GO_SECURITY_TOOL) gosec -conf .gosec.json -tags apicompatgate ./tools/apicompat/gate/
 
+# lint and sec read the files the host builds, so on Linux no finding in a Windows-only file, or in
+# code only Unix files use, showed before a push from Windows was refused (#2321). This target runs
+# both pinned tools for Windows from any host, over the packages lint and sec walk: this module, the
+# files behind the tag apicompatgate and each nested module. The tools are built for the host first:
+# `go tool` under GOOS=windows would build the tool itself for Windows. CGO_ENABLED=0 leaves out
+# files that import "C": there is no Windows C compiler here, and no such file for Windows.
+WINDOWS_CHECK_DIR := $(BIN_DIR)/windows-source-checks
+WINDOWS_LINT := "$(CURDIR)/$(WINDOWS_CHECK_DIR)/golangci-lint$(EXE_SUFFIX)" run --allow-serial-runners --config "$(CURDIR)/.golangci.yml"
+WINDOWS_GOSEC := "$(CURDIR)/$(WINDOWS_CHECK_DIR)/gosec$(EXE_SUFFIX)" -conf "$(CURDIR)/.gosec.json"
+
+.PHONY: windows-source-checks
+verify-all: windows-source-checks
+windows-source-checks: export GOOS := windows
+windows-source-checks: export CGO_ENABLED := 0
+windows-source-checks:
+	@mkdir -p $(WINDOWS_CHECK_DIR)
+	env -u GOOS -u CGO_ENABLED go build -modfile=tools/lint/go.mod -o $(WINDOWS_CHECK_DIR)/ github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+	env -u GOOS -u CGO_ENABLED go build -modfile=tools/go/go.mod -o $(WINDOWS_CHECK_DIR)/ github.com/securego/gosec/v2/cmd/gosec
+	$(WINDOWS_LINT)
+	python3 -B .config/lefthook/scripts/security_scope.py -- $(WINDOWS_GOSEC)
+	$(WINDOWS_GOSEC) -tags apicompatgate ./tools/apicompat/gate/
+	for module in $(NESTED_GO_MODULES); do \
+		(cd $$module && $(WINDOWS_LINT) && $(WINDOWS_GOSEC) ./...) || exit 1; \
+	done
+
 flavor-audit: state-init
 	go run ./cmd/standardsctl flavor audit .
 
