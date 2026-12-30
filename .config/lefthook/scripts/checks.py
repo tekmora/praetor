@@ -490,42 +490,81 @@ def package_relative(path, directory):
         raise HookError(f"Go package directory is outside the checked snapshot: {path}") from error
 
 
+def _resolve_test_embeds(directory, packages):
+    """Go resolves test embed patterns only when listing tests."""
+    def unresolved(pkg):
+        """Identify packages whose test embed patterns still need file lists."""
+        return (pkg.get("TestEmbedPatterns") and not pkg.get("TestEmbedFiles")
+                or pkg.get("XTestEmbedPatterns") and not pkg.get("XTestEmbedFiles"))
+
+    pending = {pkg["ImportPath"]: pkg for pkg in packages if unresolved(pkg)}
+    if not pending:
+        return
+    fields = "-json=ImportPath,TestEmbedFiles,XTestEmbedFiles"
+    listed = decode_packages(run(["go", "list", "-test", fields, *pending], cwd=directory,
+                                 env=clean_env()))
+    for pkg in listed:
+        # Ignore the extra test binaries and recompiled variants from -test.
+        original = pending.get(pkg["ImportPath"])
+        if original is not None:
+            original.update(pkg)
+            if not unresolved(original):
+                del pending[pkg["ImportPath"]]
+    if pending:
+        raise HookError("Incomplete Go test embed listing: " + ", ".join(sorted(pending)))
+
+
+def _go_importers(packages, changed):
+    """Follow production imports to closure, then include one layer of test importers."""
+    production = set(changed)
+    for _ in range(len(packages)):
+        previous = len(production)
+        for pkg in packages:
+            if production.intersection(pkg.get("Imports", [])):
+                production.add(pkg["ImportPath"])
+        if len(production) == previous:
+            break
+    return production.union(pkg["ImportPath"] for pkg in packages
+                            if production.intersection(pkg.get("TestImports", []))
+                            or production.intersection(pkg.get("XTestImports", [])))
+
+
 def go_packages(directory, names, reverse=False):
-    if not (directory / "go.mod").exists():
+    """Select packages affected by source, configuration or embedded input changes."""
+    if not names or not (directory / "go.mod").exists():
         return []
-    relevant = [name for name in names if Path(name).suffix in GO_EXTENSIONS
-                or "/testdata/" in name]
+    sources = {name for name in names if Path(name).suffix in GO_EXTENSIONS}
     full = any(name in GO_CONFIG or name.startswith(".config/semgrep/") for name in names)
-    if not names:
-        return []
     # Embedded inputs can be markdown or any other suffix. Inspect Go's actual
     # EmbedFiles metadata before concluding that documentation has no consumers.
     packages = decode_packages(run(["go", "list", "-json", "./..."], cwd=directory,
                                    env=clean_env()))
-    selected = set()
+    if not full:
+        _resolve_test_embeds(directory, packages)
+    production = set()
+    tests = set()
     for pkg in packages:
         relative = package_relative(pkg["Dir"], directory)
         prefix = "" if relative == "." else relative + "/"
-        embedded = [prefix + item for field in ("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles")
-                    for item in pkg.get(field, [])]
+        local = {name for name in sources if Path(name).parent.as_posix() == relative}
+        fixtures = {name for name in names if name.startswith(prefix + "testdata/")}
+        test_files = {prefix + item for field in ("TestGoFiles", "XTestGoFiles")
+                      for item in pkg.get(field, [])}
+        embedded = {prefix + item for item in pkg.get("EmbedFiles", [])}
+        test_embeds = {prefix + item for field in ("TestEmbedFiles", "XTestEmbedFiles")
+                       for item in pkg.get(field, [])}
         patterns = any(pkg.get(field) for field in
                        ("EmbedPatterns", "TestEmbedPatterns", "XTestEmbedPatterns"))
-        deleted_input = patterns and any(name.startswith(prefix) and not (directory / name).exists()
-                                         for name in names)
-        if full or any(Path(name).parent.as_posix() == relative for name in relevant) \
-                or any(name.startswith(prefix + "testdata/") for name in relevant) \
-                or set(embedded).intersection(names) or deleted_input:
-            selected.add(pkg["ImportPath"])
-    if reverse:
-        for _ in range(len(packages)):
-            previous = len(selected)
-            for pkg in packages:
-                imports = pkg.get("Imports", []) + pkg.get("TestImports", []) + pkg.get("XTestImports", [])
-                if selected.intersection(imports):
-                    selected.add(pkg["ImportPath"])
-            if len(selected) == previous:
-                break
-    return sorted(selected)
+        deleted_input = any(not (directory / name).exists() for name in names
+                            if name in fixtures or (patterns and name.startswith(prefix)))
+        # Only known test inputs stop here. Unlisted sources and deletions stay conservative.
+        if full or local - test_files or embedded.intersection(names) or deleted_input:
+            production.add(pkg["ImportPath"])
+        elif local or fixtures or test_embeds.intersection(names):
+            tests.add(pkg["ImportPath"])
+    if reverse and production and not full:
+        production = _go_importers(packages, production)
+    return sorted(production | tests)
 
 
 def local_package_patterns(directory, packages):
@@ -622,8 +661,11 @@ def source_checks(directory, names, gate="all", base=None, receipt_check=None):
     tool_module_check(directory, names, gate=gate)
     packages = go_packages(directory, names, reverse=True)
     governance = governance_commands(directory, names, bool(packages), base=base)
-    full_gate = gate == "all" and any(cmd[3:4] == ["audit"] for cmd in governance)
-    if full_gate:
+    audit = gate == "all" and any(cmd[3:4] == ["audit"] for cmd in governance)
+    # Only strict pushes supply a receipt check. They need a receipt even without an audit.
+    push_receipt = gate == "all" and receipt_check is not None and (directory / ".standards.yaml").is_file()
+    full_gate = audit or push_receipt
+    if audit:
         # The Make target initializes only absent state, then audits it strictly.
         # Finish before parallel flavor checks and the later receipt pipeline.
         run([make_program(), "--no-print-directory", "state-audit"], cwd=directory,
@@ -677,12 +719,18 @@ def gate_timeout(report):
     return seconds + GATE_LAUNCH_MARGIN
 
 
+def race_packages_arg(packages):
+    """Bind receipt verification and issuance to the same explicit Go scope."""
+    return "--race-packages=" + (",".join(packages) or "none")
+
+
 def run_full_gate(directory, packages=None):
+    """Run the gate with the selected race scope and verify its receipt."""
     command = [*CLI, "gate"]
     report = run([*command, "deadline", "--json"], cwd=directory, env=clean_env(),
                  timeout=GATE_QUERY_TIMEOUT)
     timeout = gate_timeout(report)
-    scope = [] if packages is None else ["--race-packages=" + (",".join(packages) or "none")]
+    scope = [] if packages is None else [race_packages_arg(packages)]
     for subcommand in ("run", "verify"):
         args = scope if subcommand == "run" else []
         run([*command, subcommand, "--path=.", *args], cwd=directory, env=clean_env(),

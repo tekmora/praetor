@@ -7590,5 +7590,125 @@ class ScannerFixtureFiles(unittest.TestCase):
             self.assertEqual((repo / "go.mod").read_bytes(), b"module example.test/fixture\n")
 
 
+class PushReceiptRoutingTests(unittest.TestCase):
+    """Drive the push protocol through real governance selection and receipt storage."""
+
+    head, base, tree = "a" * 40, "b" * 40, "c" * 40
+    names = ["mkdocs.yml", "docs/presets/mkdocs/mkdocs.yml", "tools/figures/checks.test.mjs"]
+
+    def setUp(self):
+        """Prepare a Git snapshot and capture receipt operations."""
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.snapshot = root / "snapshot"
+        self.snapshot.mkdir()
+        (self.snapshot / ".standards.yaml").touch()
+        self.receipt = root / "receipts" / (self.head + ".json")
+        self.receipt.parent.mkdir()
+        self.commands = []
+        stack.enter_context(mock.patch("hooks.outgoing_base", return_value=self.base))
+        for name in ("check_outgoing_secrets", "guard", "verify_live_state", "check_private_history", "check_refactor_range",
+                     "check_docstring_range", "check_merge_range", "check_commit_message_range",
+                     "check_signature_range", "check_whitespace_range", "file_checks"):
+            stack.enter_context(mock.patch("hooks." + name))
+        stack.enter_context(mock.patch("hooks.snapshot", return_value=contextlib.nullcontext(self.snapshot)))
+        stack.enter_context(mock.patch("hooks.push_base", return_value=self.base))
+        stack.enter_context(mock.patch("hooks.git", side_effect=self.git))
+        stack.enter_context(mock.patch("hooks.run", side_effect=self.process))
+        stack.enter_context(mock.patch("checks.run", side_effect=self.process))
+        stack.enter_context(mock.patch("checks.go_packages", return_value=[]))
+        stack.enter_context(mock.patch("checks.make_program", return_value="make"))
+        self.jobs = stack.enter_context(mock.patch("checks.parallel"))
+
+    def git(self, *args):
+        """Run Git in the fixture repository."""
+        return {self.head + "^{commit}": self.head, self.head + "^{tree}": self.tree,
+                "praetor-receipts": str(self.receipt.parent)}[args[-1]].encode()
+
+    def process(self, argv, **kwargs):
+        """Record gate calls and simulate receipt creation and verification."""
+        if argv[:2] == ["git", "cat-file"]:
+            return b"commit"
+        if argv[:2] == ["git", "rev-parse"]:
+            return self.base.encode()
+        if argv[1:3] == ["forge", "verify-receipt"]:
+            self.commands.append(argv[1:])
+            if self.receipt.read_bytes() == b"invalid":
+                raise HookError("pin mismatch")
+        if argv[3:4] == ["gate"]:
+            self.commands.append(argv[3:])
+            if argv[4] == "run":
+                (self.snapshot / ".standards-receipt.json").write_bytes(b"fresh")
+        return b'{"timeout_seconds": 480}'
+
+    def push(self, destination="topic", names=None):
+        """Exercise the push path for the requested destination and files."""
+        protocol = f"refs/heads/topic {self.head} refs/heads/{destination} {self.base}\n"
+        with mock.patch("hooks.sys.stdin", io.StringIO(protocol)), \
+                mock.patch("hooks.changed", return_value=self.names if names is None else names):
+            pre_push("origin")
+
+    def verification(self):
+        """Build the expected check for this head, tree and race scope."""
+        return ["forge", "verify-receipt", f"--path={self.snapshot}", f"--receipt={self.receipt.absolute()}",
+                f"--head={self.head}", f"--tree={self.tree}", "--race-packages=none"]
+
+    def assert_fresh_receipt(self, *prior):
+        """Require one gate run and a newly written receipt."""
+        self.assertEqual(self.commands, [*prior, ["gate", "deadline", "--json"],
+                                         ["gate", "run", "--path=.", "--race-packages=none"],
+                                         ["gate", "verify", "--path=."]])
+        self.assertEqual(self.receipt.read_bytes(), b"fresh")
+
+    def test_missing_receipt(self):
+        """Create a receipt when none exists."""
+        self.push()
+        self.assertEqual(self.jobs.call_args_list[0].args[0], [])
+        self.assert_fresh_receipt()
+
+    def test_new_head_with_unchanged_tree_needs_its_own_receipt(self):
+        """Require a new receipt even when only the commit changes."""
+        self.push(names=[])
+        self.assert_fresh_receipt()
+
+    def test_valid_receipt(self):
+        """Reuse a receipt that verifies for the pushed commit."""
+        self.receipt.write_bytes(b"valid")
+        self.push()
+        self.assertEqual(self.commands, [self.verification()])
+        self.assertEqual(self.receipt.read_bytes(), b"valid")
+
+    def test_invalid_receipt(self):
+        """Replace a receipt that fails verification."""
+        self.receipt.write_bytes(b"invalid")
+        self.push()
+        self.assert_fresh_receipt(self.verification())
+
+    def test_config_still_audits_and_runs_one_gate(self):
+        """Keep the configuration audit without running the gate twice."""
+        self.push(names=[".standards.yaml"])
+        governance = self.jobs.call_args_list[0].args[0]
+        self.assertIn([*checks.CLI, "audit", "--base=" + self.base, "--touched=.standards.yaml"], governance)
+        self.assert_fresh_receipt()
+
+    def test_checkpoint_ignores_receipts(self):
+        """Keep checkpoints independent of receipt state."""
+        self.receipt.write_bytes(b"invalid")
+        self.push("checkpoint/topic")
+        self.assertEqual(self.commands, [])
+
+    def test_incremental_docs_check_skips_gate(self):
+        """Leave receipt generation to the push path."""
+        self.assertFalse(source_checks(self.snapshot, self.names, base=self.base))
+        self.assertEqual(self.commands, [])
+
+    def test_push_without_manifest_skips_gate(self):
+        """Skip gate execution in a repository without a manifest."""
+        (self.snapshot / ".standards.yaml").unlink()
+        self.push()
+        self.assertEqual(self.commands, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
