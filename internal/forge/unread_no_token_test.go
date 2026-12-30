@@ -31,6 +31,9 @@ func auditWithLogin(t *testing.T, refusal string) context.Context {
 	return WithWorkflowAudit(t.Context(), access.Reader)
 }
 
+// laterHookCopySHA is a commit of plurano/horistes whose hook-copy.yml is the same blob as at the pin (read 2026-12-29).
+const laterHookCopySHA = "c3ff977859f38a48bc564a4f86200407a339ce67"
+
 // TestReviewedWorkflowCommit: the pin and former pins of a workflow are reviewed, and no other commit is, one listed for another workflow included.
 func TestReviewedWorkflowCommit(t *testing.T) {
 	for _, tc := range []struct {
@@ -43,6 +46,10 @@ func TestReviewedWorkflowCommit(t *testing.T) {
 		{PluranoHoristesLicenceAction, PluranoHoristesSecretScanWorkflowSHA, false},
 		{PluranoHoristesSecretScanAction, formerLicenceSHA, false},
 		{"plurano/horistes/.github/workflows/unknown.yml", formerLicenceSHA, false},
+		{PluranoHoristesHookCopyAction, PluranoHoristesHookCopyWorkflowSHA, true},
+		{PluranoHoristesHookCopyAction, laterHookCopySHA, true},
+		{PluranoHoristesHookCopyAction, rawForgeSHA, false},
+		{PluranoHoristesReleasePleaseAction, laterHookCopySHA, false}, // that commit changed this workflow
 	} {
 		if got := reviewedWorkflowCommit(util.PinnedAction{Action: tc.action, SHA: tc.sha}); got != tc.want {
 			t.Errorf("%s@%s: reviewed %t", tc.action, tc.sha, got)

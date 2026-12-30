@@ -22,7 +22,7 @@ var reviewedWorkflowCommits = map[string][]string{
 	PluranoHoristesLicenceAction:       {"e429c986e0a0b9db975894f63936cb8e72fc2eed", "5a2700ef8898bc377f0f9d13d5c95abf54f0fa4c"},
 	PluranoHoristesSecretScanAction:    {"c736fac69552061fb795ac49951c5284a3f5d041"},
 	PluranoHoristesReleasePleaseAction: {"c9632c6f9a06ccd560ffe4e1637649bcf19221db"},
-	PluranoHoristesHookCopyAction:      {"c9632c6f9a06ccd560ffe4e1637649bcf19221db"},
+	PluranoHoristesHookCopyAction:      {"c9632c6f9a06ccd560ffe4e1637649bcf19221db", "c3ff977859f38a48bc564a4f86200407a339ce67"},
 	PluranoHoristesWorkflowCheckAction: {"0cf1751b0a80090b6385098500fdacf377b3cdef"},
 }
 

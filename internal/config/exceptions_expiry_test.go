@@ -10,6 +10,34 @@ import (
 	"time"
 )
 
+// readDay is the day a case is read on: today, or the entered date when that is later, since a date after today is refused.
+func readDay(entered string, today time.Time) time.Time {
+	if day, err := time.Parse(ExceptionDateLayout, entered); err == nil && day.After(today) {
+		return day
+	}
+	return today
+}
+
+// TestValidateExceptionsEnteredAfterToday: the expiry cap counts from entered, so a date after today must not move it.
+func TestValidateExceptionsEnteredAfterToday(t *testing.T) {
+	today := time.Date(2026, 10, 21, 18, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ entered, expires, want string }{
+		{"2026-10-21", "2026-10-24", ""},
+		{"2026-10-22", "2026-10-25", ""}, // the writer's day can be one ahead of the runner's
+		{"2026-10-23", "2026-10-24", "entered 2026-10-23 lies after today, 2026-10-21"},
+		{"2027-10-21", "2027-10-24", "entered 2027-10-21 lies after today, 2026-10-21"},
+	} {
+		entry := validException()
+		entry.Category, entry.Entered, entry.Expires = "B", tc.entered, tc.expires
+		err := ValidateExceptions([]Exception{entry}, today)
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("entered %s, expires %s: %v, want %q", tc.entered, tc.expires, err, tc.want)
+		}
+	}
+}
+
+// TestValidateExceptionsCategoryCaps holds each category to its interval from the entry date, or from today without one; the
+// category field wins over one that the reason names.
 func TestValidateExceptionsCategoryCaps(t *testing.T) {
 	today := time.Date(2026, 10, 21, 18, 0, 0, 0, time.UTC)
 	cases := []struct{ name, category, reason, entered, expires, want string }{
@@ -49,7 +77,7 @@ func TestValidateExceptionsCategoryCaps(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := validException()
 			entry.Category, entry.Reason, entry.Entered, entry.Expires = tc.category, tc.reason, tc.entered, tc.expires
-			err := ValidateExceptions([]Exception{entry}, today)
+			err := ValidateExceptions([]Exception{entry}, readDay(tc.entered, today))
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -72,6 +100,7 @@ func TestExceptionWarningDaysReasonCategory(t *testing.T) {
 	}
 }
 
+// TestValidateExceptionsHISS18CategoryCutoff asks for a category from the cutoff date on, also for a workflow trigger exception.
 func TestValidateExceptionsHISS18CategoryCutoff(t *testing.T) {
 	today := time.Date(2026, 10, 21, 18, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -93,7 +122,7 @@ func TestValidateExceptionsHISS18CategoryCutoff(t *testing.T) {
 				Reason:   "workflow must run on every branch push",
 				Expires:  tc.expires,
 			}
-			err := ValidateExceptions([]Exception{entry}, today)
+			err := ValidateExceptions([]Exception{entry}, readDay(tc.entered, today))
 			if tc.want == "" && err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
