@@ -234,6 +234,7 @@ func TestGolangciFunlen_Boundary_OneLineEitherSide(t *testing.T) {
 	}
 }
 
+// TestContributorTemplateIdentity rejects obsolete owner names and hidden PR preview text.
 func TestContributorTemplateIdentity(t *testing.T) {
 	for _, path := range contributorTemplates(t) {
 		data, err := os.ReadFile(path)
