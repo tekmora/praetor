@@ -1,0 +1,2 @@
+type: fixed
+title: Commit and PR checks use Git trailers and exact tool footers and badges to avoid flagging human co-authors and wrapped prose
