@@ -120,8 +120,8 @@ func TestAdopt_Negative_EditedPriorLefthookPreserved(t *testing.T) {
 // lefthookLanguageSets are the language sets lefthook.yml renders distinct jobs for.
 var lefthookLanguageSets = []hisscatalog.Language{0, hisscatalog.LanguageGo, hisscatalog.LanguageRust, lefthookJobLanguages}
 
-// beforeCommitMessageName names the recorded rendering of a shape from before the commit-msg job.
-func beforeCommitMessageName(shape lefthookShape, checkpoint bool) string {
+// shapeName names a shape in the name of a recorded rendering.
+func shapeName(shape lefthookShape, checkpoint bool) string {
 	name := "governance"
 	switch shape.languages {
 	case hisscatalog.LanguageGo:
@@ -139,7 +139,12 @@ func beforeCommitMessageName(shape lefthookShape, checkpoint bool) string {
 			name += part.name
 		}
 	}
-	return "before-commit-msg-" + name + ".lefthook.yml"
+	return name
+}
+
+// beforeCommitMessageName names the recorded rendering of a shape from before the commit-msg job.
+func beforeCommitMessageName(shape lefthookShape, checkpoint bool) string {
+	return "before-commit-msg-" + shapeName(shape, checkpoint) + ".lefthook.yml"
 }
 
 // Positive (Order: engine-adoption-commit-msg-render-20261229): the rendering before the commit-msg job is recorded for every shape
@@ -159,6 +164,22 @@ func TestPriorLefthookDigests_Positive_EveryShapeBeforeCommitMessageJob(t *testi
 			former := recorded[name]
 			if !isPriorLefthookConfig(former) || strings.Contains(string(former), "commit-msg:") {
 				t.Errorf("%s: the rendering before the job is not recorded", name)
+			}
+		}
+	}
+}
+
+// Positive: the rendering whose REUSE job named the action is recorded for every shape with that job, so no unedited copy is taken for an
+// edited one because its languages were forgotten.
+func TestPriorLefthookDigests_Positive_EveryShapeWithTheReuseAction(t *testing.T) {
+	recorded := readPriorLefthookFixtures(t)
+	for _, languages := range lefthookLanguageSets {
+		for flags := range 4 {
+			shape := lefthookShape{languages: languages, toolGovuln: flags&1 != 0 && languages&hisscatalog.LanguageGo != 0}
+			name := "reuse-action-named-" + shapeName(shape, flags&2 != 0) + ".lefthook.yml"
+			former := string(recorded[name])
+			if !isPriorLefthookConfig([]byte(former)) || !strings.Contains(former, "fsfe/reuse-action") || !strings.Contains(former, "commit-msg:") {
+				t.Errorf("%s: the rendering that names the action is not recorded", name)
 			}
 		}
 	}

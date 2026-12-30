@@ -68,7 +68,6 @@ var writtenOutsideEngineTexts = []struct {
 	{"build and forge configuration, data", []string{
 		"Makefile", ".config/praetor/engine.mk", "lefthook.yml", ".gitignore", ".gitattributes", ".node-version", ".coderabbit.yaml",
 		".devcontainer/devcontainer.json", ".github/rulesets/main.json", ".github/actionlint.yaml", ".config/labels.yaml",
-		".config/reuse/requirements.txt",
 	}},
 }
 

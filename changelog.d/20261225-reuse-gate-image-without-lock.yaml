@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: changed
+title: "Run `praetorctl adopt` to get the hosted REUSE gate from the pinned `fsfe/reuse` image, which takes an unedited `.config/reuse/requirements.txt` out, and keep one licence gate as the licensing guide says"
+breaking: true

@@ -200,7 +200,7 @@ func RenderReviewHoldStep(_ bool) string {
 		"          GH_TOKEN: ${{ github.token }}\n" +
 		"          PR_NUMBER: ${{ github.event.pull_request.number }}\n" +
 		"          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n" +
-		"        run: |\n" + indentReviewScript(reviewHoldScript)
+		"        run: |\n" + IndentRunScript(reviewHoldScript)
 }
 
 // RenderReviewCheckStep renders the gate-check step for heavy matrix legs.
@@ -228,7 +228,8 @@ func RenderReviewCheckStep() string {
 		"          exit 1\n"
 }
 
-// indentReviewScript nests shared Bash under a workflow step's literal run scalar.
-func indentReviewScript(script string) string {
+// IndentRunScript nests a shared Bash script under a workflow step's literal run scalar, at the
+// indentation of a step in a job.
+func IndentRunScript(script string) string {
 	return "          " + strings.ReplaceAll(strings.TrimSuffix(script, "\n"), "\n", "\n          ") + "\n"
 }

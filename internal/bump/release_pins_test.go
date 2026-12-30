@@ -167,7 +167,9 @@ func assertEngineRunsReusePin(t *testing.T, actions []ActionCandidate) {
 	if err != nil {
 		t.Fatalf("read compliance.yml: %v", err)
 	}
-	if !strings.Contains(string(compliance), "bin/reuse\" lint") && !strings.Contains(string(compliance), "reuse lint") {
+	// The Compliance step runs the image of the REUSE project with the lint command
+	// (internal/adopt, TestComplianceRunsTheEmittedReuseGate).
+	if !strings.Contains(string(compliance), supplychain.ReuseImageName+"@") || !strings.Contains(string(compliance), "\"$REUSE_IMAGE\" lint") {
 		t.Error("praetor's own CI must run reuse lint")
 	}
 }

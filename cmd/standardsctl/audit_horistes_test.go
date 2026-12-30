@@ -262,9 +262,11 @@ func TestAuditHoristesOfflineBehindAMergeQueue(t *testing.T) {
 	policy.StatusContexts = []string{offlineCheck}
 	skipped("a conditional queued call whose check the policy declares", "Gate", offlineCheck)
 
-	// What the audit reads of a workflow the queue leaves out is a finding as before.
+	// What the audit reads of a workflow the queue leaves out is a finding, unless a queued workflow reports the check too.
 	writeFixtureFile(t, root, ".github/workflows/ci.yml", horistesCall+"  gate:\n    name: Gate\n    runs-on: x\n    steps: [{run: make}]\n")
-	mustErrContain(t, audit("Gate", offlineCheck), "ci.yml: no merge_group trigger, so Gate never")
+	skipped("a read job whose check the queued job reports", "Gate", offlineCheck)
+	writeFixtureFile(t, root, ".github/workflows/ci.yml", horistesCall+"  late:\n    name: Late\n    runs-on: x\n    steps: [{run: make}]\n")
+	mustErrContain(t, audit("Gate", offlineCheck, "Late"), "ci.yml: no merge_group trigger, so Late never")
 }
 
 // rulesetGate writes the ruleset that policy renders for checks into root and runs the ruleset gate on it.

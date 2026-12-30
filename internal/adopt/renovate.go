@@ -478,6 +478,7 @@ func publishRenovateConfig(ctx context.Context, s *adoptSession, rel string, dat
 			return fmt.Errorf("update %s: %w", rel, err)
 		}
 	}
+	s.planDryRunWrite(rel, merged)
 	action, detail := renovatePublishDetail(managed, len(merge.declared))
 	if merge.files != "" {
 		action, detail = actionMerge, merge.files

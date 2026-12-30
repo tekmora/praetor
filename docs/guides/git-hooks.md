@@ -680,11 +680,11 @@ cases in `internal/adopt/hooks_gomod_test.go`, which run the job lines against s
 
 A root that carries `REUSE.toml` or `.reuse/dep5`, in a repository that does not decline
 `reuse-gate`, also gets a `reuse-lint` pre-commit
-job (`reuseLintCommand`): `reuse lint` with the reuse major that `fsfe/reuse-action@v6` runs in
-the hosted REUSE gate adoption writes beside it
+job (`reuseLintCommand`): `reuse lint` with reuse 6, the major of the
+[image the hosted REUSE gate](licensing-gates.md#the-pinned-image) adoption writes beside it runs
 ([what adoption scaffolds](../adoption.md#what-adoption-scaffolds-automatically)). It skips,
-saying why, where reuse is not installed or the root has lost both markers, and fails, naming the
-pin, on another reuse major. A `lefthook.yml` adoption wrote before the root gained or lost the
+saying why, where reuse is not installed or the root has lost both markers, and fails on another
+reuse major, naming the major it needs and the hosted workflow. A `lefthook.yml` adoption wrote before the root gained or lost the
 markers is migrated without `--force`, keeping its checkpoint jobs.
 `TestReuseLintCommand_RunsTheLintAtThePinnedMajor` in `internal/adopt/reuse_gate_test.go` runs
 the line against a stub reuse, and `TestReuseLintCommand_Negative_UnlabelledFileFailsTheJob`

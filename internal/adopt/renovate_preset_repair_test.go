@@ -853,11 +853,11 @@ func TestSharedPresetDeadlineAtEveryCheck(t *testing.T) {
 	t.Fatal("the context was checked more often than the test ends it")
 }
 
-// TestSharedPresetUnreadablePaths pins that managed paths that cannot be read, here a workflow that is no YAML beside
-// REUSE.toml, replace no finding. A preset that is not judged asks for none; beside a judged one the finding keeps its
+// TestSharedPresetUnreadablePaths pins that managed paths that cannot be read, here a folder in the place of a
+// managed source file, replace no finding. A preset that is not judged asks for none; beside a judged one the finding keeps its
 // severity, the repair is by hand, and without a finding the error is the answer, never a pass.
 func TestSharedPresetUnreadablePaths(t *testing.T) {
-	const why = "check existing REUSE jobs: "
+	const why = "inspect tools/markdownlint/assets.go: "
 	drifted := presetAdopter([]string{writtenFilesEntry, writtenEngineEntry}, []string{edited(t, writtenPinEntry, "{40}", "{39}")})
 	for _, tc := range []struct {
 		name, document, begins string
@@ -870,8 +870,8 @@ func TestSharedPresetUnreadablePaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := presetHistory(t, "renovate.json", tc.document, tc.document)
-			mustWrite(t, filepath.Join(root, "REUSE.toml"), "version = 1\n")
-			mustWrite(t, filepath.Join(root, ".github/workflows/broken.yml"), "a: [\n b: {{ x }}\n")
+			mustWrite(t, filepath.Join(root, ".standards.yaml"), "facets: [\"docs:seo-portal\"]\n")
+			mustWrite(t, filepath.Join(root, "tools/markdownlint/assets.go/a-folder"), "")
 			mustWrite(t, filepath.Join(root, ".standards.lock"), "pinned_version: v0.0.0+bbbbbbbbbbbb\n")
 			message, failed := gateOf(answering(t, http.StatusOK, presetFixture(t)), t, root)
 			want := tc.begins

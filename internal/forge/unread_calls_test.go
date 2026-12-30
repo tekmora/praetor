@@ -160,7 +160,8 @@ func TestUnreadCallsBehindAMergeQueue(t *testing.T) {
 }
 
 // TestQueueFindingsLeaveOutCallsNotRead: offline, a call not read is no queue finding, whoever else reports the check, and the audit names it as
-// not checked. What the engine did read stays a finding, also beside such a call in one file and under one job name.
+// not checked. What the engine did read stays a finding, also beside such a call in one file and under one job name, unless a queued
+// workflow reports the same check.
 func TestQueueFindingsLeaveOutCallsNotRead(t *testing.T) {
 	const local = "    name: Licence\n    uses: ./.github/workflows/called.yml\n"
 	called := "on: workflow_call\njobs:\n  x:\n    runs-on: x\n    steps: [{run: make}]\n"
@@ -174,8 +175,10 @@ func TestQueueFindingsLeaveOutCallsNotRead(t *testing.T) {
 		{"call that no required check names", map[string]string{"ci.yml": unreadCallWorkflow("Other")}, nil, false},
 		{"queued job of the same name", map[string]string{"ci.yml": unreadCallWorkflow("Licence"), "called.yml": called,
 			"queued.yml": "on: [pull_request, merge_group]\njobs:\n  local:\n" + local}, nil, true},
-		{"read job of the same name in the file", map[string]string{"ci.yml": unreadCallWorkflow("Licence") + "  local:\n" + local, "called.yml": called,
-			"queued.yml": "on: [pull_request, merge_group]\njobs:\n  local:\n" + local}, []string{"Licence / x"}, true},
+		{"read job of the same name in the file", map[string]string{"ci.yml": unreadCallWorkflow("Licence") + "  local:\n" + local, "called.yml": called},
+			[]string{"Licence / x"}, true},
+		{"read job a queued one reports too", map[string]string{"ci.yml": unreadCallWorkflow("Licence") + "  local:\n" + local, "called.yml": called,
+			"queued.yml": "on: [pull_request, merge_group]\njobs:\n  local:\n" + local}, nil, true},
 		{"read job in another file", map[string]string{"ci.yml": unreadCallWorkflow("Licence"), "called.yml": called, "late.yml": "on: pull_request\njobs:\n  local:\n" + local}, []string{"Licence / x"}, true},
 	} {
 		unread := NewUnreadCalls([]byte(`{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Licence / x"}]}}]}`))

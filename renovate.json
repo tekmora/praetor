@@ -62,6 +62,16 @@
     },
     {
       "customType": "regex",
+      "description": "REUSE image: ReuseImageVersion and ReuseImageDigest in internal/supplychain/reuse_lint.go, the one pin the emitted REUSE gate and the Compliance workflow run. Renovate looks up the fsfe/reuse tags on Docker Hub and moves release and manifest digest together. The branch fails CI until the new gate is recorded beside the outgoing ones in priorReuseWorkflowDigests and internal/adopt/testdata/reuse-workflow (TestReuseImageGate_IsRecordedUnderItsDigest names the steps; docs/guides/licensing-gates.md), so adopters holding an outgoing gate still refresh without --force.",
+      "managerFilePatterns": ["/^internal/supplychain/reuse_lint\\.go$/"],
+      "matchStrings": [
+        "ReuseImageVersion = \"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\"[\\s\\S]*?ReuseImageDigest = \"(?<currentDigest>sha256:[0-9a-f]{64})\""
+      ],
+      "depNameTemplate": "docker.io/fsfe/reuse",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
       "description": "The pinned Node release the gate runs the devcontainer CLI with. Renovate moves the version; the per-platform checksums beside it must then be refreshed from the release's SHASUMS256.txt (PRAETOR_UPDATE_NODE_PINS=1 go test ./internal/devcontainer -run TestPinnedNodeMatchesTheRelease), and that test fails the branch until they are.",
       "managerFilePatterns": ["/^internal/devcontainer/cli/node\\.json$/"],
       "matchStrings": ["\"version\": \"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""],
@@ -140,8 +150,7 @@
   "pip-compile": {
     "managerFilePatterns": [
       "/^docs/presets/mkdocs/requirements\\.txt$/",
-      "/^\\.config/hook-lint/requirements\\.txt$/",
-      "/^\\.config/reuse/requirements\\.txt$/"
+      "/^\\.config/hook-lint/requirements\\.txt$/"
     ]
   },
   "packageRules": [
@@ -179,6 +188,13 @@
       "matchFileNames": [".github/workflows/compliance.yml", "internal/supplychain/reuse_lint.go"],
       "matchPackageNames": ["fsfe/reuse-action"],
       "allowedVersions": "/^v\\d+$/",
+      "groupName": "REUSE gate actions"
+    },
+    {
+      "description": "REUSE image: it moves with the action pin, whose major the reuse-lint hook requires (TestReuseImagePin).",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["internal/supplychain/reuse_lint.go"],
+      "matchPackageNames": ["docker.io/fsfe/reuse"],
       "groupName": "REUSE gate actions"
     },
     {
@@ -247,13 +263,13 @@
     {
       "description": "Hook lint toolchain: requirements.txt is the hashed lock the pip-compile manager compiles from requirements.in, so pip_requirements must not rewrite it on its own.",
       "matchManagers": ["pip_requirements"],
-      "matchFileNames": [".config/hook-lint/requirements.txt", ".config/reuse/requirements.txt"],
+      "matchFileNames": [".config/hook-lint/requirements.txt"],
       "enabled": false
     },
     {
       "description": "Hook lint toolchain: black, flake8 and yamllint pins move together, the hashed lock is recompiled, and CI installs it with --require-hashes for make hooks-lint and the portability job's yamllint.",
       "matchManagers": ["pip-compile"],
-      "matchFileNames": [".config/hook-lint/**", ".config/reuse/**"],
+      "matchFileNames": [".config/hook-lint/**"],
       "groupName": "hook lint toolchain"
     },
     {

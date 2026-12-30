@@ -7,115 +7,96 @@ package adopt
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
+	"path"
+	"slices"
 	"strings"
-
-	"github.com/cordanaLLM/praetor/internal/ghworkflow"
-	"go.yaml.in/yaml/v3"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// maxReuseWorkflowBytes bounds one workflow file read for an existing REUSE lint job (HISS-02).
-const maxReuseWorkflowBytes = 4 << 20
+// The hosted gate and the reuse-lint hook go into every repository that declares REUSE, unless its
+// manifest declines reuse-gate. Adoption does not try to recognise a licence gate of the
+// repository's own: a wrong guess there took the licence check away. Where a workflow or a script
+// of the repository holds the word reuse, one warning says two gates may run and how to keep one.
 
-// isReuseLintJob reports whether id or job represents a REUSE lint job:
-// named REUSE lint, REUSE, or running reuse lint / fsfe/reuse-action (#1327).
-func isReuseLintJob(id string, job ghworkflow.Job) bool {
-	if isReuseJobName(id, job.Name) {
-		return true
-	}
-	for i := 0; i < len(job.Steps) && i < ghworkflow.MaxStepsPerJob; i++ {
-		if isReuseStep(job.Steps[i]) {
-			return true
+// reuseWordPaths are where a licence gate of the repository's own would be written or called
+// from: workflows, composite actions and scripts.
+var reuseWordPaths = []string{
+	".github/workflows", ".github/actions",
+	":(glob)**/*.sh", ":(glob)**/*.bash", ":(glob)**/*.ps1", ":(glob)**/scripts/**", ":(glob)**/ci/**",
+	":(glob)**/Makefile", ":(glob)**/*.mk", ":(glob)**/justfile", ":(glob)**/package.json",
+}
+
+// ownedByAdoption reports whether rel is a file of the managed inventory (managedArtifacts).
+func ownedByAdoption(patterns []string, rel string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool {
+		pattern = strings.TrimPrefix(pattern, "/")
+		if strings.HasSuffix(pattern, "/") {
+			return strings.HasPrefix(rel, pattern)
 		}
-	}
-	return false
+		matched, err := path.Match(pattern, rel)
+		return err == nil && matched
+	})
 }
 
-// isReuseJobName reports whether id or name represents a REUSE lint job identifier.
-func isReuseJobName(id, name string) bool {
-	if strings.EqualFold(id, "reuse") || strings.EqualFold(id, "reuse-lint") || strings.EqualFold(id, "reuse_lint") {
-		return true
-	}
-	return strings.EqualFold(name, "REUSE lint") || strings.EqualFold(name, "REUSE") || strings.EqualFold(name, "reuse-lint")
-}
-
-// isReuseStep reports whether step runs reuse lint or uses fsfe/reuse-action.
-func isReuseStep(step ghworkflow.Step) bool {
-	if strings.Contains(step.Run, "reuse lint") {
-		return true
-	}
-	return strings.HasPrefix(strings.TrimSpace(step.Uses), "fsfe/reuse-action")
-}
-
-// workflowDeclaresReuseJob reports whether the workflow content data declares a REUSE lint job.
-func workflowDeclaresReuseJob(data []byte) (bool, error) {
-	var spec ghworkflow.Spec
-	if err := yaml.Unmarshal(data, &spec); err != nil {
-		return false, fmt.Errorf("unmarshal workflow: %w", err)
-	}
-	if len(spec.Jobs) > ghworkflow.MaxJobsPerFile {
-		return false, fmt.Errorf("workflow exceeds %d jobs", ghworkflow.MaxJobsPerFile)
-	}
-	for id, job := range spec.Jobs {
-		if isReuseLintJob(id, job) {
-			return true, nil
+// gitFilesHolding returns, sorted, the files of the checkout that git grep with args names: the tracked ones, and the untracked
+// ones outside the ignore rules. git grep --untracked alone skips a tracked file an ignore rule matches. A file git cannot read is an
+// error: git names it on standard error and answers as if it held nothing.
+func gitFilesHolding(ctx context.Context, repoPath string, args ...string) ([]string, error) {
+	var files []string
+	for _, untracked := range [2]bool{false, true} {
+		command := []string{"grep", "-l", "-z", "--fixed-strings"}
+		if untracked {
+			command = append(command, "--untracked")
 		}
-	}
-	return false, nil
-}
-
-func isCandidateWorkflowEntry(entry os.DirEntry) bool {
-	if entry.IsDir() {
-		return false
-	}
-	name := entry.Name()
-	if name == filepath.Base(reuseWorkflowFile) {
-		return false
-	}
-	return strings.HasSuffix(name, ".yml") || strings.HasSuffix(name, ".yaml")
-}
-
-func workflowFileDeclaresReuseJob(workflowDir string, entry os.DirEntry) (bool, error) {
-	if !isCandidateWorkflowEntry(entry) {
-		return false, nil
-	}
-	path := filepath.Join(workflowDir, entry.Name())
-	data, err := util.ReadFileLimited(path, maxReuseWorkflowBytes)
-	if err != nil {
-		return false, fmt.Errorf("read %s: %w", path, err)
-	}
-	return workflowDeclaresReuseJob(data)
-}
-
-// adopterDeclaresReuseJob reports whether repoPath holds an existing workflow with a job that
-// runs reuse lint, uses fsfe/reuse-action, or is named REUSE lint, excluding Praetor's own
-// unedited reuseWorkflowFile (#1327).
-func adopterDeclaresReuseJob(ctx context.Context, repoPath string) (bool, error) {
-	if ctx == nil {
-		return false, fmt.Errorf("context required")
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	workflowDir := filepath.Join(repoPath, filepath.FromSlash(ghworkflow.Dir))
-	entries, err := os.ReadDir(workflowDir)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("read %s: %w", ghworkflow.Dir, err)
-	}
-	for i := 0; i < len(entries) && i < ghworkflow.MaxFiles; i++ {
-		declares, err := workflowFileDeclaresReuseJob(workflowDir, entries[i])
+		answer, status, err := util.RunGitProbeStatus(ctx, repoPath, util.MaxCommandOutputBytes, append(command, args...)...)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		if declares {
-			return true, nil
+		if said := strings.TrimSpace(string(answer.Stderr)); said != "" {
+			first, _, _ := strings.Cut(said, "\n")
+			return nil, fmt.Errorf("git grep did not read every file: %s", first)
+		}
+		if status == 0 {
+			files = append(files, strings.Split(strings.TrimSuffix(string(answer.Stdout), "\x00"), "\x00")...)
 		}
 	}
-	return false, nil
+	slices.Sort(files)
+	return slices.Compact(files), nil
+}
+
+// filesHoldingReuse returns the files of reuseWordPaths that hold the word reuse in any case,
+// those adoption writes apart. The Makefile counts: adoption owns a block of it, not the whole.
+func (s *adoptSession) filesHoldingReuse(ctx context.Context) ([]string, error) {
+	holding, err := gitFilesHolding(ctx, s.repoPath, append([]string{"-I", "-i", "-w", "-e", "reuse", "--"}, reuseWordPaths...)...)
+	if err != nil || len(holding) == 0 {
+		return nil, err
+	}
+	owned, err := sessionManagedArtifacts(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, name := range holding {
+		if name == makefileName || !ownedByAdoption(owned, name) {
+			files = append(files, name)
+		}
+	}
+	return files, nil
+}
+
+// warnOwnReuseFiles adds the one warning about the files that may hold a second licence gate.
+func (s *adoptSession) warnOwnReuseFiles(ctx context.Context) error {
+	files, err := s.filesHoldingReuse(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case err != nil:
+		s.report.addWarning("whether a licence gate of your own runs beside %s was not searched: %v", reuseWorkflowFile, err)
+	case len(files) > 0:
+		s.report.addWarning("two licence gates now, where %s run(s) one of its own (the word reuse stands there) beside %s "+
+			"and the %s hook: to keep yours only, add %s to %s in %s; to keep this one only, remove yours",
+			strings.Join(files, ", "), reuseWorkflowFile, reuseLintJob, reuseGateStep, "adoption.decline", manifestFile)
+	}
+	return nil
 }
