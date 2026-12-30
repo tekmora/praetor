@@ -40,8 +40,17 @@ type FileLocation struct {
 	Expired  string `json:"expired,omitempty"`
 	// EngineNote says, for a file the engine writes (ScanOptions.Managed), that it holds an earlier engine text, or what ends a finding in it.
 	EngineNote string `json:"engine_note,omitempty"`
+	// ExceptionNote names a generated foreign exception count mismatch.
+	ExceptionNote string `json:"exception_note,omitempty"`
+	// LegacyHash is the hash that the group of this location had while a hash still held line numbers (foreignLegacyHash). An entry that
+	// names it still holds, with a note to write the new one.
+	LegacyHash string `json:"-"`
+	// InManifest says that a live entry of the manifest excuses this copy of a foreign group, whether or not the whole group is excused.
+	InManifest bool `json:"-"`
 	// expiredFingerprint is the fingerprint of the expired entry Expired dates, so two such entries of one file are told apart.
 	expiredFingerprint string
+	// lines is the length of this copy of a foreign group.
+	lines int
 }
 
 // ExceptionEntry records one manifest exception that excuses a duplicate block.
@@ -49,6 +58,7 @@ type ExceptionEntry struct {
 	Path    string `json:"path"`
 	Reason  string `json:"reason"`
 	Expires string `json:"expires"`
+	Note    string `json:"note,omitempty"`
 }
 
 // DuplicateGroup contains instances of duplicated code.
@@ -170,17 +180,7 @@ func ScanRepoWithOptions(ctx context.Context, opts ScanOptions) (*DedupeReport, 
 	if ctx == nil {
 		return nil, errors.New("dedupe scan requires a context")
 	}
-	repoPath, today := normalizeScanOptions(opts)
-	exceptions, err := resolveScanExceptions(ctx, repoPath, opts.Exceptions, today)
-	if err != nil {
-		return nil, err
-	}
-
-	scope, err := sourceFiles(ctx, repoPath)
-	if err != nil {
-		return nil, err
-	}
-	engineMode, err := isEngineRepo(repoPath)
+	prep, err := prepareScan(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -190,38 +190,76 @@ func ScanRepoWithOptions(ctx context.Context, opts ScanOptions) (*DedupeReport, 
 		SprawlItems:          make([]SprawlItem, 0),
 		StaleExceptions:      make([]string, 0),
 		NotCheckedExceptions: make([]string, 0),
-		Unscanned:            scope.unscanned,
+		Unscanned:            prep.scope.unscanned,
 	}
 
 	fset := token.NewFileSet()
 	funcHashMap := make(map[string][]FileLocation)
 	funcLocMap := make(map[string]int)
-	var adopterStarts []adopterGitStart
-
-	for _, relPath := range scannableGoFiles(scope, report) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := scanGoFile(ctx, fset, filepath.Join(repoPath, relPath), relPath, funcHashMap, funcLocMap, engineMode, &adopterStarts, report); err != nil {
-			return nil, err
-		}
+	adopterStarts, err := scanGoSources(ctx, fset, prep, funcHashMap, funcLocMap, report)
+	if err != nil {
+		return nil, err
 	}
 
-	if !engineMode {
+	if !prep.engineMode {
 		resolveAdopterGitSprawl(adopterStarts, report)
 	}
 
-	used := make([]bool, len(exceptions))
-	collectDuplicates(funcHashMap, funcLocMap, exceptions, today, used, report)
-	if err := scanForeign(ctx, repoPath, opts.AcrossRoots, scope, report); err != nil {
+	used := make([]bool, len(prep.exceptions))
+	collectDuplicates(funcHashMap, funcLocMap, prep.exceptions, prep.today, used, report)
+	if err := scanForeign(ctx, prep.repoPath, opts.AcrossRoots, prep.scope, report); err != nil {
 		return nil, fmt.Errorf("scan foreign duplicates: %w", err)
 	}
-	if err := classifyDuplicates(exceptions, today, used, newManagedTexts(repoPath, engineMode, opts.Managed), report); err != nil {
+	if err := classifyDuplicates(prep.exceptions, prep.today, used, prep.generated, newManagedTexts(prep.repoPath, prep.engineMode, opts.Managed), report); err != nil {
 		return nil, err
 	}
-	collectStaleExceptions(exceptions, used, report)
+	collectStaleExceptions(prep.exceptions, used, report)
+	prep.generated.stale(report)
 	calculateScore(report)
 	return report, nil
+}
+
+type scanPreparation struct {
+	repoPath   string
+	today      time.Time
+	exceptions []config.Exception
+	generated  *foreignExceptionIndex
+	scope      sourceScope
+	engineMode bool
+}
+
+func prepareScan(ctx context.Context, opts ScanOptions) (scanPreparation, error) {
+	repoPath, today := normalizeScanOptions(opts)
+	exceptions, err := resolveScanExceptions(ctx, repoPath, opts.Exceptions, today)
+	if err != nil {
+		return scanPreparation{}, err
+	}
+	generatedEntries, err := LoadDedupeExceptions(ctx, repoPath, today)
+	if err != nil {
+		return scanPreparation{}, fmt.Errorf("load %s: %w", DedupeExceptionsFileName, err)
+	}
+	scope, err := sourceFiles(ctx, repoPath)
+	if err != nil {
+		return scanPreparation{}, err
+	}
+	engineMode, err := isEngineRepo(repoPath)
+	if err != nil {
+		return scanPreparation{}, err
+	}
+	return scanPreparation{repoPath: repoPath, today: today, exceptions: exceptions, generated: newForeignExceptionIndex(generatedEntries), scope: scope, engineMode: engineMode}, nil
+}
+
+func scanGoSources(ctx context.Context, fset *token.FileSet, prep scanPreparation, funcHashMap map[string][]FileLocation, funcLocMap map[string]int, report *DedupeReport) ([]adopterGitStart, error) {
+	var adopterStarts []adopterGitStart
+	for _, relPath := range scannableGoFiles(prep.scope, report) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := scanGoFile(ctx, fset, filepath.Join(prep.repoPath, relPath), relPath, funcHashMap, funcLocMap, prep.engineMode, &adopterStarts, report); err != nil {
+			return nil, err
+		}
+	}
+	return adopterStarts, nil
 }
 
 func resolveScanExceptions(ctx context.Context, repoPath string, explicit []config.Exception, today time.Time) ([]config.Exception, error) {
@@ -844,7 +882,7 @@ func collectDuplicates(hashMap map[string][]FileLocation, locMap map[string]int,
 		if len(locs) <= 1 {
 			continue
 		}
-		group, allExcepted := classifyDuplicateGroup(DuplicateGroup{Hash: hash, LOC: locMap[hash], Locations: locs}, "", exceptions, today, used, false)
+		group, allExcepted := classifyDuplicateGroup(DuplicateGroup{Hash: hash, LOC: locMap[hash], Locations: locs}, "", exceptions, today, used, nil, false)
 		if allExcepted {
 			report.Excepted = append(report.Excepted, group)
 		} else {
@@ -925,21 +963,27 @@ func classifyUnusedException(entry config.Exception, report *DedupeReport) {
 }
 
 // classifyDuplicateGroup checks exception coverage for each location in a duplicate group and returns whether all locations are excused.
-func classifyDuplicateGroup(group DuplicateGroup, mainRoot string, exceptions []config.Exception, today time.Time, used []bool, foreign bool) (DuplicateGroup, bool) {
+func classifyDuplicateGroup(group DuplicateGroup, mainRoot string, exceptions []config.Exception, today time.Time, used []bool, generated *foreignExceptionIndex, foreign bool) (DuplicateGroup, bool) {
 	group.Locations = append([]FileLocation(nil), group.Locations...)
 	allExcepted := true
 	var groupExceptions []ExceptionEntry
 	seen := make(map[*config.Exception]bool)
+	places := foreignLocationPlaces(group.Locations, mainRoot)
 
 	for i := range group.Locations {
-		live := judgeLocation(&group.Locations[i], mainRoot, group.Hash, exceptions, today, used, foreign)
+		live := judgeLocation(&group.Locations[i], mainRoot, group, places, exceptions, today, used, generated, foreign)
 		if live != nil {
 			if !seen[live] {
 				seen[live] = true
+				note := ""
+				if foreign && usesLegacyForeignHash(live, group.Hash, group.Locations[i].LegacyHash) {
+					note = "old hash; write new one"
+				}
 				groupExceptions = append(groupExceptions, ExceptionEntry{
 					Path:    live.Path,
 					Reason:  live.Reason,
 					Expires: live.Expires,
+					Note:    note,
 				})
 			}
 		} else {
@@ -952,22 +996,66 @@ func classifyDuplicateGroup(group DuplicateGroup, mainRoot string, exceptions []
 	return group, allExcepted
 }
 
+// usesLegacyForeignHash tells whether an entry holds by the former hash of a location alone.
+func usesLegacyForeignHash(entry *config.Exception, hash, legacy string) bool {
+	prefix := strings.ToLower(entry.Fingerprint)
+	return legacy != "" && strings.HasPrefix(strings.ToLower(legacy), prefix) && !strings.HasPrefix(strings.ToLower(hash), prefix)
+}
+
 // judgeLocation checks a file location against dedupe exceptions, marking expired dates and returning active exceptions for the main root.
-func judgeLocation(loc *FileLocation, mainRoot, hash string, exceptions []config.Exception, today time.Time, used []bool, foreign bool) *config.Exception {
+// An entry of the manifest comes before one of the generated file, which so excuses nothing beside it and is stale.
+func judgeLocation(loc *FileLocation, mainRoot string, group DuplicateGroup, places map[string]int, exceptions []config.Exception, today time.Time, used []bool, generated *foreignExceptionIndex, foreign bool) *config.Exception {
 	// Entries belong to the main manifest, so the same path in another root cannot use them.
 	if loc.Root != "" && loc.Root != mainRoot {
 		return nil
 	}
-	var live, expired *config.Exception
-	if foreign {
-		live, expired = config.DedupeExceptionForForeign(exceptions, loc.Path, hash, loc.Line, today, used)
-	} else {
-		live, expired = config.DedupeExceptionFor(exceptions, loc.Path, hash, loc.Line, today, used)
+	if !foreign {
+		live, expired := config.DedupeExceptionFor(exceptions, loc.Path, group.Hash, loc.Line, today, used)
+		noteExpiredException(loc, live, expired)
+		return live
 	}
+	live, expired := config.DedupeExceptionForForeignHashes(exceptions, loc.Path, foreignLocationHashes(group.Hash, loc.LegacyHash), loc.Line, today, used)
+	if live != nil {
+		loc.InManifest = true
+		return live
+	}
+	entry, exact, present := generated.match(loc.Path, group.Hash, places[loc.Path])
+	switch {
+	case present && !exact:
+		loc.ExceptionNote = fmt.Sprintf("generated exception expected %d places, found %d", entry.file.Places, places[loc.Path])
+	case present && !entry.config.Expired(today):
+		return &entry.config
+	case present:
+		expired = &entry.config
+	}
+	noteExpiredException(loc, nil, expired)
+	return nil
+}
+
+// noteExpiredException dates a location that only an expired entry names.
+func noteExpiredException(loc *FileLocation, live, expired *config.Exception) {
 	if live == nil && expired != nil {
 		loc.Expired, loc.expiredFingerprint = expired.Expires, expired.Fingerprint
 	}
-	return live
+}
+
+// foreignLocationPlaces counts the places of a group in each file of the main root, which a scan with other roots names.
+func foreignLocationPlaces(locations []FileLocation, mainRoot string) map[string]int {
+	places := make(map[string]int, len(locations))
+	for i := 0; i < len(locations) && i < maxDuplicatePairs; i++ {
+		if locations[i].Root == "" || locations[i].Root == mainRoot {
+			places[locations[i].Path]++
+		}
+	}
+	return places
+}
+
+// foreignLocationHashes lists the hashes an entry of the manifest may name: the present one and, where it differs, the former one.
+func foreignLocationHashes(hash, legacy string) []string {
+	if legacy == "" || legacy == hash {
+		return []string{hash}
+	}
+	return []string{hash, legacy}
 }
 
 // maxScoreFindings bounds the finding records inspected when scoring.

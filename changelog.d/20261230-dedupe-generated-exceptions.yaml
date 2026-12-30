@@ -1,0 +1,2 @@
+type: added
+title: '`praetorctl dedupe exceptions write` writes dated HISS-19 exceptions for old foreign copies to `.dedupe-exceptions.json`, up to 20,000 entries beside the 1024 of `.standards.yaml`. The hash of a foreign clone group no longer holds line numbers, so an edit above a copy keeps its exception; an entry with the former hash still holds in this version and is named with a note'

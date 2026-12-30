@@ -115,15 +115,18 @@ func TestDuplicateEndLineMissingEnd(t *testing.T) {
 	}
 }
 
-// TestDuplicateEndLineHash ties the group fingerprint to span ends reported by jscpd.
+// TestDuplicateEndLineHash keeps the v2 fingerprint independent of span ends and preserves v1 sensitivity.
 func TestDuplicateEndLineHash(t *testing.T) {
 	roots := []rootMapping{{raw: "fixture", abs: "fixture"}}
 	pairs := unequalEndLinePairs()
 	baseline := buildDuplicateGroup(pairs, roots, "fixture", false)
 	pairs[1].SecondFile.End = 180
 	changed := buildDuplicateGroup(pairs, roots, "fixture", false)
-	if baseline.Hash == changed.Hash {
-		t.Fatalf("hash must change when a scanner end line changes: %s", baseline.Hash)
+	if baseline.Hash != changed.Hash {
+		t.Fatalf("v2 hash changed when a scanner end line changed: %s != %s", baseline.Hash, changed.Hash)
+	}
+	if baseline.Locations[0].LegacyHash == changed.Locations[0].LegacyHash {
+		t.Fatalf("v1 hash did not change when a scanner end line changed: %s", baseline.Locations[0].LegacyHash)
 	}
 	if len(baseline.Hash) != 64 || len(changed.Hash) != 64 {
 		t.Fatalf("hash length = %d/%d, want 64 hex digits", len(baseline.Hash), len(changed.Hash))

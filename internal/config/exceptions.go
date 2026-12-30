@@ -345,11 +345,22 @@ func DedupeExceptionFor(entries []Exception, rel, hash string, line int, today t
 // DedupeExceptionForForeign judges HISS-19 entries for jscpd clone groups. A fingerprint is
 // required; path-only entries never excuse a foreign group. Go duplicates keep DedupeExceptionFor.
 func DedupeExceptionForForeign(entries []Exception, rel, hash string, line int, today time.Time, used []bool) (live, expired *Exception) {
+	return DedupeExceptionForForeignHashes(entries, rel, []string{hash}, line, today, used)
+}
+
+// DedupeExceptionForForeignHashes judges a foreign clone against the current hash and the
+// readable legacy hashes. A fingerprint matching any supplied hash is one exception use.
+func DedupeExceptionForForeignHashes(entries []Exception, rel string, hashes []string, line int, today time.Time, used []bool) (live, expired *Exception) {
 	return exceptionForMatch(entries, today, used, func(e Exception) bool {
 		if e.Rule != ExceptionRuleDedupe || e.Fingerprint == "" || !e.Matches(rel) {
 			return false
 		}
-		return e.matchesDedupeScope(hash, line)
+		for i := 0; i < len(hashes) && i < 2; i++ {
+			if e.matchesDedupeScope(hashes[i], line) {
+				return true
+			}
+		}
+		return false
 	})
 }
 
