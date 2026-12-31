@@ -14,6 +14,9 @@ import (
 // Bind exposes a host path at an absolute sandbox path, read-only.
 type Bind struct{ Source, Target string }
 
+// SocketMask replaces a host Unix socket with /dev/null in a host-read-only box.
+type SocketMask string
+
 // Variable supplies an explicit environment value after --clearenv.
 type Variable struct{ Name, Value string }
 
@@ -29,16 +32,21 @@ func DefaultLimits() Limits {
 		TmpBytes: 1 << 30, Tasks: 128, CPUPercent: 200, CPUSeconds: 120, OpenFiles: 256}
 }
 
-// Spec mounts Workspace at /workspace. ReadOnly defaults to false. Environment is
-// explicit; PassEnvironment copies only named variables from the builder's input.
-// Commands run at /workspace with no inherited environment. The zero network
-// mode disables networking. Runner prepares DNS for egress; pure Build callers
-// must supply a generated DNSConfig.
+// Spec mounts Workspace at /workspace unless HostReadOnly is set. ReadOnly defaults to false.
+// HostReadOnly mounts the host root read-only instead of the minimal /usr root mounts, overlays
+// fresh tmpfs mounts on /tmp, /var/tmp and /run (hiding host user-bus and container sockets that
+// would otherwise remain reachable through a read-only bind), mounts private /proc and /dev,
+// binds Workspace at its own host path, and chdirs there.
+// Environment is explicit; PassEnvironment copies only named variables from the builder's input.
+// Commands run with no inherited environment. The zero network mode disables networking. Runner
+// prepares DNS for egress; pure Build callers must supply a generated DNSConfig.
 // HasLib64 reports whether /usr/lib64 exists on the host. When nil, the host is inspected.
 type Spec struct {
 	Workspace          string
 	ReadOnly           bool
+	HostReadOnly       bool
 	ReadOnlyBinds      []Bind
+	SocketMasks        []SocketMask
 	Environment        []Variable
 	PassEnvironment    []string
 	Network            NetworkMode
@@ -158,7 +166,12 @@ func defaultHasLib64() bool {
 	return err == nil
 }
 
+// filesystemArguments returns the namespace and mount arguments of spec: the host-read-only layout where spec asks for it, else a minimal
+// root with the workspace at /workspace.
 func filesystemArguments(spec Spec, limits Limits) []string {
+	if spec.HostReadOnly {
+		return hostReadOnlyFilesystemArguments(spec, limits)
+	}
 	mode := "--bind"
 	if spec.ReadOnly {
 		mode = "--ro-bind"
@@ -180,6 +193,38 @@ func filesystemArguments(spec Spec, limits Limits) []string {
 	return append(args, "--chdir", "/workspace")
 }
 
+// hostReadOnlyFilesystemArguments mounts the host root read-only, covers /tmp, /var/tmp and /run with empty tmpfs and adds the workspace at
+// its own path, the binds and the socket masks.
+func hostReadOnlyFilesystemArguments(spec Spec, limits Limits) []string {
+	mode := "--bind"
+	if spec.ReadOnly {
+		mode = "--ro-bind"
+	}
+	size := decimal(limits.TmpBytes)
+	// /run gets a fresh tmpfs because Unix sockets (systemd user bus, Docker/Podman)
+	// remain connectable through a read-only bind mount.
+	args := append(namespaceArguments(spec), "--new-session", "--clearenv",
+		"--ro-bind", "/", "/",
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--size", size, "--tmpfs", "/tmp",
+		"--size", size, "--tmpfs", "/var/tmp",
+		"--size", size, "--tmpfs", "/run",
+		mode, spec.Workspace, spec.Workspace,
+	)
+	for i := 0; i < len(spec.ReadOnlyBinds); i++ {
+		bind := spec.ReadOnlyBinds[i]
+		args = append(args, "--ro-bind", bind.Source, bind.Target)
+	}
+	for i := 0; i < len(spec.SocketMasks); i++ {
+		args = append(args, "--ro-bind", "/dev/null", string(spec.SocketMasks[i]))
+	}
+	args = append(args, resolverArguments(spec)...)
+	return append(args, "--chdir", spec.Workspace)
+}
+
+// validateSpec refuses a bad command, a missing bwrap, bad network settings, unclean paths, reserved mounts and bad socket masks before the
+// caller builds any argument.
 func validateSpec(s Spec, b Binaries) error {
 	if err := validateCommand(s.Command); err != nil {
 		return err
@@ -198,7 +243,43 @@ func validateSpec(s Spec, b Binaries) error {
 			return fmt.Errorf("sandbox requires a clean absolute path: %q", value)
 		}
 	}
-	return validateBinds(s.ReadOnlyBinds)
+	if s.HostReadOnly {
+		if err := validateHostReadOnly(s); err != nil {
+			return err
+		}
+	}
+	if err := validateBinds(s.ReadOnlyBinds); err != nil {
+		return err
+	}
+	return validateSocketMasks(s)
+}
+
+// validateHostReadOnly refuses a workspace on a reserved mount and a bind target on /var/tmp, or on or below /run or the workspace.
+func validateHostReadOnly(s Spec) error {
+	reservedExact := []string{"/", "/etc", "/usr", "/bin", "/lib", "/lib64", "/proc", "/dev", "/sys", "/tmp", "/var", "/var/tmp", "/run", "/home"}
+	if slices.Contains(reservedExact, s.Workspace) {
+		return fmt.Errorf("sandbox host-read-only workspace overlaps reserved mount: %s", s.Workspace)
+	}
+	for _, prefix := range []string{"/proc/", "/dev/", "/sys/", "/run/"} {
+		if strings.HasPrefix(s.Workspace, prefix) {
+			return fmt.Errorf("sandbox host-read-only workspace overlaps reserved mount: %s", s.Workspace)
+		}
+	}
+	for i := 0; i < len(s.ReadOnlyBinds); i++ {
+		target := s.ReadOnlyBinds[i].Target
+		if hostReadOnlyBindOverlaps(target, s.Workspace) {
+			return fmt.Errorf("sandbox bind target overlaps reserved mount: %s", target)
+		}
+	}
+	return nil
+}
+
+// hostReadOnlyBindOverlaps reports whether target is /var/tmp, or is or lies below /run or the workspace.
+func hostReadOnlyBindOverlaps(target, workspace string) bool {
+	if slices.Contains([]string{"/var/tmp", "/run", workspace}, target) {
+		return true
+	}
+	return strings.HasPrefix(target, "/run/") || strings.HasPrefix(target, workspace+"/")
 }
 
 func absolutePath(value string) bool {
@@ -216,6 +297,29 @@ func validateBinds(binds []Bind) error {
 		if err := validateBindTarget(binds[i].Target); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validateSocketMasks refuses masks without host-read-only mode, more than 256 of them, and a target that repeats, is unclean, is / or lies
+// in the workspace.
+func validateSocketMasks(s Spec) error {
+	if !s.HostReadOnly && len(s.SocketMasks) > 0 {
+		return errors.New("sandbox socket masks require host-read-only mode")
+	}
+	if len(s.SocketMasks) > 256 {
+		return errors.New("sandbox allows at most 256 socket masks")
+	}
+	seen := make(map[string]bool, len(s.SocketMasks))
+	for i := 0; i < len(s.SocketMasks); i++ {
+		target := string(s.SocketMasks[i])
+		if !absolutePath(target) || target == "/" || target == s.Workspace || strings.HasPrefix(target, s.Workspace+"/") {
+			return fmt.Errorf("sandbox socket mask %q must be an absolute path outside the workspace", target)
+		}
+		if seen[target] {
+			return fmt.Errorf("sandbox socket mask repeats path %q", target)
+		}
+		seen[target] = true
 	}
 	return nil
 }

@@ -1334,6 +1334,16 @@ type Policy struct {
 	workDir string
 	// settings holds the names of Git's settings for the git config write guard; nil is the cache of the installed git.
 	settings *settingNameCache
+	// ownPIDNamespace reports whether the hook process already runs inside an unshared PID namespace; nil inspects /proc/self/ns/pid.
+	ownPIDNamespace func() bool
+}
+
+// WithOwnPIDNamespace overrides PID-namespace detection in tests; nil uses the default /proc/self/ns/pid reader.
+func (p *Policy) WithOwnPIDNamespace(inOwn func() bool) *Policy {
+	if p != nil {
+		p.ownPIDNamespace = inOwn
+	}
+	return p
 }
 
 // WithWorkDir sets the default working directory Policy.Command resolves relative paths against.
@@ -1417,8 +1427,11 @@ func (p *Policy) commandRulesIn(ctx context.Context, command, workDir string) Ve
 	return p.commandFallback(ctx, command, joined, workDir)
 }
 
-// commandFallback applies the git config write guard, admission and worktree checks after the deny rules pass.
+// commandFallback applies the unboxed mutant runner guard, git config write guard, admission and worktree checks after the deny rules pass.
 func (p *Policy) commandFallback(ctx context.Context, command, joined, workDir string) Verdict {
+	if verdict := p.judgeMutrun(command); verdict.Outcome != Allow {
+		return verdict
+	}
 	verdict := p.judgeGitConfig(ctx, command, workDir)
 	if verdict.Outcome != Allow {
 		return verdict

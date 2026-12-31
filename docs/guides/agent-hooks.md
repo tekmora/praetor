@@ -2018,6 +2018,26 @@ both allowed forms (`TestWorktrees_Positive_DeclaredDevRootWorktreeAllowed`,
 `TestWorktrees_Negative_UnparsableWorktreeAddFailsClosed` in
 `internal/agenthook/worktrees_test.go`).
 
+## Unboxed mutant runners
+
+Hand-written mutation scripts running in the host's initial PID namespace can signal host
+process groups or mutate a live worktree. `praetorctl hook <client> pre-tool` therefore
+runs `judgeMutrun` (`internal/agenthook/mutrun.go`) as part of the always-on command
+policy:
+
+- **Refused outside an own PID namespace.** A command that calls a file whose base name starts with
+  `mutrun` as the script or `-m` module of Python, as the script of a shell, or behind
+  `uv run`, also behind the wrappers in `admissionWrappers` and `praetorctl admit --`. The refusal is
+  `[BLOCKED BY HISS]` and names `praetorctl mutant run --spec FILE --repo DIR`. The exact list stands in
+  [Boxed mutant runner](mutant-runner.md#pre-tool-hook-guard-against-unboxed-private-runners).
+- **Allowed.** Everything that this list does not name, every command on another system than Linux, and
+  every command where `/proc/self/ns/pid` of
+  the hook differs from Linux's initial PID namespace (`PID_NS_INIT_INO` in `<linux/nsfs.h>`, injectable
+  via `Policy.WithOwnPIDNamespace` in tests) (`TestMutrunOutsidePIDNamespaceRefused`,
+  `TestMutrunHarmlessCommandsPass`, `TestMutrunFormsOutsideTheReminder`,
+  `TestMutrunOwnPIDNamespaceAndBoundaries3D` and `TestMutrunPerClientPreToolHook` in
+  `internal/agenthook/mutrun_test.go`).
+
 ## Record mode
 
 Set `PRAETOR_HOOK_RECORD_DIR` to a private, writable directory and every hook call, for

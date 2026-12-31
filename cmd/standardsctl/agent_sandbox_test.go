@@ -84,9 +84,10 @@ func TestAgentSandboxUnavailableNeverExecutes(t *testing.T) {
 	}
 }
 
+// TestAgentSandboxLaneFlags proves that the local lane takes loopback ports and that the repair, mutant, agy and codex lanes refuse them.
 func TestAgentSandboxLaneFlags(t *testing.T) {
 	assertLocalLaneFlags(t)
-	for _, lane := range []string{"repair", "agy", "codex"} {
+	for _, lane := range []string{"repair", "mutant", "agy", "codex"} {
 		assertNonLocalLaneFlags(t, lane)
 	}
 }
@@ -105,15 +106,19 @@ func assertLocalLaneFlags(t *testing.T) {
 	}
 }
 
+// assertNonLocalLaneFlags checks that a lane parses, or is refused by name without POSIX user ids, is host read-only for mutant alone and
+// takes no port.
 func assertNonLocalLaneFlags(t *testing.T, lane string) {
 	t.Helper()
-	_, err := parseAgentSandbox([]string{"--lane", lane, "--", "true"})
-	if os.Getuid() < 0 && lane != "repair" {
+	spec, err := parseAgentSandbox([]string{"--lane", lane, "--", "true"})
+	if os.Getuid() < 0 && lane != "repair" && lane != "mutant" {
 		if !errors.Is(err, sandbox.ErrUnavailable) || !strings.Contains(err.Error(), runtime.GOOS) {
 			t.Fatalf("lane %s without POSIX user ids = %v", lane, err)
 		}
 	} else if err != nil {
 		t.Fatal(err)
+	} else if spec.HostReadOnly != (lane == "mutant") {
+		t.Fatalf("lane %s HostReadOnly = %t", lane, spec.HostReadOnly)
 	}
 	if _, err := parseAgentSandbox([]string{"--lane", lane, "--allow-loopback-port", "4011", "--", "true"}); err == nil {
 		t.Fatalf("accepted local port for %s", lane)

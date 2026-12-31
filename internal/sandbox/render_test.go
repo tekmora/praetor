@@ -7,14 +7,17 @@ import (
 	"testing"
 )
 
+// TestSandboxRenderNetworkEqualsFull proves for every lane that the rendered network part is the pasta prefix of the full invocation, and
+// empty without a network.
 func TestSandboxRenderNetworkEqualsFull(t *testing.T) {
-	for _, lane := range []string{"repair", "agy", "codex", "local"} {
+	for _, lane := range []string{"repair", "mutant", "agy", "codex", "local"} {
 		t.Run(lane, func(t *testing.T) {
 			assertNetworkEqualsFull(t, lane)
 		})
 	}
 }
 
+// assertNetworkEqualsFull compares the network part of one lane with the full arguments from pasta up to bwrap.
 func assertNetworkEqualsFull(t *testing.T, lane string) {
 	t.Helper()
 	ports := []int(nil)
@@ -33,7 +36,7 @@ func assertNetworkEqualsFull(t *testing.T, lane string) {
 		t.Fatal(err)
 	}
 	var want []string
-	if lane != "repair" {
+	if spec.Network != NetworkNone {
 		start := slices.Index(inv.Args, b.Pasta)
 		end := slices.Index(inv.Args, b.Bwrap)
 		if start < 0 || end <= start || inv.Args[end-1] != "--" {
@@ -46,14 +49,18 @@ func assertNetworkEqualsFull(t *testing.T, lane string) {
 	}
 }
 
+// TestSandboxRenderNamespacesContainedInFull proves for every lane that the rendered namespace part holds the expected options alone and
+// that the full invocation has them.
 func TestSandboxRenderNamespacesContainedInFull(t *testing.T) {
-	for _, lane := range []string{"repair", "agy", "codex", "local"} {
+	for _, lane := range []string{"repair", "mutant", "agy", "codex", "local"} {
 		t.Run(lane, func(t *testing.T) {
 			assertNamespacesContainedInFull(t, lane)
 		})
 	}
 }
 
+// assertNamespacesContainedInFull checks the namespace part of one lane against the expected options, with the resolver bind for egress,
+// and finds them behind bwrap.
 func assertNamespacesContainedInFull(t *testing.T, lane string) {
 	t.Helper()
 	spec := networkSpec(t, lane, nil)
@@ -69,7 +76,7 @@ func assertNamespacesContainedInFull(t *testing.T, lane string) {
 	}
 	want := []string{"--unshare-ipc", "--unshare-pid", "--unshare-uts", "--unshare-cgroup",
 		"--unshare-user", "--uid", "1000", "--gid", "1000", "--die-with-parent"}
-	if lane == "repair" {
+	if spec.Network == NetworkNone {
 		want = []string{"--unshare-all", "--die-with-parent"}
 	}
 	bwrapArgs := inv.Args[slices.Index(inv.Args, b.Bwrap)+1:]

@@ -1,0 +1,2 @@
+type: added
+title: "Add boxed mutant runner (praetorctl mutant run) in the read-only mutant sandbox lane and refuse unboxed mutrun scripts in the pre-tool hook; the sandbox package allows a run of ten minutes, five before"

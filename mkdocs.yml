@@ -173,6 +173,7 @@ nav:
           - Operational Configuration: guides/operational-configuration.md
           - Operational Sync: guides/operational-sync.md
           - Admission for Heavy Steps: guides/admission.md
+          - Boxed Mutant Runner: guides/mutant-runner.md
       - Build, Release & Deployment:
           - guides/build-and-release/index.md
           - Releasing and Release Flavors: guides/releasing.md

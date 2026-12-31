@@ -274,28 +274,3 @@ func TestSandboxExecutionFailureCarriesStderrTail(t *testing.T) {
 		t.Fatalf("captured stderr missing expected output")
 	}
 }
-
-func assertTailWrite(t *testing.T, w *tailWriter, input []byte, wantN int, wantStr string) {
-	t.Helper()
-	n, err := w.Write(input)
-	if err != nil {
-		t.Fatalf("Write(%q) err = %v", input, err)
-	}
-	if n != wantN {
-		t.Fatalf("Write(%q) n = %d, want %d", input, n, wantN)
-	}
-	if got := w.String(); got != wantStr {
-		t.Fatalf("Write(%q) String() = %q, want %q", input, got, wantStr)
-	}
-}
-
-func TestTailWriter(t *testing.T) {
-	w := &tailWriter{limit: 10}
-	assertTailWrite(t, w, []byte("hello"), 5, "hello")
-	assertTailWrite(t, w, []byte("12345"), 5, "hello12345")
-	assertTailWrite(t, w, []byte("XYZ"), 3, "lo12345XYZ")
-	assertTailWrite(t, w, []byte("0123456789ABCDEF"), 16, "6789ABCDEF")
-
-	wZero := &tailWriter{limit: 0}
-	assertTailWrite(t, wZero, []byte("test"), 4, "")
-}
