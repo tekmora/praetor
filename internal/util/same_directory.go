@@ -12,8 +12,8 @@ import "os"
 // One directory has many spellings, and which one a caller holds depends on who produced
 // it. macOS reaches its own TMPDIR through /var -> /private/var, so a path a test handed in
 // and the path git answered with differ by an ancestor symlink. Windows hands out 8.3 short
-// names (C:\Users\RUNNER~1\...) where git's GetFinalPathNameByHandleW hands back the long
-// one (C:\Users\runneradmin\...), and the drive letter's case is not fixed either. A string
+// names (C:\Users\<NAME>~1) where git's GetFinalPathNameByHandleW hands back the long
+// one (C:\Users\<long name>), and the drive letter's case is not fixed either. A string
 // comparison rejects every one of those pairs while the two operands address the identical
 // directory, which is what failed the macOS and Windows legs of the Platform Neutrality
 // matrix (#135). Identity answers the question the callers actually ask.
