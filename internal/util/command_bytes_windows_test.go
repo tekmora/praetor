@@ -23,7 +23,8 @@ const (
 )
 
 // TestCommandDescendantHelper is the command the tests below run. As "wait" or "return" it starts
-// itself again as "sleep", records that process and then waits for it or returns at once.
+// itself again as "sleep", records that process and then waits for it or returns at once. As
+// "ending" it ends after a second.
 func TestCommandDescendantHelper(t *testing.T) {
 	role := os.Getenv(descendantEnv)
 	if role == "" {
@@ -31,6 +32,10 @@ func TestCommandDescendantHelper(t *testing.T) {
 	}
 	if role == "sleep" {
 		time.Sleep(descendantPolls * descendantPoll)
+		os.Exit(0)
+	}
+	if role == "ending" {
+		time.Sleep(time.Second)
 		os.Exit(0)
 	}
 	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommandDescendantHelper$")
@@ -131,6 +136,7 @@ func TestRunCommandBytes_Negative_ReturnKeepsDescendants(t *testing.T) {
 	}
 }
 
+// A process that has ended needs no job. A live one that is refused is an error.
 func TestAssignToJob_Boundary_EndedProcess(t *testing.T) {
 	job, err := createJob()
 	if err != nil {
@@ -168,5 +174,20 @@ func TestAssignToJob_Boundary_EndedProcess(t *testing.T) {
 	}
 	if err := terminateJob(0); err == nil {
 		t.Error("an invalid job was ended")
+	}
+}
+
+// A refused process that is still there and ends a moment later, as one on its way out does, needs no job either.
+func TestAssignToJob_Boundary_EndingProcess(t *testing.T) {
+	ending := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommandDescendantHelper$")
+	ending.Env = append(os.Environ(), descendantEnv+"=ending", "GOCOVERDIR="+t.TempDir())
+	if err := ending.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := assignToJob(0, ending.Process.Pid); err != nil {
+		t.Errorf("ending process: %v", err)
+	}
+	if err := ending.Wait(); err != nil {
+		t.Error(err)
 	}
 }

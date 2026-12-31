@@ -368,16 +368,18 @@ func (s compactionStore) entries() (entries []os.DirEntry, err error) {
 }
 
 // writeContext is ctx for a write that follows the reads of an event: it ends with the event's
-// budget, and where reading used that up the write still has recordFloor.
+// budget, and where reading used that up the write still has recordFloor. A ctx without a deadline
+// belongs to no event and leaves no budget to keep; the write has the longest one then.
 func writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	until := time.Now().Add(recordFloor)
-	if deadline, bounded := ctx.Deadline(); bounded {
-		switch {
-		case deadline.After(until):
-			until = deadline
-		case deadline.Add(recordFloor).Before(until):
-			until = deadline.Add(recordFloor)
-		}
+	deadline, bounded := ctx.Deadline()
+	switch {
+	case !bounded:
+		until = time.Now().Add(preCompactBudget)
+	case deadline.After(until):
+		until = deadline
+	case deadline.Add(recordFloor).Before(until):
+		until = deadline.Add(recordFloor)
 	}
 	return context.WithDeadline(context.WithoutCancel(ctx), until)
 }
