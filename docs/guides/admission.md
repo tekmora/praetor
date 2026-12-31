@@ -648,18 +648,19 @@ to override it for one step. Both take whole numbers from 1 to 1,048,576 GiB. Th
 size so later admissions use it even if their own settings differ. The estimate does not cap writes.
 
 The same `du` walk supplies the folder total and individual run sizes. A missing or unreadable run folder,
-a reading that predates the lease, or a disk check without a folder limit leaves the full estimate reserved.
+a reading without that folder, or a disk check without a folder limit leaves the full estimate reserved.
 An older lease without a recorded size reserves 1 GiB. The line gives the total reserve, the number of
 running steps and how many lack a usable reading.
 
 The executor waits while the room is below `--min-workspace-free-gib`, 6 GiB by default. A hold names
 its cause, the next step and, where `du` ran, the three largest folders with their size and the time
-since their own content changed. Hidden folders are labelled as caches. The hold is one line, broken here to fit:
+since their own content changed. Hidden folders are labelled as caches. The hold is one line. Here it is broken to
+fit, and its end, with the swap and the processor of the executor, is left out:
 
 ```text
 10:20:01 admission test: build-executor-0 held: workspace room 5.0 GiB < 6.0 GiB floor
-(used 25.0 GiB of 30.0 GiB limit, read 40s ago, 100.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), 0 without a reading)
-next: if no step runs there, remove what a killed session left or trim the caches
+(used 25.0 GiB of 30.0 GiB limit, read 40s ago, 100.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), 0 without a reading);
+next: if no step runs there, remove what a killed session left or trim the caches;
 largest folders: ".cache" (cache) 14.0 GiB, changed 5m0s ago, ".tmp" (cache) 6.0 GiB, changed 10s ago,
 "praetor-admit.a1b2c3d4e5" (run folder) 2.0 GiB, changed 13h0m0s ago
 ```

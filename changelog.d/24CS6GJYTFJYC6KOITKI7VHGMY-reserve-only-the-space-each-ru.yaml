@@ -1,5 +1,5 @@
 type: fixed
 title: >-
-  Remote admission reserves only the space each running step may still write to its run folder, by default up to 1 GiB
-  instead of a fixed 3 GiB. Set another size with `--step-workspace-gib` or `stepWorkspaceGiB` in the executor list;
-  an older `praetorctl` refuses a list with that field.
+  Remote admission reserves what is left of the expected size of each running step, by default 1 GiB instead of a fixed
+  3 GiB. The size is an estimate and limits no step. Set another one with `--step-workspace-gib` or `stepWorkspaceGiB` in
+  the executor list; an older `praetorctl` refuses a list with that field.

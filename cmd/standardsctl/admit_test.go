@@ -1429,7 +1429,7 @@ printf ' %s' "$(basename "$(dirname "$PWD")")"`
 		args := append([]string{"--remote"}, tc.flags...)
 		out, log, code := runAdmitCaptured(t, append(args, "--", "sh", "-c", check)...)
 		fields := strings.Fields(out)
-		if code != 0 || len(fields) != 4 || fields[1] != tc.want || fields[2] != fields[3] || !strings.HasPrefix(fields[2], "praetor-admit.") {
+		if code != 0 || len(fields) != 3 || fields[0] != tc.want || fields[1] != fields[2] || !strings.HasPrefix(fields[1], "praetor-admit.") {
 			t.Errorf("want %s GiB with matching folder, got %d %q %q", tc.want, code, out, log)
 		}
 		f.assertClean(t)

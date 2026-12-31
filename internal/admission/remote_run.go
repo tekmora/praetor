@@ -63,7 +63,7 @@ func (e *Executor) recordRunLease(root *os.Root, locks []string) error {
 	if e.StepWorkspaceGiB != nil {
 		size = *e.StepWorkspaceGiB
 	}
-	record := fmt.Sprintf("%d %d %s", time.Now().Unix(), size, folder)
+	record := fmt.Sprintf("%d %s", size, folder)
 	if err := writeRunLease(root, lock, record); err != nil {
 		return err
 	}

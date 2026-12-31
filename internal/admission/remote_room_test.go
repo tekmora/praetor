@@ -25,7 +25,7 @@ import (
 func heldFolder(used, free uint64, running int) workspaceReading {
 	disk := workspaceReading{used: used * gib, free: free * gib}
 	for range running {
-		disk.reserveStep(stepWorkspaceBytes, 0, "")
+		disk.reserveStep(stepWorkspaceBytes, "")
 	}
 	return disk
 }
@@ -570,8 +570,8 @@ func countAtOnce(t *testing.T, name string, counters int) []int {
 	return counts
 }
 
-// measuredRoom plants the records of running steps in live locks, then uses the waiter's normal count and gate.
-func measuredRoom(t *testing.T, disk workspaceReading, records []string) (bool, string) {
+// plantLeases writes the records of running steps into live locks of one executor.
+func plantLeases(t *testing.T, records []string) RemoteWaiter {
 	t.Helper()
 	skipWithoutUnixRuntime(t)
 	dir := t.TempDir()
@@ -593,6 +593,13 @@ func measuredRoom(t *testing.T, disk workspaceReading, records []string) (bool, 
 			t.Fatal(err)
 		}
 	}
+	return w
+}
+
+// measuredRoom judges planted leases with the waiter's normal count and gate.
+func measuredRoom(t *testing.T, disk workspaceReading, records []string) (bool, string) {
+	t.Helper()
+	w := plantLeases(t, records)
 	readings := []executorReading{{disk: disk}}
 	if err := w.countRunningSteps(t.Context(), readings); err != nil {
 		t.Fatal(err)
@@ -600,20 +607,33 @@ func measuredRoom(t *testing.T, disk workspaceReading, records []string) (bool, 
 	return workspaceGate(30, readings[0].disk, workspaceFloorBytes)
 }
 
+// TestCountRunningSteps_Negative_InvalidLease refuses a size out of range. The first record has a time in front, as one draft wrote it.
+func TestCountRunningSteps_Negative_InvalidLease(t *testing.T) {
+	for _, record := range []string{"1798735000 1 praetor-admit.ABCDEFGHIJ", "1048577 praetor-admit.ABCDEFGHIJ", "0 praetor-admit.ABCDEFGHIJ", "praetor-admit.ABCDEFGHIJ"} {
+		t.Run(record, func(t *testing.T) {
+			w := plantLeases(t, []string{record})
+			err := w.countRunningSteps(t.Context(), make([]executorReading, 1))
+			if err == nil || !strings.Contains(err.Error(), "invalid step workspace lease") {
+				t.Errorf("counted a lease with %q: %v", record, err)
+			}
+		})
+	}
+}
+
 // TestMeasuredRoom matches only the folder of the live lease, even beside much larger caches and abandoned runs.
 func TestMeasuredRoom(t *testing.T) {
 	const head = "1000\n940\nrc=0\n\n17287243366 900 /w\x00"
 	const run = "praetor-admit.ABCDEFGHIJ"
-	const record = "939 1 " + run
+	const record = "1 " + run
 	for _, tc := range []struct {
 		name, lease, entry, want string
 		admit                    bool
 	}{
-		{"heavy", "939 20 " + run, "536870912 900 /w/" + run, "19.5 GiB reserved for 1 running step(s), 0 without a reading", false},
+		{"heavy", "20 " + run, "536870912 900 /w/" + run, "19.5 GiB reserved for 1 running step(s), 0 without a reading", false},
 		{"unreadable", record, "bad 900 /w/" + run, "1.0 GiB reserved for 1 running step(s), 1 without a reading", true},
 		{"above expected", record, "2147483648 900 /w/" + run, "0.0 GiB reserved for 1 running step(s), 0 without a reading", true},
 		{"old lease", "", "536870912 900 /w/" + run, "1.0 GiB reserved for 1 running step(s), 1 without a reading", true},
-		{"old reading", "941 1 " + run, "536870912 900 /w/" + run, "1.0 GiB reserved for 1 running step(s), 1 without a reading", true},
+		{"half written", record, "536870912 900 /w/" + run, "0.5 GiB reserved for 1 running step(s), 0 without a reading", true},
 		{"absent", record, "536870912 900 /w/praetor-admit.other", "1.0 GiB reserved for 1 running step(s), 1 without a reading", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -636,7 +656,7 @@ func TestMeasuredRoomElevenSteps(t *testing.T) {
 	}
 	for i := range 11 {
 		name := fmt.Sprintf("praetor-admit.ABCDEFGH%02d", i)
-		leases = append(leases, "1 1 "+name)
+		leases = append(leases, "1 "+name)
 		fmt.Fprintf(&du, "printf '402653184\\t%%s/%s\\000' \"$root\"\n", name)
 	}
 	runs := plantDu(t, du.String())
@@ -718,7 +738,7 @@ func TestRunFolderNames(t *testing.T) {
 func TestMeasuredRoomMixed(t *testing.T) {
 	const use = "1000\n940\nrc=0\n\n17287243366 900 /w\x00run 4294967296 praetor-admit.ABCDEFGHIJ\x00run 1 praetor-admit.KLMNOPQRST"
 	disk := readWorkspace("/w", []byte("53687091200\nrc=0"), nil, []byte(use))
-	records := []string{"940 1 praetor-admit.ABCDEFGHIJ", "940 8 praetor-admit.KLMNOPQRST", ""}
+	records := []string{"1 praetor-admit.ABCDEFGHIJ", "8 praetor-admit.KLMNOPQRST", ""}
 	admit, text := measuredRoom(t, disk, records)
 	if admit || !strings.Contains(text, "9.0 GiB reserved for 3 running step(s), 2 without a reading") {
 		t.Errorf("mixed reserve with truncated record: %v %s", admit, text)

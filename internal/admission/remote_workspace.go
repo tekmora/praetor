@@ -111,7 +111,6 @@ type workspaceReading struct {
 	running          int    // steps of this workstation user that hold a lease on the executor
 	reserved         uint64 // bytes those steps may still write
 	unmeasured       int    // steps charged in full for lack of a usable reading
-	scanned          int64  // start of du in Unix seconds
 	runs             map[string]uint64
 	age              time.Duration // of the reading of used and folders
 	folders          []folderUse   // the largest folders in the work folder, largest first
@@ -182,7 +181,6 @@ func (r *workspaceReading) readUsage(root string, section []byte) (uint64, error
 		return 0, errors.New("du left a damaged reading")
 	}
 	r.age = secondsSince(now, start)
-	r.scanned = start
 	total, found := r.readRecords(root, now, lines[4])
 	if err := usageFault(r.age, status, string(lines[3]), found); err != nil {
 		return 0, err
@@ -328,10 +326,12 @@ func unreadUseNext(disk workspaceReading) string {
 	return "check the work folder on the executor"
 }
 
-// reserveStep charges a live lease for the part of its expected size missing from the same du reading as the total.
-func (r *workspaceReading) reserveStep(expected uint64, started int64, name string) {
+// reserveStep charges a live lease for the part of its expected size missing from the same du reading as the total. The name of a run
+// folder is random and made for one run (folderName), so a reading that holds it was taken after the lease. No time is compared: the
+// lease is written by the clock of the workstation and the reading by the one of the executor.
+func (r *workspaceReading) reserveStep(expected uint64, name string) {
 	held, found := r.runs[name]
-	if !found || r.usedErr != nil || r.scanned < started || started == 0 {
+	if !found || r.usedErr != nil {
 		r.unmeasured++
 		held = 0
 	}
@@ -468,24 +468,22 @@ func runLeaseNames(root *os.Root) ([]string, error) {
 	return locks, nil
 }
 
-// readStepLease decodes "START GiB BASENAME". Older clients publish empty locks without a size or a run name.
+// readStepLease decodes "GiB BASENAME". Older clients publish empty locks without a size or a run name.
 func (r *workspaceReading) readStepLease(root *os.Root, name string) error {
 	data, err := util.ReadLimitedIn(root, name, 128)
 	if err != nil {
 		return err
 	}
 	if len(data) == 0 {
-		r.reserveStep(stepWorkspaceBytes, 0, "")
+		r.reserveStep(stepWorkspaceBytes, "")
 		return nil
 	}
-	at, rest, _ := bytes.Cut(data, []byte(" "))
-	size, folder, _ := bytes.Cut(rest, []byte(" "))
-	started, ok := unixSeconds(at)
+	size, folder, _ := bytes.Cut(data, []byte(" "))
 	expected, err := strconv.ParseUint(string(size), 10, 64)
-	if !ok || err != nil || expected == 0 || expected > maxExecutorMemoryGiB {
+	if err != nil || expected == 0 || expected > maxExecutorMemoryGiB {
 		return fmt.Errorf("invalid step workspace lease %q", name)
 	}
-	r.reserveStep(expected*gib, started, string(folder))
+	r.reserveStep(expected*gib, string(folder))
 	return nil
 }
 
