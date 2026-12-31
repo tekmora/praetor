@@ -100,7 +100,8 @@ the exceptions list ([Exceptions](clang-tidy-coverage.md#exceptions)). An expire
 a missing one, and an entry for a linter a workflow now runs is stale and fails until it is
 removed (`TestAuditDeclaredLinters_ExceptionsLifecycle`). `praetorctl adopt` writes such an entry
 for every declared linter that no workflow it scaffolds runs, keeps existing entries as written on
-re-adoption without renewing expired ones, and drops an entry once a workflow runs the linter
+re-adoption without renewing expired ones, and drops an entry of its own once a workflow runs the
+linter, unless `adoption.decline` names `working-dir-and-flavor`
 (`internal/adopt/linters_exception.go`, `TestAdopt_DeclaredLintersExceptionsFreshAdoption`,
 `TestAdopt_DeclaredLintersReAdoptKeepsExpiredEntry`,
 `TestAdopt_DeclaredLintersReAdoptDropsWhenWorkflowAdded`).

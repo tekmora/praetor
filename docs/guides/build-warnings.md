@@ -159,6 +159,12 @@ or that is left when no workflow builds anything, is stale and fails until it is
 list's general rules, one line of reason and an expiry within the category interval (A: stated, at most 90 days; B: 3 days, C: 10 days, D: 120 days; uncategorized: 90 days), are in
 [clang-tidy coverage: Exceptions](clang-tidy-coverage.md#exceptions).
 
+An adoption that finds no step running `go vet` records that gap as an entry of the rule `declared-linters` for `govet`. A Go lane
+without that step and without `go test -vet=all` fails this gate too, and its line then names the entry, since adding the step makes
+it stale. `praetorctl adopt`
+takes the entry out. Where `adoption.decline` names `working-dir-and-flavor`, that step of the adoption is skipped, so remove the
+entry by hand.
+
 ## Reading the output
 
 A failure names each lane, what it lacks and the form to add, then the way out:

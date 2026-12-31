@@ -174,8 +174,8 @@ func (j buildLaneJudgement) failure() string {
 func generatedVetExceptionNote(j buildLaneJudgement) string {
 	for _, entry := range j.declaredLinterEntries {
 		if entry.Tool == "govet" && isAdoptionDeclaredLinterException(entry) {
-			return fmt.Sprintf(" The declared-linters exception entry (rule %s, %s) records this gap: %q; after adding the vet step, run praetorctl adopt to remove it.",
-				entry.Rule, entry.Target(), entry.Reason)
+			return fmt.Sprintf(" The declared-linters exception entry (rule %s, %s) records this gap: %q; after adding the vet step, remove it with praetorctl adopt, %s.",
+				entry.Rule, entry.Target(), entry.Reason, byHandWhenDeclined)
 		}
 	}
 	return ""

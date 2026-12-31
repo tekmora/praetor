@@ -73,3 +73,22 @@ func TestBuildWarningsNamesGeneratedGovetEntry(t *testing.T) {
 		}
 	}
 }
+
+// Planted: both texts told a repository that declines working-dir-and-flavor to run the adoption, which skips the step that takes the entry out.
+// Negative: an entry a person wrote is removed by hand alone.
+func TestStaleEntryRemedies_NameTheWayByHand(t *testing.T) {
+	own := config.Exception{Rule: config.ExceptionRuleDeclaredLinters, Tool: "govet", Reason: adoptionLinterReason + "govet " + adoptionLinterRemedy}
+	for name, text := range map[string]string{
+		"stale entry":   staleDeclaredLinterEntries([]config.Exception{own}, "the linter is run"),
+		"build warning": generatedVetExceptionNote(buildLaneJudgement{declaredLinterEntries: []config.Exception{own}}),
+	} {
+		if !strings.Contains(text, "praetorctl adopt, or by hand where adoption.decline names working-dir-and-flavor.") {
+			t.Errorf("%s: %s", name, text)
+		}
+	}
+	written := own
+	written.Reason = "no runner yet"
+	if text := staleDeclaredLinterEntries([]config.Exception{written}, "the linter is run"); strings.Contains(text, "praetorctl adopt") {
+		t.Errorf("an entry of a person: %s", text)
+	}
+}

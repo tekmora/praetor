@@ -640,6 +640,9 @@ func (j declaredLintersJudgement) failure() string {
 	return strings.Join(lines, "\n")
 }
 
+// byHandWhenDeclined ends each remedy that names adoption for an entry of its own: the step that takes such an entry out can be declined.
+const byHandWhenDeclined = "or by hand where adoption.decline names working-dir-and-flavor"
+
 // staleDeclaredLinterEntries names each entry without a missing linter, why it is stale, its reason and what takes it out: adoption for one of
 // its own. A renewal clears none of them.
 func staleDeclaredLinterEntries(entries []config.Exception, why string) string {
@@ -648,7 +651,7 @@ func staleDeclaredLinterEntries(entries []config.Exception, why string) string {
 		entry := entries[i]
 		remedy := "remove this entry by hand"
 		if isAdoptionDeclaredLinterException(entry) {
-			remedy = "run praetorctl adopt to remove this entry"
+			remedy = "remove this entry with praetorctl adopt, " + byHandWhenDeclined
 		}
 		lines = append(lines, fmt.Sprintf("[FAIL] %s: the exceptions entry (rule %s, %s) is stale because %s; reason: %q; %s.",
 			declaredLintersGate, entry.Rule, entry.Target(), why, entry.Reason, remedy))

@@ -5,10 +5,13 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -48,24 +51,82 @@ const (
 // auditGateNames are the functions that the gates of runAuditGates call, read from its source.
 func auditGateNames(t *testing.T) []string {
 	t.Helper()
-	file, err := parser.ParseFile(token.NewFileSet(), "audit.go", nil, 0)
+	source, err := os.ReadFile("audit.go")
 	if err != nil {
 		t.Fatal(err)
+	}
+	names, err := gateNamesIn(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// gateNamesIn reads what the function literals of runAuditGates in source call. A gate that is no function literal is an error, since what it
+// calls stands elsewhere, and so is an append, which could bring one.
+func gateNamesIn(source []byte) ([]string, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), "audit.go", source, 0)
+	if err != nil {
+		return nil, err
 	}
 	at := slices.IndexFunc(file.Decls, func(declaration ast.Decl) bool {
 		function, ok := declaration.(*ast.FuncDecl)
 		return ok && function.Name.Name == "runAuditGates"
 	})
 	if at < 0 {
-		t.Fatal("audit.go has no runAuditGates")
+		return nil, errors.New("audit.go has no runAuditGates")
 	}
 	var names []string
-	for gate := range ast.Preorder(file.Decls[at]) {
-		if literal, ok := gate.(*ast.FuncLit); ok {
-			names = append(names, calledIn(literal)...)
+	for node := range ast.Preorder(file.Decls[at]) {
+		switch node := node.(type) {
+		case *ast.FuncLit:
+			names = append(names, calledIn(node)...)
+		case *ast.CallExpr:
+			if calledName(node) == "append" {
+				return nil, errors.New("runAuditGates appends to a list: write every gate into the list itself")
+			}
+		case *ast.CompositeLit:
+			if err := literalGates(node); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return names
+	return names, nil
+}
+
+// literalGates refuses a list of functions that holds anything but function literals.
+func literalGates(list *ast.CompositeLit) error {
+	array, ok := list.Type.(*ast.ArrayType)
+	if !ok {
+		return nil
+	}
+	if _, ok := array.Elt.(*ast.FuncType); !ok {
+		return nil
+	}
+	for _, gate := range list.Elts {
+		if _, ok := gate.(*ast.FuncLit); !ok {
+			return fmt.Errorf("the gate %s is no function literal: write func() error { return %[1]s() }", types.ExprString(gate))
+		}
+	}
+	return nil
+}
+
+// Planted: a gate that stands in the list by its name, or that an append adds, needed no answer. Now both are refused.
+func TestGateNamesIn_Negative_GateOutOfSight(t *testing.T) {
+	const source = "package main\nfunc runAuditGates() {\n\tgates := []func() error{\n\t\tfunc() error { return auditOld() },\n%s\t}\n%s\t_ = gates\n}\n"
+	if names, err := gateNamesIn(fmt.Appendf(nil, source, "", "\tlater := func() error { return auditLater() }\n\t_ = later\n")); err != nil ||
+		!slices.Equal(names, []string{"auditOld", "auditLater"}) {
+		t.Errorf("read %q, %v", names, err)
+	}
+	for _, planted := range [][3]string{
+		{"\t\tauditNewGate,\n", "", "auditNewGate"},
+		{"", "\tgates = append(gates, func() error { return auditNewGate() })\n", "appends"},
+		{"", "\tgates = append(gates, auditNewGate)\n", "appends"},
+	} {
+		if _, err := gateNamesIn(fmt.Appendf(nil, source, planted[0], planted[1])); err == nil || !strings.Contains(err.Error(), planted[2]) {
+			t.Errorf("%q: %v", planted, err)
+		}
+	}
 }
 
 // calledIn are the functions a gate calls, without the ones that only print or give it a value.
