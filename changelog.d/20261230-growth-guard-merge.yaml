@@ -1,0 +1,3 @@
+type: fixed
+title: "CI: a pull request made before main dropped a baseline rule no longer counts as growth of the baseline"
+issue: "#2404"
