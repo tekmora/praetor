@@ -29,8 +29,8 @@ func withLocalRunUserRoot(ctx context.Context, dir string) context.Context {
 
 // executorLeaseDirs lists the directories one executor's accounting spans, in lock order.
 func executorLeaseDirs(ctx context.Context, name string) ([]string, error) {
-	if name == localExecutor {
-		return localLeaseDirs(ctx)
+	if name == localExecutor || name == lightExecutor {
+		return localLeaseDirs(ctx, name)
 	}
 	dir, err := executorLeaseDir(ctx, name)
 	if err != nil {
@@ -46,10 +46,10 @@ type leaseCandidate struct {
 	skipForeign bool
 }
 
-// localLeaseDirs returns the local lease directories in lock order. Leases are created in the first usable one: the
+// localLeaseDirs returns the lease directories of the builders, or of the light commits, in lock order. Leases are created in the first usable one: the
 // per-UID temporary root, which outlives a logout, then <run-user>/<uid>/praetor-admit when another user holds the
 // temporary path. Admission counts every usable root, so no lease escapes the cap when either root appears or goes away.
-func localLeaseDirs(ctx context.Context) ([]string, error) {
+func localLeaseDirs(ctx context.Context, name string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -57,7 +57,7 @@ func localLeaseDirs(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return usableLocalLeaseDirs(candidates, os.Getuid())
+	return usableLocalLeaseDirs(candidates, name, os.Getuid())
 }
 
 // localTempRoot is the temporary directory local leases use: the literal /tmp, never TMPDIR, so launchers with
@@ -111,7 +111,7 @@ func runUserDir(root string, uid int) (string, bool, error) {
 
 // usableLocalLeaseDirs creates each candidate's lease directory. Only a temporary root another user holds is skipped:
 // it cannot contain this user's leases. Any other failure refuses, since that root may hold live leases.
-func usableLocalLeaseDirs(candidates []leaseCandidate, uid int) ([]string, error) {
+func usableLocalLeaseDirs(candidates []leaseCandidate, name string, uid int) ([]string, error) {
 	dirs := make([]string, 0, len(candidates))
 	var foreign []error
 	for _, candidate := range candidates {
@@ -123,7 +123,7 @@ func usableLocalLeaseDirs(candidates []leaseCandidate, uid int) ([]string, error
 		if err != nil {
 			return nil, fmt.Errorf("executor local: lease directory: %w", err)
 		}
-		dir := filepath.Join(candidate.base, executorLeasesDir, localExecutor)
+		dir := filepath.Join(candidate.base, executorLeasesDir, name)
 		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a lease directory needs the owner search bit; 0o700 is least privilege
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("executor local: lease directory: %w", err)

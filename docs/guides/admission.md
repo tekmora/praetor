@@ -301,6 +301,53 @@ The variable is a hint and no proof that a push was admitted: whoever sets it co
 changes the place in the queue and the CPU figure. The number of slots, the bounds for memory and swap and
 the checks of a gate do not depend on it.
 
+### A lane for light commits
+
+By default, local commits join the builder queue. Set `--max-light-commits N` or
+`PRAETOR_ADMIT_MAX_LIGHT_COMMITS` to let up to N eligible commits run beside the builders.
+At 0 the lane is closed. Admission skips hook inspection and keeps the usual output and queue order.
+
+The same checks apply to a `git commit` that opens no editor and to a manually started
+`lefthook run pre-commit`, with or without named files. See `Judge` in `internal/lightcommit/`.
+
+- Admission checks every section in the merged Lefthook configuration except `pre-push`. Lefthook can
+  install a newly configured hook during a run. A checkout of partly staged files can also trigger
+  `post-checkout`. The checks include `reference-transaction`, `post-index-change` and `pre-auto-gc`.
+- Every executable in Git's hook folder except `pre-push` and Git's samples must match the file in a fresh
+  installation with the same Git and Lefthook. A hook in Git configuration requires a builder.
+- The allowed commands are `gofmt`, the licence lint, engine checks and agent checkpoint commands
+  listed in `internal/adopt/light_hooks.go`. Only a `pre-commit` command can be left out for its file
+  patterns. Each pattern must name a simple extension absent from both staged and explicitly named
+  files, and the command must request no other file list. A Go or Rust change that starts `go vet` or
+  `cargo clippy` requires a builder. So does `cargo fmt`, a name that a Cargo alias can give to a build.
+- A script in either `jobs` or `scripts` must be the `commit-msg` job's `praetor-message.sh` run by
+  `sh` or `bash`. Lefthook runs each copy it finds in its source folders. At least one must exist,
+  and every copy must match a released text. The script calls the engine launcher to check the message.
+- When a job uses the launcher, its text must match a release and the engine must already be installed.
+  Admission checks the pin with Go downloads and version control disabled, even for private modules.
+  A partly staged message script, launcher or workflow that could change the pin requires a builder,
+  and so does one behind a link.
+- Unknown options, job keys, settings and Git or Lefthook environment overrides require a builder.
+  This includes `remotes`, which Lefthook can fetch after inspection. So do the variables that give a
+  program of a hook more to run: `BASH_ENV`, exported shell functions, `PYTHONPATH`, `PYTHONHOME`,
+  `PYTHONUSERBASE`, `LD_PRELOAD` and `PRAETOR_JSCPD_BIN`. Other variables are not looked at.
+
+Admission assumes the programs on `PATH` are trusted. It does not inspect programs Git calls independently,
+such as a signer, file system monitor or filter.
+
+A light commit needs the usual host headroom and its own user scope. The scope has at most 3 GiB
+`MemoryHigh`, 4 GiB `MemoryMax` and 1 GiB `MemorySwapMax`. A tighter bound from an admission flag or
+a leading `systemd-run --user --scope` takes precedence for each property, including zero swap. A host
+without user scopes or a wrapper with a unit name or other resource controls uses the builder path.
+
+Admission checks the hooks and files again after the light slot opens. If a local commit has to wait
+for a builder, a line beginning with `waits for a builder` explains why. A light commit holds no builder
+slot, so a hook that calls `praetorctl admit` requests its own.
+
+The lane has no queue. The next caller takes the next free place. While the lane is full a light
+commit waits there even if a builder is free. A non-integer count or one outside 0 through 256
+refuses each local step outside another admitted step.
+
 ### Waiters with different limits
 
 Waiters may ask for different `--max-local-builders`. A waiter starts when it would also start

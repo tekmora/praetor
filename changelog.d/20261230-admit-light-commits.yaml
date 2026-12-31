@@ -1,0 +1,4 @@
+type: added
+title: >-
+  `praetorctl admit --max-light-commits N` lets local commits with listed hook jobs run beside builders in user scopes
+  capped at 4 GiB of memory. Tighter caller limits still apply. The lane defaults to 0.
