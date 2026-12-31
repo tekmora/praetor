@@ -45,7 +45,7 @@ var errorTextReaders = map[string]string{
 	"internal/gating/dependency_folders.go:isSymlinkPermissionError": "the error of os.Symlink on Windows; no command",
 	"internal/gating/node.go:formatAuditAdvisoriesError":             "the prefix of this package's own audit parser; no command",
 	"internal/gating/node.go:isNodeAuditFindingsExit":                "the capture-cap note and the exit status, which stand in the cause before the standard error and are never cut",
-	"internal/gating/scope.go:waitRaceAdmission":                     "the refusal of the admission waiter; no command",
+	"internal/gating/scope.go:waitRace":                              "the refusal of the admission waiter; no command",
 	"internal/gating/test_prepare.go:formatTestPrepareFailure":       "the exit status, which stands in the cause before the standard error; without one the text is compared with itself",
 	"internal/hisscoverage/verify.go:Error":                          "escapes control characters of the text; looks for no marker",
 }

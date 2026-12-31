@@ -82,6 +82,8 @@ func (w Waiter) WaitLocal(ctx context.Context, label string, limit int) (Verdict
 	if err != nil {
 		return Verdict{}, nil, fmt.Errorf("admission %s: queue ticket: %w", label, err)
 	}
+	policy := w.Policy
+	ticket.policy = &policy
 	return w.waitLocalInQueue(ctx, label, limit, ticket)
 }
 

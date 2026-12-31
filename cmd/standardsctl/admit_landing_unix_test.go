@@ -17,11 +17,9 @@ import (
 // TestAdmitLanding_TellsTheStep: the step of a push knows that it lands, a build does not, and a step admitted inside
 // a push hands it on.
 func TestAdmitLanding_TellsTheStep(t *testing.T) {
-	t.Setenv(admission.LandingEnv, "1") // as an admitted push hands them to the tests of its gate
+	t.Setenv(admission.LandingEnv, "1") // as an admitted push hands them to the tests of its gate; the fixture drops them
 	t.Setenv(admission.PushLabelEnv, "git-push")
 	localBuilderFixture(t, "1")
-	t.Setenv(admission.LandingEnv, "")
-	t.Setenv(admission.PushLabelEnv, "")
 	const say = `echo "landing=${PRAETOR_ADMIT_LANDING:-no}"`
 	plain := localBuilderArgs("3s", "/bin/sh", "-ec", say)
 	nested := append([]string{"--landing"}, localBuilderArgs("3s", localBuilderCLI(t, localBuilderArgs("3s", "/bin/sh", "-ec", say))...)...)

@@ -24,7 +24,7 @@ func AdmitExecutorLease(_ context.Context, name string, _ int) (int, func() erro
 func runningExecutorSteps(context.Context, string) (int, error) { return 0, nil }
 
 // localTicket has no queue on platforms without local admission.
-type localTicket struct{}
+type localTicket struct{ policy *Policy }
 
 // setParked refuses platforms without local admission.
 func (*localTicket) setParked(bool) error { return CheckLocalPlatform() }
@@ -45,6 +45,11 @@ func admitLocalInTurn(context.Context, int, *localTicket) (int, int, func() erro
 // inheritedLocalLease refuses platforms without local admission.
 func inheritedLocalLease(context.Context, int) (bool, error) {
 	return false, CheckLocalPlatform()
+}
+
+// inheritedLocalPolicy refuses platforms without local admission.
+func inheritedLocalPolicy(context.Context, int) (Policy, error) {
+	return Policy{}, CheckLocalPlatform()
 }
 
 // executorLeaseDir refuses on non-Unix platforms: the private runtime directory that holds leases and pinned host keys

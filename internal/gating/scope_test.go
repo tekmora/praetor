@@ -175,10 +175,10 @@ func TestRaceStageScope_Boundary_AdmissionHoldTwoReadingsThenAdmits(t *testing.T
 	}
 
 	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 held log lines, got %d:\n%s", len(lines), logBuf.String())
+	if len(lines) != 3 || !strings.HasPrefix(lines[0], "admission race: host default limits: ") {
+		t.Fatalf("expected the line naming the limits and 2 held log lines, got %d:\n%s", len(lines), logBuf.String())
 	}
-	for i, line := range lines {
+	for i, line := range lines[1:] {
 		if !strings.Contains(line, "admission wait race: available 8.0 GiB < 12.0 GiB") {
 			t.Errorf("line %d = %q, want held reason", i, line)
 		}
