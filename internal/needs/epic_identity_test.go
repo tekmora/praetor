@@ -269,3 +269,24 @@ func TestPublishPreMigrationEpic_ChildLinesOutsideAnOpenCodeBlock(t *testing.T) 
 		}
 	}
 }
+
+// Planted: a parent that begins with an indented code block and leaves a block open for the reader of tasks. The lines of the tasks go above it,
+// the marker below stays readable, and the next publish finds the parent by it and writes nothing.
+func TestPublishPreMigrationEpic_LinesAboveABodyHideNoMarker(t *testing.T) {
+	f := &fakeForge{}
+	first := publishedNumbers(t, f, fiveTaskEpic())
+	marker := f.existing[0].Body[strings.Index(f.existing[0].Body, "<!-- praetor-issue: "):]
+	marker = marker[:strings.Index(marker, "\n")+1]
+	f.existing[0].Title = "renamed"
+	f.existing[0].Body = "    ```\n  ```\n```\n\n" + marker
+	for run := range 2 {
+		edits := len(f.edits)
+		parent, _, err := PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic())
+		if err != nil || parent.Number != first[0] || len(f.existing) != len(first) {
+			t.Fatalf("publish %d: %+v, %d issues, %v\n%s", run+1, parent, len(f.existing), err, f.existing[0].Body)
+		}
+		if named, err := namedChildren(f.existing[0].Body); err != nil || len(named) != 5 || len(f.edits)-edits != 1-run {
+			t.Errorf("publish %d names %v with %d edits, %v:\n%s", run+1, named, len(f.edits)-edits, err, f.existing[0].Body)
+		}
+	}
+}

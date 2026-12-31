@@ -772,6 +772,10 @@ func epicChildLinks(epic *PreMigrationEpic, children []*forge.IssueUpsertResult)
 	return links
 }
 
+// endOfList stands between the lines of the tasks and a body below them. A comment at the beginning of a line ends the list, so an indented line
+// of the body does not become a part of the last task, which would move the limits of its code blocks and could hide its marker.
+const endOfList = "\n<!-- -->\n\n"
+
 // withChildTaskLines returns body with a task-list line naming every child in links, and
 // whether that changed it. A child the body already names in a task item keeps its line
 // and its box as they are. The missing lines go below the body, or above it where a code
@@ -789,7 +793,7 @@ func withChildTaskLines(body string, links []epicChildLink) (string, bool, error
 		}
 		whole += "\n" + section
 		if read, err := namedChildren(whole); err == nil && missingChildren(links, read) != "" {
-			whole = section + "\n" + linked
+			whole = section + endOfList + linked
 		}
 	}
 	if _, err := namedChildren(whole); err != nil {

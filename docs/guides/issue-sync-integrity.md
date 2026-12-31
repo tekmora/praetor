@@ -157,7 +157,11 @@ It finds its issues by a marker, and not by their titles:
 - **An edit by a person** made while a publish runs is kept: the marker, and the lines of the tasks in the parent, go into the
   body that is read directly before the write. GitHub takes no condition with that write, so an edit in the moment between the
   two is lost. Where the parent ends in a code block that starts at the beginning of a
-  line and never closes, the lines of the tasks go above it.
+  line and never closes, the lines of the tasks go above it, with an empty comment between them and the body.
+- **How task lines are read:** a code block begins and ends at a line of three or more backticks or tildes, with any blanks in
+  front. The forge does not take such a line as an end when it stands four blanks in, after a tab or in another list level. The
+  program then writes the lines of the tasks below, and the forge shows them as code. It counts them all the same and does not
+  write them twice. Close the block at the beginning of a line.
 - **Two issues with one marker** stop the publish before anything is written, and the error names both. Remove the line
   from the one that is not the planned issue. Two publishes at the same moment can cause this.
 - **A marker behind a code block that never closes** stops the publish as well when no other issue shows it, since nobody can
