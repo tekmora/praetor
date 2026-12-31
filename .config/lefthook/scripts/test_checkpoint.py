@@ -606,7 +606,7 @@ class CheckpointTests(unittest.TestCase):
         result = dict(actions=[*checkpoint.PUBLIC_ACTIONS, checkpoint_base.PUSH_ACTION])
         records = [({"path": "deep/" * 250 + str(i), "branch": "topic"}, [checkpoint.BUDGET_REASON])
                    for i in range(25)]
-        with patched("checkpoint", "_bounded_worktree_records", return_value=(records, "failed", 3)):
+        with patched("checkpoint", "_bounded_worktree_records", return_value=(records, "failed", ["a", "b", "c"])):
             checkpoint._add_unfinished_worktrees(self.root, CONFIG, result)
         budget = checkpoint_base._StopBudget(1)
         budget.phase = "checkout stability"
@@ -2451,6 +2451,280 @@ class CheckpointTests(unittest.TestCase):
         for item in result.get("unfinished_worktrees", []):
             self.assertNotIn("pull request", " ".join(item.get("reasons", [])))
         self.assertEqual(result.get("unfinished_worktrees", []), [])
+
+    PACED = "checkpoint command timed out after 8 s: gh pr list"
+
+    def stop_with_listing(self, answer):
+        """Inspect the stop event; the pull request listing answers with rows or fails with a text."""
+        original = checkpoint_base._run
+
+        def fake(argv, root, **kwargs):
+            """Answer the forge call, run every other command."""
+            if argv[:3] != ["gh", "pr", "list"]:
+                return original(argv, root, **kwargs)
+            if isinstance(answer, str):
+                raise checkpoint.CheckpointError(answer)
+            return json.dumps(answer).encode()
+
+        with patched("checkpoint", "_run", side_effect=fake), mock.patch.object(checkpoint.time, "sleep"):
+            return checkpoint.inspect_checkpoint(self.root, "stop")
+
+    def test_failed_lookup_names_the_branch_and_the_row_it_asks_for_settles_it(self):
+        """The action names the branch and the cause; that name in OPEN.md is the way out it promises."""
+        self.add_remote()
+        self.publish_orphan()
+        paced = self.stop_with_listing(self.PACED)
+        dead = self.stop_with_listing("gh: could not resolve host")
+        self.assertEqual(len(paced["actions"]), 1)
+        self.assertIn("1 pushed branch(es) unverified: checkpoint/orphan;", paced["actions"][0])
+        self.assertIn("slow or paces requests", paced["actions"][0])
+        self.assertIn("no answer from the forge", dead["actions"][0])
+        named = paced["actions"][0].split("unverified: ")[1].split(";")[0]
+        ledger = self.root / ".workingdir" / "OPEN.md"
+        ledger.parent.mkdir(exist_ok=True)
+        ledger.write_text(f"- [ ] unit-1 | branch {named} | next: retry the lookup\n")
+        self.assertEqual(self.stop_with_listing(self.PACED)["actions"], [])
+
+    def test_failed_lookup_names_the_branches_that_fit_and_counts_the_rest(self):
+        """A long list stays within the action, control characters do not reach it, and other names stand as they are."""
+        action = checkpoint._unverified_action(["a", "prüfung", 'c"d', "e\n", "f"], "x" * 5000)
+        self.assertIn('5 pushed branch(es) unverified: a, prüfung, c"d, e\\n, f;', action)
+        many = checkpoint._unverified_action([f"checkpoint/{n:03}" + "x" * 80 for n in range(9)], "")
+        self.assertIn("checkpoint/004", many)
+        self.assertIn(" and 4 more;", many)
+        self.assertEqual(len(action), common.MAX_ACTION_LENGTH)
+        hidden = "checkpoint/" + "\u200b" * 80
+        escaped = checkpoint._unverified_action([hidden + "/" + "\u200b" * 80, "checkpoint/other"], "")
+        self.assertIn("unverified: checkpoint/" + r"\u200b" * 31 + ", checkpoint/other; retry", escaped)
+
+    def test_an_older_lookup_that_ends_later_undoes_nothing(self):
+        """The lookup that began last counts, in whatever order two sessions write."""
+        entry = {"branch": "checkpoint/orphan", "HEAD": "a" * 40}
+        pushed, now = [(entry, [], "pushed")], time.time_ns()
+        folder = self.root / ".git"
+
+        def seen(*states):
+            """Begin one lookup for each state, the first one last, end them in the order given, and ask."""
+            for age in range(len(states)):
+                checkpoint_landed._claim_pulls((folder, now - age), pushed)
+            for age, state in enumerate(states):
+                checkpoint_landed._remember_pulls((folder, now - age), CONFIG, pushed, {entry["branch"]: {state}})
+            return checkpoint_landed._still_known(folder, CONFIG, entry)
+
+        self.assertFalse(seen("CLOSED", "OPEN"))
+        now += 10
+        self.assertTrue(seen("OPEN", "CLOSED"))
+        now += 10
+        self.assertTrue(seen("MERGED"))
+        self.assertEqual(len(list((folder / "praetor-checkpoint" / "pulls").glob("*.json"))), 1)
+
+    def test_an_older_lookup_cannot_write_after_a_newer_one_that_could_not(self):
+        """The newer lookup finds no pull request and its write fails; the older one, which saw it open, ends later."""
+        entry = {"branch": "checkpoint/orphan", "HEAD": "a" * 40}
+        pushed, now = [(entry, [], "pushed")], time.time_ns()
+        folder = self.root / ".git"
+        records = folder / "praetor-checkpoint" / "pulls"
+        for failure in (OSError("full"), ValueError("bound")):
+            older, newer = (folder, now), (folder, now + 5)
+            now += 10
+            checkpoint_landed._claim_pulls(older, pushed)
+            checkpoint_landed._claim_pulls(newer, pushed)
+            with patched("checkpoint", "_fill_claim", side_effect=failure):
+                checkpoint_landed._remember_pulls(newer, CONFIG, pushed, {entry["branch"]: set()})
+            checkpoint_landed._remember_pulls(older, CONFIG, pushed, {entry["branch"]: {"OPEN"}})
+            self.assertFalse(checkpoint_landed._still_known(folder, CONFIG, entry))
+            self.assertEqual([file.stat().st_size for file in records.glob("*.json")], [0])
+
+    def test_a_claim_made_behind_a_newer_completed_lookup_is_given_up(self):
+        """The older lookup took its time first and makes its claim only after the newer one ended without a record."""
+        entry = {"branch": "checkpoint/orphan", "HEAD": "a" * 40}
+        pushed, now, folder = [(entry, [], "pushed")], time.time_ns(), self.root / ".git"
+        older, newer = (folder, now), (folder, now + 5)
+        checkpoint_landed._claim_pulls(newer, pushed)
+        with patched("checkpoint", "_fill_claim", side_effect=OSError("full")):
+            checkpoint_landed._remember_pulls(newer, CONFIG, pushed, {entry["branch"]: set()})
+        checkpoint_landed._claim_pulls(older, pushed)
+        checkpoint_landed._remember_pulls(older, CONFIG, pushed, {entry["branch"]: {"OPEN"}})
+        self.assertFalse(checkpoint_landed._still_known(folder, CONFIG, entry))
+
+    def test_two_lookups_of_one_moment_keep_a_file_each(self):
+        """Two processes that read the same clock value do not write into one file; the higher number counts."""
+        entry = {"branch": "checkpoint/orphan", "HEAD": "a" * 40}
+        pushed, memory = [(entry, [], "pushed")], (self.root / ".git", time.time_ns())
+        for pid in (1001, 1002):
+            with mock.patch("os.getpid", return_value=pid):
+                checkpoint_landed._claim_pulls(memory, pushed)
+        for pid, state in ((1002, set()), (1001, {"OPEN"})):
+            with mock.patch("os.getpid", return_value=pid):
+                checkpoint_landed._remember_pulls(memory, CONFIG, pushed, {entry["branch"]: state})
+        self.assertFalse(checkpoint_landed._still_known(memory[0], CONFIG, entry))
+
+    def test_a_lookup_makes_its_file_before_it_asks(self):
+        """A file made behind the answer would come after a newer lookup has removed the older ones."""
+        self.add_remote()
+        self.publish_orphan()
+        original, seen = checkpoint_base._run, []
+
+        def fake(argv, root, **kwargs):
+            """Note the files that are there when the forge is asked."""
+            if argv[:3] != ["gh", "pr", "list"]:
+                return original(argv, root, **kwargs)
+            seen.append([file.stat().st_size for file in (self.root / ".git" / "praetor-checkpoint" / "pulls").glob("*.json")])
+            return json.dumps([{"headRefName": "checkpoint/orphan", "state": "OPEN"}]).encode()
+
+        with patched("checkpoint", "_run", side_effect=fake):
+            self.assertEqual(checkpoint.inspect_checkpoint(self.root, "stop")["actions"], [])
+        self.assertEqual(seen, [[0]])
+
+    def test_a_completed_lookup_removes_any_number_of_older_files(self):
+        """Files that killed lookups left do not keep an older record, and one that goes meanwhile hides no other."""
+        entry = {"branch": "checkpoint/orphan", "HEAD": "a" * 40}
+        pushed, now, folder = [(entry, [], "pushed")], time.time_ns(), self.root / ".git"
+        checkpoint_landed._claim_pulls((folder, now), pushed)
+        checkpoint_landed._remember_pulls((folder, now), CONFIG, pushed, {entry["branch"]: {"OPEN"}})
+        for age in range(1, 251):
+            checkpoint_landed._claim_pulls((folder, now + age), pushed)
+        gone = folder / "praetor-checkpoint" / "pulls" / "gone.json"
+        listed = list(gone.parent.glob("*.json"))
+        with mock.patch.object(Path, "glob", return_value=[gone, *listed]):
+            self.assertTrue(checkpoint_landed._still_known(folder, CONFIG, entry))
+        last = (folder, now + 300)
+        checkpoint_landed._claim_pulls(last, pushed)
+        with patched("checkpoint", "_fill_claim", side_effect=OSError("full")):
+            checkpoint_landed._remember_pulls(last, CONFIG, pushed, {entry["branch"]: set()})
+        self.assertFalse(checkpoint_landed._still_known(folder, CONFIG, entry))
+        self.assertEqual(len(list(gone.parent.glob("*.json"))), 1)
+
+    def test_a_lookup_without_an_answer_undoes_nothing(self):
+        """A running or a failed newer lookup leaves the last completed read, and the failed one no file."""
+        entry = {"branch": "checkpoint/orphan", "HEAD": "a" * 40}
+        pushed, now = [(entry, [], "pushed")], time.time_ns()
+        folder = self.root / ".git"
+        checkpoint_landed._claim_pulls((folder, now), pushed)
+        checkpoint_landed._remember_pulls((folder, now), CONFIG, pushed, {entry["branch"]: {"OPEN"}})
+        for states in ({}, {entry["branch"]: {"UNVERIFIED"}}):
+            checkpoint_landed._claim_pulls((folder, now + 1), pushed)
+            self.assertTrue(checkpoint_landed._still_known(folder, CONFIG, entry))
+            checkpoint_landed._remember_pulls((folder, now + 1), CONFIG, pushed, states)
+            self.assertTrue(checkpoint_landed._still_known(folder, CONFIG, entry))
+            self.assertEqual(len(list((folder / "praetor-checkpoint" / "pulls").glob("*.json"))), 1)
+
+    def test_failed_lookup_reuses_a_completed_read_of_the_same_head_alone(self):
+        """A pull request read once stands for a day while the branch keeps its head."""
+        self.add_remote()
+        path = self.publish_orphan()
+        rows = [{"headRefName": "checkpoint/orphan", "state": "OPEN"}]
+        self.assertEqual(self.stop_with_listing(rows)["actions"], [])
+        self.assertEqual(self.stop_with_listing(self.PACED)["actions"], [])
+        (memory,) = (self.root / ".git" / "praetor-checkpoint" / "pulls").glob("*.json")
+        kept = json.loads(memory.read_text())
+        now = kept[3]
+        for change in (now - checkpoint_base.PULL_REQUEST_MEMORY - 60, now + 3600, 10**400, "1", None):
+            memory.write_text(json.dumps([*kept[:3], change]))
+            self.assertEqual(len(self.stop_with_listing(self.PACED)["actions"]), 1, change)
+        for text in (json.dumps(["other/repo", *kept[1:]]), "[1]", "{", json.dumps([kept[0], "other", *kept[2:]])):
+            memory.write_text(text)
+            self.assertEqual(len(self.stop_with_listing(self.PACED)["actions"]), 1, text)
+        memory.write_text(json.dumps(kept))
+        self.assertEqual(self.stop_with_listing(self.PACED)["actions"], [])
+        (path / "new.txt").write_text("changed\n")
+        git(path, "commit", "-q", "-am", "second")
+        git(path, "push", "-q", "origin", "checkpoint/orphan")
+        self.assertEqual(len(self.stop_with_listing(self.PACED)["actions"]), 1)
+
+    def test_a_branch_without_a_pull_request_is_never_remembered(self):
+        """A missing pull request stays due, and one that was closed is forgotten."""
+        self.add_remote()
+        self.publish_orphan()
+        rows = [{"headRefName": "checkpoint/orphan", "state": "OPEN"}]
+        for answer in ([dict(rows[0], state="CLOSED")], []):
+            self.assertEqual(self.stop_with_listing(rows)["actions"], [])
+            self.assertIn("no open or merged pull request", self.stop_with_listing(answer)["actions"][0])
+            self.assertEqual(len(self.stop_with_listing(self.PACED)["actions"]), 1, answer)
+
+    def test_a_record_that_cannot_be_written_is_removed(self):
+        """An earlier answer never outlives a newer one that could not be kept."""
+        self.add_remote()
+        self.publish_orphan()
+        rows = [{"headRefName": "checkpoint/orphan", "state": "OPEN"}]
+        self.assertEqual(self.stop_with_listing(rows)["actions"], [])
+        folder = self.root / ".git" / "praetor-checkpoint" / "pulls"
+        stale = folder / "0.json"
+        stale.write_text("[]")
+        os.utime(stale, (1, 1))
+        with patched("checkpoint", "_fill_claim", side_effect=OSError("full")):
+            self.assertEqual(self.stop_with_listing([dict(rows[0], state="MERGED")])["actions"], [])
+        self.assertEqual([file.stat().st_size for file in folder.glob("*.json")], [0])
+        self.assertEqual(len(self.stop_with_listing(self.PACED)["actions"]), 1)
+
+    def test_failed_lookup_reads_the_cause_behind_the_exit_status(self):
+        """gh names its reason on standard error alone; the action says it in words of its own."""
+        for said, wanted in (
+            ("HTTP 429: You have exceeded a secondary rate limit", "slow or paces requests"),
+            ("To get started with GitHub CLI, please run:  gh auth login", "gh is not signed in"),
+            ("error connecting to example.invalid", "no answer from the forge"),
+        ):
+            script = f"import sys; sys.stderr.write({said!r}); sys.exit(1)"
+            with patched("checkpoint", "_pull_request_argv", side_effect=lambda *_: [sys.executable, "-c", script]), \
+                    mock.patch.object(checkpoint.time, "sleep"):
+                states, cause = checkpoint_landed._list_pull_requests(self.root, CONFIG, time.monotonic() + 60)
+            self.assertIsNone(states)
+            action = checkpoint._unverified_action(["checkpoint/x"], cause)
+            self.assertIn(wanted, action)
+            self.assertNotIn("example.invalid", action)
+        self.assertIn("time of this check ran out", checkpoint._unverified_action(["x"], checkpoint_base.BUDGET_REASON))
+
+    def test_the_listing_gets_more_time_with_each_try(self):
+        """A slow forge gets three tries of growing length."""
+        asked = []
+
+        def fake(_argv, _root, **kwargs):
+            """Note the limit and time out."""
+            asked.append(kwargs["timeout"])
+            raise checkpoint.CheckpointError(self.PACED)
+
+        with patched("checkpoint", "_run", side_effect=fake), mock.patch.object(checkpoint.time, "sleep"):
+            checkpoint_landed._list_pull_requests(self.root, CONFIG, time.monotonic() + 60)
+        self.assertEqual(asked, [2, 4, 8])
+
+    def test_a_target_branch_needs_no_pull_request_and_an_unpushed_one_still_stops(self):
+        """target_branches names the branches pull requests merge into, beside base."""
+        self.add_remote()
+        path = self.publish_orphan()
+        self.assertEqual(len(self.stop_with_listing([])["actions"]), 1)
+        self.write_config(dict(CONFIG, target_branches=["checkpoint/orphan"]))
+        git(self.root, "commit", "-q", "-am", "name the target branch")
+        self.assertEqual(self.stop_with_listing([])["actions"], [])
+        self.assertEqual(self.stop_with_listing(self.PACED)["actions"], [])
+        (path / "new.txt").write_text("changed\n")
+        git(path, "commit", "-q", "-am", "second")
+        self.assertIn("not on any remote", self.stop_with_listing([])["actions"][0])
+        for bad in ("main", [""], ["a..b"], [1], [f"b{n}" for n in range(17)]):
+            self.write_config(dict(CONFIG, target_branches=bad))
+            self.assertIn("target_branches", checkpoint.inspect_checkpoint(self.root, "stop")["error"])
+
+    def test_target_branches_follow_the_rules_of_the_other_policy_names(self):
+        """One spelling for one branch, and a disabled policy that no unanswered check stops.
+
+        Escaped bytes are a spelling of a name where Git names are bytes. Windows names are text,
+        so they are refused there; POSIX off stands for it on every platform.
+        """
+        def settled(*names):
+            """The names a policy keeps."""
+            policy = dict(CONFIG, target_branches=list(names))
+            checkpoint_policy._validate_target_branches(policy)
+            return policy["target_branches"]
+
+        self.assertEqual(settled("checkpoint/é", "release"), ["checkpoint/é", "release"])
+        if checkpoint_base.POSIX:
+            self.assertEqual(settled("checkpoint/\udcc3\udca9", "release"), ["checkpoint/é", "release"])
+        with patched("checkpoint", "POSIX", False), \
+                self.assertRaisesRegex(checkpoint.CheckpointError, "valid branch names"):
+            settled("checkpoint/\udcc3\udca9", "release")
+        with patched("checkpoint", "_valid_ref_name", side_effect=checkpoint.CheckpointError("no answer")):
+            checkpoint_policy._validate_target_branches(dict(CONFIG, enabled=False, target_branches=["release"]))
+            with self.assertRaisesRegex(checkpoint.CheckpointError, "no answer"):
+                checkpoint_policy._validate_target_branches(dict(CONFIG, enabled=True, target_branches=["release"]))
 
     def test_stop_worktree_pr_listing_spent_deadline_no_retry_sleep(self):
         cfg = {"enabled": True, "repository": "acme/demo"}

@@ -197,9 +197,12 @@ def _open_worktree_text(root):
 
 
 def _worktree_base_ahead(path, cfg, budget):
-    """Return whether this branch is pushed to its configured remote and ahead of base."""
+    """Return whether this branch is pushed to its configured remote and ahead of base.
+
+    A branch the policy lists in target_branches takes pull requests and needs none of its own.
+    """
     branch = _branch(path, budget=budget)
-    if not branch:
+    if not branch or branch in cfg.get("target_branches", ()):
         return False
     tracking = f"refs/remotes/{cfg['remote']}/"
     tip = _resolve_ref(path, tracking + branch, budget)

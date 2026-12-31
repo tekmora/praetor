@@ -1,0 +1,2 @@
+type: fixed
+title: 'The stop checkpoint names the pushed branches whose pull request it could not look up, tells a slow or pacing forge from a missing pull request and uses the last completed read of the same head for a day; `target_branches` in `.config/agent/checkpoint.json` lists branches that need no pull request of their own'

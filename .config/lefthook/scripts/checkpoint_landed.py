@@ -1,6 +1,9 @@
 """Worktree landing checks and pull-request state resolution."""
 
+import contextlib
+import hashlib
 import json
+import os
 import tempfile
 import threading
 import time
@@ -9,6 +12,8 @@ from pathlib import Path
 from checkpoint_base import (
     BUDGET_REASON,
     LANDED_CHECK_TIMEOUT,
+    PULL_REQUEST_LISTING_TIMEOUTS,
+    PULL_REQUEST_MEMORY,
     PULL_REQUEST_TIMEOUT,
     WORKTREE_CHECK_WORKERS,
     WORKTREE_DIFF,
@@ -25,6 +30,7 @@ from checkpoint_base import (
     _valid_ref_name,
 )
 from checkpoint_tree import _worktree, _worktree_base_ahead
+from common_session import MAX_RECORD_BYTES
 
 
 def _pull_request_argv(cfg, branch=None):
@@ -65,11 +71,20 @@ def _row_marks(row):
     return {"MERGED", ("MERGED", row.get("headRefOid", ""), row.get("baseRefName", ""))}
 
 
+def _refusal(error):
+    """What gh said behind an exit status, in words of our own: its text can hold a private name."""
+    program = getattr(error.__cause__, "__cause__", None)
+    said = (getattr(program, "stderr", None) or b"").decode("utf-8", "replace").lower()
+    if "rate limit" in said or "http 429" in said or "abuse detection" in said:
+        return " (rate limit)"
+    return " (gh is not signed in)" if "gh auth login" in said else ""
+
+
 def _list_pull_requests(root, cfg, deadline):
     """Return validated states from repository PR listing with bounded retry."""
     last_error = ""
     backoffs = (1, 2)
-    for attempt in range(3):
+    for attempt, timeout in enumerate(PULL_REQUEST_LISTING_TIMEOUTS):
         if time.monotonic() >= deadline:
             break
         try:
@@ -78,7 +93,7 @@ def _list_pull_requests(root, cfg, deadline):
                 root,
                 network=True,
                 allowed=(0,),
-                timeout=PULL_REQUEST_TIMEOUT,
+                timeout=timeout,
             )
             rows = _pull_request_rows(raw, "listing")
             states = {}
@@ -86,7 +101,7 @@ def _list_pull_requests(root, cfg, deadline):
                 states.setdefault(row["headRefName"], set()).update(_row_marks(row))
             return states, ""
         except (CheckpointError, ValueError, TypeError) as error:
-            last_error = str(error)
+            last_error = f"{error}{_refusal(error)}"
             if attempt < len(backoffs):
                 delay = backoffs[attempt]
                 if time.monotonic() + delay > deadline:
@@ -139,6 +154,108 @@ def _pull_request_states(root, cfg, branches, deadline):
     if error:
         return None, error
     return _probe_pull_requests(root, cfg, branches, states, deadline), ""
+
+
+def _pull_records(common_dir, branch):
+    """The folder of all records, and the first part of the file names of those about branch."""
+    name = hashlib.sha256(branch.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    return common_dir / "praetor-checkpoint" / "pulls", f"{name}-"
+
+
+def _claim_name(name, asked):
+    """The file of one lookup about one branch: its start, then the process, so no two share one."""
+    return f"{name}{asked:020d}-{os.getpid()}.json"
+
+
+def _drop_old_pull_records(folder):
+    """Remove records no lookup may use any more, at most 200 in one run."""
+    for old in list(folder.glob("*.json"))[:200]:
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > PULL_REQUEST_MEMORY:
+                old.unlink()
+
+
+def _claim_pulls(memory, candidates):
+    """Make the empty file this lookup may fill later, for each pushed branch, before it asks.
+
+    A lookup that began later and ends first removes the claims of the earlier ones, and those then
+    have nothing left to write to. Removing works on a full disk too, where writing does not.
+    A claim made only after that finds the later one there and goes again.
+    """
+    common_dir, asked = memory
+    for entry, _reasons, kind in candidates:
+        if kind == "pushed":
+            folder, name = _pull_records(common_dir, entry["branch"])
+            with contextlib.suppress(OSError):
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / _claim_name(name, asked)
+                target.touch()
+                if any(
+                    other.name > target.name for other in folder.glob(f"{name}*.json")
+                ):
+                    target.unlink()
+
+
+def _fill_claim(target, row):
+    """Write row into the claim. OSError when a later lookup removed it: r+ makes no new file."""
+    with target.open("r+", encoding="utf-8") as stream:
+        json.dump(row, stream)
+        stream.truncate()
+
+
+def _remember_pulls(memory, cfg, pushed, states):
+    """Keep what this lookup read about each pushed branch, so a later one that fails can use it.
+
+    One file for each branch and lookup, named by the time the lookup began, and the last one
+    counts: two sessions that write at a time cannot undo each other. An open or merged pull
+    request is kept with the head the branch had. A completed read that found none is kept
+    without a head, which matches no branch. The older files go, also when this one could not be
+    written, and with them the claims of lookups that are still running (_claim_pulls). A lookup
+    without an answer gives its own claim up.
+    """
+    common_dir, asked = memory
+    for entry, _reasons, _kind in pushed:
+        state = states.get(entry["branch"])
+        folder, name = _pull_records(common_dir, entry["branch"])
+        target = folder / _claim_name(name, asked)
+        if state is None or "UNVERIFIED" in state:
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            continue
+        head = entry.get("HEAD") if state.intersection({"OPEN", "MERGED"}) else None
+        with contextlib.suppress(OSError, ValueError):
+            _fill_claim(target, [cfg["repository"], entry["branch"], head, asked / 1e9])
+        for old in folder.glob(f"{name}*.json"):
+            if old.name < target.name:
+                with contextlib.suppress(OSError):
+                    old.unlink(missing_ok=True)
+        _drop_old_pull_records(folder)
+
+
+def _is_filled(file):
+    """Whether a lookup has written into file. One another session just removed says nothing."""
+    try:
+        return file.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _still_known(common_dir, cfg, entry):
+    """Whether the last completed read, of the last day, found a pull request for this very head.
+
+    An empty file is the claim of a lookup that has not ended, and says nothing.
+    """
+    folder, name = _pull_records(common_dir, entry["branch"])
+    try:
+        with max(filter(_is_filled, folder.glob(f"{name}*.json"))).open("rb") as stream:
+            raw = stream.read(MAX_RECORD_BYTES + 1)
+        row = json.loads(raw) if len(raw) <= MAX_RECORD_BYTES else None
+        age = time.time() - float(row[3])
+    except (OSError, ValueError, RecursionError, TypeError, LookupError, OverflowError):
+        return False
+    return row[:3] == [cfg["repository"], entry["branch"], entry.get("HEAD")] and (
+        bool(entry.get("HEAD")) and 0 <= age <= PULL_REQUEST_MEMORY
+    )
 
 
 def _public_change_reason(path, budget):
@@ -326,15 +443,22 @@ def _judge_worktree_candidates(root, cfg, candidates, budget):
     return records, pr_candidates
 
 
-def _apply_pull_request_states(cfg, pr_candidates, states, budget):
-    """Judge each candidate by its branch's PR states; return the unverified pushed count.
+def _apply_pull_request_states(cfg, pr_candidates, states, budget, memory):
+    """Judge each candidate by its branch's PR states; return the unverified pushed branches.
 
     A landed candidate keeps its unpublished-commit reason unless a merged pull request shows
-    it landed; a failed lookup leaves that reason as it is.
+    it landed; a failed lookup leaves that reason as it is. A pushed branch whose lookup failed
+    is judged by the last completed read of the same head, if there is one (_still_known).
+    memory holds the common Git directory and the time in ns at which this lookup began.
     """
+    common_dir = memory[0]
     pushed = [item for item in pr_candidates if item[2] == "pushed"]
+    if pushed:
+        _remember_pulls(memory, cfg, pushed, states or {})
     if states is None:
-        return len(pushed)
+        return [
+            e["branch"] for e, _, _ in pushed if not _still_known(common_dir, cfg, e)
+        ]
     for entry, reasons, kind in pr_candidates:
         state = states.get(entry["branch"])
         if kind == "landed":
@@ -346,9 +470,10 @@ def _apply_pull_request_states(cfg, pr_candidates, states, budget):
             except _BudgetExhausted as error:
                 reasons.append(str(error))
         elif state is None or "UNVERIFIED" in state:
-            reasons.append("pull request state not verified")
+            if not _still_known(common_dir, cfg, entry):
+                reasons.append("pull request state not verified")
         elif not state.intersection({"OPEN", "MERGED"}):
             reasons.append(
                 "pushed branch ahead of base has no open or merged pull request"
             )
-    return 0
+    return []

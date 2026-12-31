@@ -98,6 +98,10 @@ when enabled; an empty selection cannot identify absent required workflows.
 When provided, `require_checks` must be true. Praetor enables it and names its
 standards, compliance and security gates. Local-only repositories perform no
 remote check requests.
+The optional `target_branches` lists up to 16 branches beside `base` that pull requests
+merge into, for example the role branch of an operations repository. A pushed worktree
+on one of them needs no pull request of its own. An evaluator of an earlier release refuses
+the unknown key, so run `praetorctl adopt` before you add it.
 
 On stop, the evaluator checks linked worktrees. The Go hook and native Python adapter
 share the session helpers in `.config/lefthook/scripts/common_session.py` and write an
@@ -183,6 +187,15 @@ their count. The [scan limits](git-hooks.md#local-git-hooks) leave time for the
 final checkout check and the report.
 If checkpoint publication is disabled or has no configured
 repository, PR state is skipped and reported.
+
+A lookup that fails names the pushed branches it could not judge and says whether the
+forge was slow or paced requests, `gh` is not signed in, the time of the check ran out, or
+there was no answer. Before that, each branch is judged by
+the last completed read: an open or merged pull request found within 24 hours for the same
+head stands. The reads are kept in `praetor-checkpoint/pulls` in the common Git directory,
+one file for each branch and read; the completed read that began last counts. A pull request closed
+since then is noticed once the forge answers again. A record that can be neither replaced nor
+removed stands for its day.
 
 To keep a worktree visible without blocking this turn, name it in
 `.workingdir/OPEN.md` by its branch name, directory basename, or full path. A
