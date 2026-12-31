@@ -556,7 +556,17 @@ The test-timeout gate runs right after it (`forge.AuditTestTimeouts`, #1381): a 
 `Makefile` line that sets a timeout above the 30-minute per-package bound fails the audit unless a live
 `test-timeout` exceptions entry names that file; an expired entry or one that excuses nothing
 fails too (`TestServerAuditTestTimeoutsLikeTheCLI` in
-`cmd/standards-mcp/audit_test_timeouts_test.go`). The audit summary counts it, so a clean
+`cmd/standards-mcp/audit_test_timeouts_test.go`). Such an entry excuses the file's timeouts above
+the bound, printed with its last day, and no unverifiable invocation
+(`TestAuditTestTimeouts_Boundary_EachEntryExcusesItsOwnKind`). Only an entry marked `arrived`,
+written by `praetorctl adopt` or by hand under review, excuses unverifiable invocations, for a
+[rule that arrived with a pin update](../adoption.md#rules-that-arrive-with-a-pin-update). It
+covers what the former engine pin accepted, for the file as it was on the day of the update
+(`sha256`), and prints each invocation as a dated warning
+(`TestAuditTestTimeouts_Boundary_WindowHoldsForTheFileAsItWas`). What the former scan refuses it
+never excuses (`TestAuditTestTimeouts_Negative_FormerScanStaysJudge`). A failure of an invocation
+such an entry could date names the adoption command when the engine pin moved since the default
+branch. The audit summary counts it, so a clean
 fixture reads `passed: 12/12`. A reusable workflow's `-timeout=${{ inputs.<id> }}` is judged by
 that input's `workflow_call` default; an input without a literal default, or a default that is no
 duration, is an unreadable timeout and fails (`TestAuditTestTimeouts_Positive_InputDefaultWithinBound`,

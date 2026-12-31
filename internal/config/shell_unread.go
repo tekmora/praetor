@@ -221,9 +221,9 @@ func countNamed(touched []string, held map[string]bool) int {
 }
 
 // unreadShellRemedy names the ways out of a failure: a rewrite, or an entry for path that validates on today. No entry can name
-// a path with a backslash or a glob character (exceptionCanName), so such a file is offered a new name instead.
+// a path with a backslash or a glob character (ExceptionCanName), so such a file is offered a new name instead.
 func unreadShellRemedy(path string, today time.Time) string {
-	if !exceptionCanName(path) {
+	if !ExceptionCanName(path) {
 		return fmt.Sprintf("%s: rewrite the construct so the shell reader follows it, or rename the file: no entry of the "+
 			"exceptions list can name %q.", unreadShellGate, path)
 	}

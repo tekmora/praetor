@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+#
+# SPDX-License-Identifier: EUPL-1.2
+
+# The arrival register (docs/adr/0023-dated-arrival-of-new-rules.md): one row per rule that
+# needs a judgment and can refuse an adopter at a pin update. praetorctl adopt writes a dated
+# exceptions entry for such a rule when it is newer than the engine the repository pinned before.
+#
+# A row is added with the rule that needs it, and never removed or renamed: an adopter's entry
+# names it. A shortened category refuses the entries written under the longer one (the refusal
+# says how to rewrite them). This file stays at this path: an adopt run reads it at the previous
+# engine pin.
+#
+#   id        stable name of the row
+#   rule      the exceptions rule the entry is written for
+#   commit    only for a rule older than the register: the engine commit that added it
+#   release   first release tag that holds the rule; empty before there is one
+#   category  MEL interval of the window: B 3 days, C 10 days, D 120 days
+#   change    the wanted change, one sentence
+arrivals:
+  - id: "test-timeout-verifiable"
+    rule: "test-timeout"
+    commit: "c4dd0c4a0"
+    release: ""
+    category: "C"
+    change: "run each go test step or recipe under bash or sh, with a literal GOFLAGS and a test deadline above 0 and at most 30m"

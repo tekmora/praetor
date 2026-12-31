@@ -42,6 +42,9 @@ type TestTimeoutOptions struct {
 	Root       string
 	Exceptions []config.Exception
 	Today      time.Time
+	// PinUpdateHint, when set, is asked once, when a file an arrival could date has no entry; a
+	// non-empty answer closes the failure (adopt.PinUpdateHint: the command that opens a window).
+	PinUpdateHint func(context.Context) string
 }
 
 // AuditTestTimeouts checks workflow and root Makefile lines against the per-package timeout
@@ -55,12 +58,15 @@ type TestTimeoutOptions struct {
 // operators and incomplete reads report an unverifiable test invocation at its source line.
 // Outside recipes, candidate-bearing functions in immediate Make expansions are refused,
 // not interpreted as shell commands.
+// An ordinary exceptions entry excuses a file's timeouts above the bound, never an unverifiable
+// invocation. An arrival entry (config.Exception.Arrived) excuses those for the file as it was on
+// the day of the engine pin update (arrivalWindows).
 func AuditTestTimeouts(ctx context.Context, opts TestTimeoutOptions) (string, error) {
 	files, err := readTestTimeoutFiles(ctx, opts.Root)
 	if err != nil {
 		return "", err
 	}
-	entries := config.ExceptionsFor(opts.Exceptions, config.ExceptionRuleTestTimeout)
+	entries, windows := splitArrivals(config.ExceptionsFor(opts.Exceptions, config.ExceptionRuleTestTimeout), opts.Today)
 	used := make([]bool, len(entries))
 	var findings, excepted []string
 	unreadable := make(map[string]bool)
@@ -68,15 +74,20 @@ func AuditTestTimeouts(ctx context.Context, opts TestTimeoutOptions) (string, er
 		rel := file.Name
 		long, err := fileTimeouts(file)
 		if err != nil {
-			unreadable[rel] = true
-			findings = append(findings, err.Error())
+			datable, failed := splitUnverifiable(err)
+			var refused []string
+			long, refused = windows.judge(file, long, datable)
+			// A file with a call nothing excuses keeps its ordinary entry: the call may state a timeout.
+			unreadable[rel] = len(failed)+len(refused) > 0
+			findings = append(findings, append(failed, refused...)...)
 		}
 		if len(long) == 0 {
 			continue
 		}
 		live, expired := config.ExceptionFor(entries, rel, opts.Today, used)
 		if live != nil {
-			excepted = append(excepted, fmt.Sprintf("[PASS] %s: %s excepted until %s: %s", testTimeoutGate, rel, live.Expires, live.Reason))
+			excepted = append(excepted, fmt.Sprintf("[PASS] %s: %s excepted until %s: %s (%s)", testTimeoutGate, rel, live.Expires,
+				live.Reason, plainFindings(long)))
 			continue
 		}
 		if expired != nil {
@@ -85,8 +96,10 @@ func AuditTestTimeouts(ctx context.Context, opts TestTimeoutOptions) (string, er
 		findings = append(findings, long...)
 	}
 	findings = append(findings, staleTimeoutEntries(entries, used, unreadable)...)
+	excepted = append(excepted, windows.notes(unreadable)...)
 	if len(findings) > 0 {
-		return "", errors.New(strings.Join(findings, "\n"))
+		findings = append(findings, windows.hint(ctx, opts.PinUpdateHint)...)
+		return "", errors.New(strings.Join(append(excepted, findings...), "\n"))
 	}
 	return strings.Join(append(excepted, "[PASS] test-timeout"), "\n"), nil
 }
@@ -105,7 +118,7 @@ func staleTimeoutEntries(entries []config.Exception, used []bool, unreadable map
 // fileTimeouts returns the long go test timeouts in Makefile recipes or decoded workflow scripts.
 func fileTimeouts(file workflowFile) ([]string, error) {
 	if lines := physicalLines(string(file.Data)); lines > maxTimeoutWorkflowLines {
-		return nil, unverifiableTestInvocation(file.Name, maxTimeoutWorkflowLines+1,
+		return nil, unreadTestInvocation(file.Name, maxTimeoutWorkflowLines+1,
 			fmt.Sprintf("%s has %d lines, above the %d-line scan bound", file.Name, lines, maxTimeoutWorkflowLines))
 	}
 	if file.Name == "Makefile" {
@@ -207,7 +220,7 @@ func judgeTimeout(where, raw string, defaults map[string]exprValue) (finding, re
 // workflowTimeoutReadError locates the candidate that an incomplete workflow read could not check.
 func workflowTimeoutReadError(rel string, data []byte, err error) error {
 	if at := rawTestCandidate(string(data)); at != nil {
-		return unverifiableTestInvocation(rel, 1+bytes.Count(data[:at[0]], []byte("\n")), err.Error())
+		return unreadTestInvocation(rel, 1+bytes.Count(data[:at[0]], []byte("\n")), err.Error())
 	}
 	return fmt.Errorf("[FAIL] %s: %s: %w", testTimeoutGate, rel, err)
 }

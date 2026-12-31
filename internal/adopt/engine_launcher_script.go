@@ -5,9 +5,9 @@
 package adopt
 
 import (
-	"regexp"
 	"strings"
-	"unicode"
+
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 )
 
 // engineForgeRepository mirrors the public identity in the engine's .standards.yaml. It is the one setting an address
@@ -15,38 +15,13 @@ import (
 // redirects it (TestRenovateEngineAdoptionReadback holds the two files together).
 // Installed adopters run outside the engine checkout, so carry both forge identities with them.
 const (
-	engineForgeRepository       = "tekmora/praetor"
-	formerEngineForgeRepository = "cordanaLLM/praetor"
+	engineForgeRepository       = ghworkflow.EngineRepository
+	formerEngineForgeRepository = ghworkflow.FormerEngineRepository
 	engineForgeHost             = "github.com"
 	engineForgeURL              = "https://" + engineForgeHost + "/" + engineForgeRepository
 )
 
-// engineUsesRepositoryPattern builds a case-insensitive POSIX ERE from the two slugs.
-func engineUsesRepositoryPattern() string {
-	repositories := [...]string{engineForgeRepository, formerEngineForgeRepository}
-	var pattern strings.Builder
-	pattern.WriteByte('(')
-	for i, repository := range repositories {
-		if i > 0 {
-			pattern.WriteByte('|')
-		}
-		for _, char := range repository {
-			upper, lower := unicode.ToUpper(char), unicode.ToLower(char)
-			if upper == lower {
-				pattern.WriteString(regexp.QuoteMeta(string(char)))
-				continue
-			}
-			pattern.WriteByte('[')
-			pattern.WriteRune(upper)
-			pattern.WriteRune(lower)
-			pattern.WriteByte(']')
-		}
-	}
-	pattern.WriteByte(')')
-	return pattern.String()
-}
-
-var engineLauncherScript = strings.ReplaceAll(engineLauncherTemplate, "@ENGINE_REPOSITORIES@", engineUsesRepositoryPattern())
+var engineLauncherScript = strings.ReplaceAll(engineLauncherTemplate, "@ENGINE_REPOSITORIES@", ghworkflow.EngineRepositoryPattern())
 
 // engineLauncherTemplate holds the text of the engine launcher (engineLauncherFile). It is a POSIX shell
 // script because a hook must resolve its engine before any Praetor binary runs, and it runs under

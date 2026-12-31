@@ -9,6 +9,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/buildid"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
 )
 
@@ -55,10 +56,8 @@ func reportStaleEnginePin(ctx context.Context, s *adoptSession) error {
 var declaredPinPattern = regexp.MustCompile(fmt.Sprintf(workflowPinPattern, "PRAETOR_COMMIT|PRAETOR_REF",
 	`[0-9a-fA-F]{7,40}|v[0-9]+\.[0-9]+\.[0-9]+[-+._0-9A-Za-z]*`))
 
-// usesPinPattern is a ref of the engine's action or reusable workflows, which the launcher reads as the pin where no
-// line declares one (uses_pins in engineLauncherTemplate).
-var usesPinPattern = regexp.MustCompile(`(?m)^[\t ]*(?:-[\t ]*)?uses:[\t ]*["']?` + engineUsesRepositoryPattern() +
-	`/\.github/(?:actions/praetor-adopt|workflows/[^@\s"']*)@(?<currentDigest>[^\s"'#]+)`)
+// usesPinPattern is the pin the hook engine launcher reads where no line declares one.
+var usesPinPattern = ghworkflow.EngineUsesPin
 
 // declaredEngineBuilds returns the engine builds the repository says its checks run: the workflow pins the hook engine
 // launcher reads and the tools module requirement; without either, the lock's pinned_version. A value that identifies no
@@ -98,7 +97,7 @@ func engineRefs(pattern *regexp.Regexp, data []byte) []buildid.Identity {
 	builds := []buildid.Identity{}
 	for _, match := range pattern.FindAllSubmatch(data, contextopt.MaxSourceBytes) {
 		ref := string(match[pattern.SubexpIndex("currentDigest")])
-		if pattern == declaredPinPattern && !launcherReadsPin(string(match[1]), ref) {
+		if pattern == declaredPinPattern && !ghworkflow.LauncherReadsPin(string(match[1]), ref) {
 			continue
 		}
 		if fullOrShortCommit.MatchString(ref) {
@@ -112,7 +111,7 @@ func engineRefs(pattern *regexp.Regexp, data []byte) []buildid.Identity {
 }
 
 // fullOrShortCommit is a commit id as a pin may write it.
-var fullOrShortCommit = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
+var fullOrShortCommit = ghworkflow.CommitID
 
 // pinnedEngineVersion returns the engine version a tools module requires, when it declares the
 // engine tool (engineToolPackage) and requires the engine module.

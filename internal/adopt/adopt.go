@@ -2,6 +2,7 @@ package adopt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -89,6 +90,10 @@ type AdoptOptions struct {
 	SkipHookActivation bool `json:"skip_hook_activation,omitempty"`
 	// LockSourceRoot selects the verified Praetor bundle used for new lock pins.
 	LockSourceRoot string `json:"lock_source_root,omitempty"`
+	// FromEngine names the engine commit or tag the repository ran before this update, for the
+	// arrival windows of rules newer than it. Empty reads the pins at the merge base of HEAD with
+	// the default branch. It needs LockSourceRoot.
+	FromEngine string `json:"from_engine,omitempty"`
 	// Engine is the build identity of the engine running the adoption (buildid). A tools module
 	// that pins another engine for CI's audit is reported (reportStaleEnginePin); an unidentified
 	// engine skips that check.
@@ -268,6 +273,17 @@ type adoptSession struct {
 	configNegationAdded bool
 }
 
+// ErrArrivalOptions refuses --from-engine without the engine checkout it is compared in.
+var ErrArrivalOptions = errors.New("--from-engine needs --lock-source-root=<engine checkout>")
+
+// validateArrivalOptions refuses a previous engine pin nothing can compare.
+func validateArrivalOptions(opts AdoptOptions) error {
+	if opts.FromEngine != "" && opts.LockSourceRoot == "" {
+		return ErrArrivalOptions
+	}
+	return nil
+}
+
 // adoptStep is one reconciliation step of the adoption chain.
 type adoptStep func(ctx context.Context, s *adoptSession) error
 
@@ -282,7 +298,7 @@ func Adopt(ctx context.Context, opts AdoptOptions) (*AdoptReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("adopt cancelled: %w", err)
 	}
-	if err := validateBaselineOptions(opts); err != nil {
+	if err := cmp.Or(validateBaselineOptions(opts), validateArrivalOptions(opts)); err != nil {
 		return nil, err
 	}
 	report, s, err := prepareAdoption(ctx, opts)
@@ -563,6 +579,9 @@ func adoptSteps() []namedStep {
 		// first adoption certified a ruleset missing the scaffolded jobs and the next run
 		// rewrote it.
 		{"working-dir-and-flavor", reconcileWorkingDirAndFlavor},
+		// After every step that writes a workflow or the Makefile: a file adoption itself
+		// repairs needs no dated window.
+		{ruleArrivalsStep, reconcileRuleArrivals},
 		{"branch-ruleset", reconcileBranchRuleset},
 		{"labels", reconcileLabels},
 		{"paperclip", reconcilePaperclip},
@@ -645,6 +664,9 @@ func preflightSteps(ctx context.Context, s *adoptSession, declined map[string]bo
 		return err
 	}
 	if err := preflightDevContainerSource(ctx, s, declined); err != nil {
+		return err
+	}
+	if err := preflightRuleArrivals(ctx, s); err != nil {
 		return err
 	}
 	return preflightDeclinedPolicyCatalog(ctx, s, declined)

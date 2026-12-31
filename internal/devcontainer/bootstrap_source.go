@@ -21,6 +21,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/gomanifest"
 	"github.com/cordanaLLM/praetor/internal/managedasset"
+	"github.com/cordanaLLM/praetor/internal/rulearrival"
 	"github.com/cordanaLLM/praetor/internal/util"
 	"github.com/cordanaLLM/praetor/templates"
 	figureassets "github.com/cordanaLLM/praetor/tools/figures"
@@ -537,7 +538,7 @@ func bootstrapAssetFamilies() ([]bootstrapAssetFamily, error) {
 		return nil, err
 	}
 	managed := managedasset.Families()
-	families := make([]bootstrapAssetFamily, 0, len(managed)+5)
+	families := make([]bootstrapAssetFamily, 0, len(managed)+8)
 	for index := 0; index < len(managed) && index < managedasset.MaxFamilies; index++ {
 		family := managed[index]
 		families = append(families, bootstrapAssetFamily{
@@ -556,6 +557,8 @@ func bootstrapAssetFamilies() ([]bootstrapAssetFamily, error) {
 		name: "secrets gate", source: secretsassets.SourceFile, directive: secretsassets.EmbedDirective, assets: secretsassets.AssetPaths(),
 	}, bootstrapAssetFamily{
 		name: "bestpractices criteria", source: bestpractices.SourceFile, directive: bestpractices.EmbedDirective, assets: bestpractices.AssetPaths(),
+	}, bootstrapAssetFamily{
+		name: "rule arrivals", source: rulearrival.SourceFile, directive: rulearrival.EmbedDirective, assets: []string{rulearrival.Path},
 	}), nil
 }
 

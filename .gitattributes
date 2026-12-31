@@ -71,6 +71,9 @@ tools/markdownlint/* text eol=lf
 # source archive, and devcontainer bump rewrites it in its LF form; a CRLF checkout would
 # change the archive digest and make every bump rewrite the whole file.
 internal/devcontainer/prior-images.json text eol=lf
+# The arrival register is embedded into the binary and captured by the bootstrap, and an adopt run
+# reads it at an earlier engine pin.
+internal/rulearrival/arrivals.yaml text eol=lf
 
 # Every staged .sh is shellchecked and every staged .yml/.yaml is yamllint --strict-ed
 # by .config/lefthook/scripts/checks.py, and both reject carriage returns outright:
@@ -147,6 +150,8 @@ editors/jetbrains/inspectionProfiles/standards.xml text eol=lf
 
 # Pinned test fixtures must keep LF endings so autocrlf on Windows does not change their bytes (HISS-21).
 cmd/standardsctl/testdata/** text eol=lf
+# The frozen adopter of the upgrade replay is an archive: no line-ending conversion may touch it.
+cmd/standardsctl/testdata/upgrade-7512d898/repository.tar.gz binary
 internal/compiler/testdata/** text eol=lf
 internal/devcontainer/testdata/** text eol=lf
 internal/managedasset/testdata/shipped/** text eol=lf
