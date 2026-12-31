@@ -291,6 +291,11 @@ under `.agents/plugins/praetor/`, anything under `.config/lefthook/`, `.config/a
 ([Agent hooks](agent-hooks.md#rollout-engine-skew-never-blocks-a-client)). `make hooks-test`
 runs the same scripts.
 
+`test_hooks.py` runs as eight commands, `--part=1/8` to `--part=8/8` (`SELF_TEST_PARTS` in
+`checks.py`). Three commands run at a time and each may take 600 seconds. As one command the
+suite could not end inside that bound on Windows. The `SuiteParts` cases of `test_hooks.py`
+check that the parts hold every test once. Without `--part` the script runs the whole suite.
+
 The entire `/.workingdir/` directory is private, Git-ignored workstation state.
 Git metadata checks reject staged additions and changes beneath it, including
 forced staging and submodule entries, before exporting the index. Push checks
@@ -1779,6 +1784,12 @@ CLI had already started:
   already exited (`test_taskkill_status_requires_confirmed_exit_for_128`). It then tries to
   kill the direct child even if the tree stop failed
   (`test_failed_direct_kill_reports_surviving_pid_and_tree_status`).
+
+  `taskkill` follows parent process IDs, so it misses a process whose parent has exited, such as
+  every command Git Bash starts. Each bounded command therefore runs in a Windows job object, and
+  the hook ends that job after `taskkill`
+  (`test_timeout_ends_a_process_whose_parent_already_exited`). A command that finishes in time
+  does not have its job ended.
 
   With an explicit grace period, the hook waits at most twice that long in total to stop
   the command and reap the child (`test_bounded_stop_takes_at_most_twice_its_grace`), plus the

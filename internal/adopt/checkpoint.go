@@ -100,6 +100,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"87787d4467caf5d1a73306ae28fef921a8d27f8e2a7c303336ba17808869f49e": "scripts split into modules below 500 lines of code",
 	},
 	checkpointCommonProcess: {
+		"41bce2368428182a0396cb0d5b5be7b1dd26e0285bb021653c4464a0fdae0caf": "Windows stop ends the job object of the child (#2388)",
 		"3ebd3ae0c86effd79ee228fbe72e785f1293fabd2be98fd7ca2a9efb3a0fe1a4": "scripts split into modules below 500 lines of code",
 	},
 	checkpointCommonGitenv: {

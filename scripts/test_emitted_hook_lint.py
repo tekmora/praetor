@@ -930,11 +930,13 @@ class PolicyFixtureTest(LintCase):
         self.assertLintPasses("ruff-process", {"common.py": clean})
 
     def test_gofmt_rejects_unformatted_go(self):
+        """Name the file whose layout gofmt would change, and pass a formatted one."""
         self.assertLintPasses("gofmt", {"ok/main.go": "package main\n\nfunc main() {\n\tprintln(1)\n}\n"})
         self.assertLintFails("gofmt", {"bad/main.go": "package main\n\nfunc main() {\nprintln( 1 )\n}\n"},
                              "bad/main.go")
 
     def test_gofumpt_rejects_what_gofmt_accepts(self):
+        """Hold a layout that only gofumpt changes."""
         source = ("package main\n\nfunc args() []string {\n\treturn []string{\"a\",\n"
                   "\t\t\"b\"}\n}\n\nfunc main() { _ = args() }\n")
         self.assertLintPasses("gofmt", {"one/main.go": source})
@@ -1026,6 +1028,7 @@ class RenderedTemplateTest(LintCase):
                              "RUF005")
 
     def test_gofmt_rejects_the_gate_program_with_a_plant(self):
+        """Hold the emitted gate program once a line of it loses its layout."""
         path = "tools/apicompat/gate/main.go"
         text = self.registry()[path]
         code = "package main\n"

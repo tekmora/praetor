@@ -251,10 +251,23 @@ SELF_TESTS = (".config/lefthook/scripts/test_hooks.py",
               ".config/lefthook/scripts/test_race_packages.py")
 OPTIONAL_SELF_TESTS = ("scripts/test_checkpoint_hooks.py", "scripts/test_praetor_hook.py")
 SPELLING_SELF_TEST = ".config/lefthook/scripts/test_spelling.py"
+# test_hooks.py drives real repositories one test at a time and needs 12 minutes or more on
+# Windows, so one process cannot end inside the 600 s that parallel() grants a command (#2008).
+# Each part is a command of its own with that same bound: a hang is still cut off as early.
+SELF_TEST_PARTS = {".config/lefthook/scripts/test_hooks.py": 8}
+
+
+def suite_commands(suite):
+    """Return the commands that run suite: one, or one per part where SELF_TEST_PARTS splits it."""
+    command = [sys.executable, "-B", suite]
+    parts = SELF_TEST_PARTS.get(suite, 1)
+    if parts == 1:
+        return [command]
+    return [[*command, f"--part={part}/{parts}"] for part in range(1, parts + 1)]
 
 
 def self_test_commands(directory):
-    """Return the policy validation and one command per self-test suite in directory.
+    """Return the policy validation and the commands of each self-test suite in directory.
 
     Each suite runs under sys.executable: the interpreter .config/lefthook/python.sh resolved
     for this hook, so a suite never runs under a second interpreter named by a command (#339).
@@ -264,7 +277,7 @@ def self_test_commands(directory):
     if (directory / ".codespellrc").is_file() and (directory / SPELLING_SELF_TEST).is_file():
         suites.append(SPELLING_SELF_TEST)
     suites.extend(name for name in OPTIONAL_SELF_TESTS if (directory / name).exists())
-    return [["lefthook", "validate"], *([sys.executable, "-B", suite] for suite in suites)]
+    return [["lefthook", "validate"], *(command for suite in suites for command in suite_commands(suite))]
 
 
 HOOK_LINT_SUITE = "scripts/test_emitted_hook_lint.py"
