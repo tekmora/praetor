@@ -829,8 +829,8 @@ entries:
     license: "MIT"
     use: "Workflows; test results and coverage profiles between CI jobs, per-test timing files of the portability matrix"
     paths:
+      - ".github/actions/per-test-timing/action.yml"
       - ".github/workflows/ci.yml"
-      - ".github/workflows/portability.yml"
     packages:
       - "action:actions/upload-artifact"
   - name: "actions/upload-pages-artifact"

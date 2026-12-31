@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+name: "Hand Over Per-Test Timing"
+description: "Uploads the go test -json stream of a platform job. A missing file fails the job, a failed upload warns."
+
+inputs:
+  name:
+    description: "Name of the artifact"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    # A run without the file is a defect of the job. An empty one is not: a shard to which the selection gives no package leaves it so.
+    # !cancelled() is said in each step: the tests before it may have failed.
+    - name: Require The Timing File
+      id: file
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: |
+        json="$RUNNER_TEMP/go-test-$RUNNER_OS.json"
+        [ -f "$json" ] || { echo "::error::the tests left no per-test timing file $json"; exit 1; }
+    # The tests have passed or failed by now, so a network failure of the upload changes nothing about them.
+    - name: Upload The Timing File
+      id: upload
+      if: ${{ !cancelled() && steps.file.outcome == 'success' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ runner.temp }}/go-test-${{ runner.os }}.json
+        if-no-files-found: error
+        retention-days: 14
+    - name: Name A Failed Upload
+      if: ${{ !cancelled() && steps.upload.outcome == 'failure' }}
+      shell: bash
+      run: echo "::warning::the per-test timing file was not uploaded; the result of the tests stands"
