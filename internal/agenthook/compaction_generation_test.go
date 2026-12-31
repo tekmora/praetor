@@ -145,7 +145,11 @@ func TestSessionStartBeforeNewCheckpoint(t *testing.T) {
 			live := earlier.checkpoint(t.Context())
 			current := earlier
 			current.now = earlier.now.Add(time.Second)
-			current.preCompact(t.Context(), &compactionResult{})
+			var saved compactionResult
+			current.preCompact(t.Context(), &saved)
+			if record, err := current.store.read(t.Context()); err != nil || record.Checkpoint == nil {
+				t.Fatalf("no checkpoint was stored: %v; %s %s", err, saved.warning, strings.Join(saved.notes, "; "))
+			}
 			if err := current.store.update(t.Context(), func(record *compactionRecord) bool {
 				record.notice("newer notice")
 				return true

@@ -524,8 +524,9 @@ func TestTheFolderIsClearedAfterTheBudgetIsSpent(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, recordPath(root), "{broken")
-	spent, cancel := context.WithCancel(t.Context())
-	cancel()
+	raiseRecordFloor(t)
+	spent, cancel := context.WithDeadline(t.Context(), time.Now())
+	defer cancel()
 	var result compactionResult
 	compactionCall{store: store, folder: true}.clearFolder(spent, &result)
 	requireText(t, "notes", strings.Join(result.notes, "\n"), []string{"was replaced by a new one"}, nil)

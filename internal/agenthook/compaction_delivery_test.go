@@ -285,6 +285,40 @@ func TestCompactionRecordWritesShareFloor(t *testing.T) {
 	}
 }
 
+// raiseRecordFloor gives the record writes of one test a floor that no slow disk reaches.
+func raiseRecordFloor(t *testing.T) {
+	t.Helper()
+	floor := recordFloor
+	recordFloor = 5 * time.Minute
+	t.Cleanup(func() { recordFloor = floor })
+}
+
+// The write after an event's reads keeps a budget that is left, has the floor behind a spent one, and is not cut to the floor where there
+// is no event at all. It outlives a cancellation in each case.
+func TestCompactionWriteContext(t *testing.T) {
+	raiseRecordFloor(t)
+	now := time.Now()
+	for name, tc := range map[string]struct{ deadline, earliest, latest time.Time }{
+		"budget left":     {now.Add(time.Hour), now.Add(time.Hour), now.Add(time.Hour)},
+		"budget spent":    {now, now.Add(recordFloor), now.Add(recordFloor)},
+		"no event at all": {time.Time{}, now.Add(preCompactBudget), now.Add(preCompactBudget + time.Minute)},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if !tc.deadline.IsZero() {
+			bounded, end := context.WithDeadline(ctx, tc.deadline)
+			defer end()
+			ctx = bounded
+		}
+		cancel()
+		write, stop := writeContext(ctx)
+		until, bounded := write.Deadline()
+		if !bounded || until.Before(tc.earliest) || until.After(tc.latest) || write.Err() != nil {
+			t.Errorf("%s: until %s, want %s to %s; %v", name, until, tc.earliest, tc.latest, write.Err())
+		}
+		stop()
+	}
+}
+
 // A long checkout path must not use up the task or ledger pointer budget.
 func TestCompactionRestoreKeepsTasksWithLongPaths(t *testing.T) {
 	base := strings.Repeat("deep/", 300)

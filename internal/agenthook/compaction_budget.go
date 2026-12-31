@@ -27,7 +27,9 @@ const (
 
 // recordFloor is the time a record write has once its event has used up its budget
 // (compactionStore.keep).
-const recordFloor = 500 * time.Millisecond
+//
+// It is a variable for the tests of the floor itself, which must not depend on how fast the host writes a file.
+var recordFloor = 500 * time.Millisecond
 
 // summarySize answers the recorded form of a summary's size and the size in Unicode code
 // points; a payload without a summary is "unavailable" and zero.
