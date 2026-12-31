@@ -505,20 +505,38 @@ func TestAuditLefthook_KeysInOtherSpellings(t *testing.T) {
 	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "    Lint.Go: {run: gofmt -l ., env: {CI: 1, Path.X: a}}\n"}))
 }
 
-// Lefthook converts one job in the place of the list, a list in the place of a mapping and the like. The audit reads the documented form
-// alone, so any other one is a warning.
+// Lefthook converts one job in the place of the list and the like, and ends on an entry without a value, a date in the place of a job or a
+// fail_on_changes it does not know. Its own schema names all of them, and each is a warning. What it refuses and lefthook reads as it stands
+// is none: true for fail_on_changes, a key without a value, a number as a tag and skip: merge.
 func TestAuditLefthook_PartsInOtherForms(t *testing.T) {
 	const listed = "pre-commit:\n  jobs:\n    - {name: context-check, run: praetorctl compile-context --verify}\n    - {name: hiss-audit, run: praetorctl audit}\n"
-	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: listed}))
+	const grouped = "pre-commit:\n  jobs:\n    - group:\n        jobs:\n          - {name: context-check, run: praetorctl compile-context --verify}\n" +
+		"          - {name: hiss-audit, run: praetorctl audit}\n"
+	for _, body := range []string{listed, grouped, listed + "  fail_on_changes: true\n", listed + "  fail_on_changes: 0\n", listed + "  fail_on_changes: ci\n",
+		listed + "  commands:\n  parallel:\n",
+		governanceJobs + "    slow: {run: gofmt -l ., skip: merge}\n", listed + "    - {run: gofmt -l ., only: rebase}\n"} {
+		mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: body}))
+	}
 	for body, want := range map[string]string{
-		governanceJobs + "  jobs: {name: broken}\n":                                "jobs that are no list",
-		governanceJobs + "  jobs: {run: gofmt -l ., Run: \"\"}\n":                  "jobs that are no list",
-		governanceJobs + "  jobs: {group: {jobs: [{name: broken}]}}\n":             "jobs that are no list",
-		governanceJobs + "  jobs: [{run: gofmt -l ., group: {jobs: {name: x}}}]\n": "jobs that are no list",
+		governanceJobs + "  jobs: {name: broken}\n":                                "jobs in another form than lefthook documents",
+		governanceJobs + "  jobs: {run: gofmt -l ., Run: \"\"}\n":                  "jobs in another form than lefthook documents",
+		governanceJobs + "  jobs: {group: {jobs: [{name: broken}]}}\n":             "jobs in another form than lefthook documents",
+		governanceJobs + "  jobs: [{run: gofmt -l ., group: {jobs: {name: x}}}]\n": "jobs/0/group/jobs in another form than lefthook documents",
 		governanceJobs + "  jobs: [{run: gofmt -l ., group: [{jobs: []}]}]\n":      "unverified",
-		listed + "  commands: [{m: {}}]\n":                                         "commands that are no mapping",
-		listed + "  scripts: [{a.sh: {runner: sh}}]\n":                             "scripts that are no mapping",
+		listed + "  commands: [{m: {}}]\n":                                         "commands in another form than lefthook documents",
+		listed + "  scripts: [{a.sh: {runner: sh}}]\n":                             "scripts in another form than lefthook documents",
 		listed + "  commands: {m: [{run: gofmt -l .}]}\n":                          "unverified",
+		governanceJobs + "  jobs:\n    - # run: gofmt -l .\n":                      "jobs/0 in another form than lefthook documents",
+		grouped + "          - # run: gofmt -l .\n":                                "jobs/0/group/jobs/2 in another form than lefthook documents",
+		governanceJobs + "  jobs: [2026-01-01]\n":                                  "jobs/0 in another form than lefthook documents",
+		grouped + "          - 2026-01-01\n":                                       "jobs/0/group/jobs/2 in another form than lefthook documents",
+		listed + "  fail_on_changes: yes\n":                                        "fail_on_changes in another form than lefthook documents",
+		listed + "  fail_on_changes: broken\n":                                     "fail_on_changes in another form than lefthook documents",
+		listed + "  fail_on_changes: 1.5\n":                                        "fail_on_changes in another form than lefthook documents",
+		governanceJobs + "    slow: {run: gofmt -l ., timeout: 1}\n":               "commands/slow/timeout in another form than lefthook documents",
+		listed + "  fail_on_changes: 18446744073709551615\n":                       "fail_on_changes in another form than lefthook documents",
+		listed + "  fail_on_changes: 9223372036854775807\n":                        "fail_on_changes in another form than lefthook documents",
+		governanceJobs + "    slow: {run: gofmt -l ., skip: 7}\n":                  "commands/slow/skip in another form than lefthook documents",
 	} {
 		t.Run(body[len(body)-30:], func(t *testing.T) { mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: body}), want) })
 	}
@@ -535,13 +553,19 @@ func TestAuditLefthook_NothingHidesBehindTheBound(t *testing.T) {
 		"dropped texts":   strings.Repeat("make, ", entries) + hidden,
 	} {
 		t.Run(name, func(t *testing.T) {
-			mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + jobs + "]\n"}), "2048 entries, which the audit does not read")
+			mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + jobs + "]\n"}), "2048 entries, or groups more than 16 deep, which the audit does not read")
 		})
 	}
 	// The hook itself and its two commands count too, and a group with its entry makes two.
 	const empty = "{skip: true, group: {jobs: []}}, "
 	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + strings.Repeat(empty, entries/2-2) + "{run: gofmt -l .}]\n"}))
 	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + strings.Repeat(empty, entries/2-1) + "{run: gofmt -l .}]\n"}), "2048 entries")
+	deep := func(groups int, last string) string {
+		return governanceJobs + "  jobs: [" + strings.Repeat("{group: {jobs: [", groups) + last + strings.Repeat("]}}", groups) + "]\n"
+	}
+	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: deep(16, "{run: gofmt -l .}")}))
+	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: deep(17, "{run: gofmt -l .}")}), "groups more than 16 deep")
+	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: deep(1000, "{run: gofmt -l ., tags: ["+strings.Repeat("1, ", 60000)+"1]}")}), "groups more than 16 deep")
 }
 
 // besideGroup is a list entry that lefthook runs for its run line, whatever its group holds.

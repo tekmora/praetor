@@ -1608,8 +1608,9 @@ entries:
     kind: "tool"
     relation: "used by CI"
     license: "MIT"
-    use: "Git hooks; CI and the cloud session bootstrap build the tool of `tools/lefthook/go.mod`"
+    use: "Git hooks; CI and the cloud session bootstrap build the tool of `tools/lefthook/go.mod`, and the audit judges a hook with its `schema.json`, embedded unchanged"
     paths:
+      - "internal/lefthookconfig/upstream/lefthook.schema.json"
       - "lefthook.yml"
       - ".github/actions/test-toolchain/action.yml"
       - "tools/lefthook/go.mod"

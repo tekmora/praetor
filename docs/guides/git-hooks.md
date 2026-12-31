@@ -906,6 +906,13 @@ pre-commit:
 - Lefthook can read every value: the audit decodes each hook and the settings of each file as
   lefthook does. One value it refuses, in any hook, fails every hook. A section with a name of its
   own is a hook when one of the files gives it `commands`, `scripts` or `jobs`.
+- Each part of a hook has the form that lefthook's own schema documents, the one `lefthook validate`
+  judges with: `jobs` is a list of mappings, `commands` a mapping, `fail_on_changes` one of its
+  eight values. A key without a value, a text in the `jobs` list beside a job, a text for `skip` or
+  `only`, and one plain value in the place of another, such as a number as a tag, stay verified,
+  since lefthook reads them as they stand. A `timeout` without a unit does not: it counts
+  nanoseconds. The pattern in a `ref` of `skip` and `only` is not checked.
+- The hook holds at most 512 jobs and 2048 entries, and groups at most 16 deep.
 
 #### No job names the command
 

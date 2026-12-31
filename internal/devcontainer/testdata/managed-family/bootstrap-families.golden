@@ -17,6 +17,8 @@ family "secrets gate" source "tools/secrets/assets.go" directive "//go:embed gat
   assets ["tools/secrets/gate/main.go" "tools/secrets/gate/rules_gen.go" "tools/secrets/gate/placeholder.go"]
 family "bestpractices criteria" source "internal/bestpractices/bestpractices.go" directive "//go:embed upstream/criteria.yml upstream/baseline_criteria.yml"
   assets ["internal/bestpractices/upstream/criteria.yml" "internal/bestpractices/upstream/baseline_criteria.yml"]
+family "lefthook schema" source "internal/lefthookconfig/form.go" directive "//go:embed upstream/lefthook.schema.json"
+  assets ["internal/lefthookconfig/upstream/lefthook.schema.json"]
 asset tools/markdownlint/verify.mjs true <nil>
 name tools/markdownlint/verify.mjs <nil>
 asset tools/markdownlint/package-lock.json true <nil>

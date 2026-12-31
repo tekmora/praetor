@@ -183,10 +183,12 @@ func (c *Configuration) hookNames() map[string]bool {
 // misreadHook is Misread for one hook. It names the first job that is refused, else the hook.
 func misreadHook(name string, section map[string]any) []string {
 	var found []string
-	odd, whole := otherForm(section)
-	if !whole || tooMany(section) {
-		found = append(found, fmt.Sprintf("%s holds more than %d jobs or %d entries, which the audit does not read",
-			Shown(name), MaxJobs, maxGroupEntries))
+	odd := ""
+	if whole := readWhole(section); !whole || tooMany(section) {
+		found = append(found, fmt.Sprintf("%s holds more than %d jobs or %d entries, or groups more than %d deep, which the audit does not read",
+			Shown(name), MaxJobs, maxGroupEntries, maxGroupDepth))
+	} else {
+		odd = otherForm(section)
 	}
 	section = maps.Clone(section)
 	if entries := droppedEntries(section["jobs"]); len(entries) > 0 {
@@ -253,58 +255,6 @@ func tooMany(section map[string]any) bool {
 		}
 	}
 	return jobs > MaxJobs || entries > maxGroupEntries
-}
-
-// plainKey is how lefthook spells its keys. Its decoder also takes one in other letter cases (strings.EqualFold in mapstructure), and one with
-// a dot can name a key of a key, so an entry can hold run twice and only the decoder knows which one counts.
-var plainKey = regexp.MustCompile(`^[a-z0-9_]+$`)
-
-// otherForm is the first part of a hook, its jobs and their groups in another form than lefthook documents, or "": a key in another spelling,
-// jobs that are no list, and commands, scripts or a group that are no mapping. The decoder of lefthook converts such a value, one job to a
-// list of it as well, and Active and Refused pass over it. Names of commands and scripts and the variables of env are no keys. The walk
-// reads every entry, one lefthook drops as well, and whole is false where the hook holds more than maxGroupEntries of them: then neither
-// this walk nor Active and Refused, which stop at that number of steps, has seen all of it (HISS-01: a queue, not a recursion).
-func otherForm(section map[string]any) (odd string, whole bool) {
-	pending := []any{section}
-	for _, kind := range []string{"commands", "scripts"} {
-		named := asMap(section[kind])
-		if section[kind] != nil && named == nil {
-			return kind + " that are no mapping", true
-		}
-		for _, name := range slices.Sorted(maps.Keys(named)) {
-			if named[name] != nil && asMap(named[name]) == nil {
-				return Shown(kind+"/"+name) + " that is no mapping", true
-			}
-			pending = append(pending, named[name])
-		}
-	}
-	for i := 0; i < len(pending) && i <= maxGroupEntries; i++ {
-		entry := asMap(pending[i])
-		if odd := otherEntry(entry); odd != "" {
-			return odd, true
-		}
-		if group := asMap(entry["group"]); group != nil {
-			pending = append(pending, group)
-		}
-		pending = append(pending, listOf(entry["jobs"])...)
-	}
-	return "", len(pending) <= maxGroupEntries
-}
-
-// otherEntry is otherForm for the keys of one mapping.
-func otherEntry(entry map[string]any) string {
-	for _, name := range slices.Sorted(maps.Keys(entry)) {
-		if !plainKey.MatchString(name) {
-			return "the key " + Shown(name) + ", which is no spelling lefthook documents"
-		}
-	}
-	if _, listed := entry["jobs"].([]any); entry["jobs"] != nil && !listed {
-		return "jobs that are no list"
-	}
-	if entry["group"] != nil && asMap(entry["group"]) == nil {
-		return "a group that is no mapping"
-	}
-	return ""
 }
 
 func listOf(value any) []any {

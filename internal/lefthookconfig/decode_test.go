@@ -5,6 +5,9 @@
 package lefthookconfig
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -95,5 +98,20 @@ func TestStringKeys_Boundary_DepthAndLimit(t *testing.T) {
 	}
 	if err := stringKeys(doc, 3); err == nil {
 		t.Error("one list or mapping over the limit is read")
+	}
+}
+
+// Boundary: the embedded schema is the one of the pinned release, byte for byte, and it compiles.
+func TestHookSchema_Boundary_IsThePinnedOne(t *testing.T) {
+	if _, err := hookSchema(); err != nil {
+		t.Fatal(err)
+	}
+	_, dir := pinnedLefthook(t)
+	want, err := os.ReadFile(filepath.Join(dir, "schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(upstreamSchema, want) {
+		t.Fatal("upstream/lefthook.schema.json is not schema.json of the pinned release: copy it")
 	}
 }
