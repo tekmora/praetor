@@ -38,7 +38,7 @@ var canonicalPolicyDigests = map[string]string{
 	checkpointLauncher: currentCheckpointDigests[checkpointLauncher],
 	checkpointCommon:   currentCheckpointDigests[checkpointCommon],
 	".config/lefthook/pre-push/" + canonicalPushScript: "7fa13d33bedff6c8533b5bce980339a79711df5b21314f1e2bf047c079baed0c",
-	".config/lefthook/scripts/checks.py":               "f61e252e97b78fec13270fbaa88be80b576486493bb2ccb42522624ca4f34042",
+	".config/lefthook/scripts/checks.py":               "cb5f3eb8e5b47e7da622a673a0bc1504744c403d5dacfe6c9f9bc0b0be48f594",
 	checkpointCommonGitenv:                             currentCheckpointDigests[checkpointCommonGitenv],
 	checkpointCommonProcess:                            currentCheckpointDigests[checkpointCommonProcess],
 	checkpointCommonSession:                            currentCheckpointDigests[checkpointCommonSession],

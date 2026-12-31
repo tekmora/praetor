@@ -210,7 +210,7 @@ func TestAuditLefthook_Boundary_HiddenConfiguration(t *testing.T) {
 }
 
 // canonicalPolicyBundle is this repository's own root configuration and vendored hook policy,
-// with every script the policy's pre-push job runs.
+// with every script the policy's pre-push job runs, with the line ends of Git: a Windows checkout has others.
 func canonicalPolicyBundle(t *testing.T) map[string]string {
 	t.Helper()
 	files := map[string]string{}
@@ -219,7 +219,7 @@ func canonicalPolicyBundle(t *testing.T) map[string]string {
 		names = append(names, name)
 	}
 	for _, name := range names {
-		files[name] = mustRead(t, filepath.Join("..", "..", filepath.FromSlash(name)))
+		files[name] = strings.ReplaceAll(mustRead(t, filepath.Join("..", "..", filepath.FromSlash(name))), "\r\n", "\n")
 	}
 	return files
 }
@@ -360,15 +360,16 @@ func TestCanonicalPolicyDigests_Boundary_MatchShippedScripts(t *testing.T) {
 	}
 }
 
-// Boundary: no configuration Praetor ever generated is refused, and every current rendering is
-// verified, CRLF checkouts too.
+// Boundary: no configuration Praetor ever generated is refused beside the script adoption writes with
+// it, and every current rendering is verified, CRLF checkouts too.
 func TestAuditLefthook_Boundary_EveryGeneratedRendering(t *testing.T) {
 	renderings := readPriorLefthookFixtures(t)
 	if len(renderings) < 50 {
 		t.Fatalf("only %d recorded renderings", len(renderings))
 	}
 	for name, data := range renderings {
-		if _, err := AuditGitHookConfig(t.Context(), nil, lefthookRepo(t, map[string]string{lefthookFile: string(data)})); err != nil {
+		root := lefthookRepo(t, map[string]string{lefthookFile: string(data), commitMessageScriptFile: commitMessageScript})
+		if _, err := AuditGitHookConfig(t.Context(), nil, root); err != nil {
 			t.Errorf("%s refused: %v", name, err)
 		}
 	}
