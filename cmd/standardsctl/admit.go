@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +25,8 @@ import (
 // admitUsage is the usage line `admit` prints on a malformed call.
 const admitUsage = "usage: praetorctl admit [--local | --remote] [--landing] [--max-local-builders N] [--max-light-commits N] " +
 	"[--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
-	"[--min-swap-free-gib 15] [--min-workspace-free-gib 6] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
+	"[--min-swap-free-gib 15] [--min-workspace-free-gib 6] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...], " +
+	"or praetorctl admit --list to read the queue of the workstation"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
 const admitExecutorsEnv = "PRAETOR_ADMIT_EXECUTORS"
@@ -57,6 +59,9 @@ type admitOptions struct {
 // systemd scope, and exits with the step's own status (#1131). Run it in the background: it
 // returns when the step ends, and prints one line when it is admitted.
 func runAdmit(args []string) error {
+	if len(args) == 1 && slices.Contains([]string{"--list", "-list"}, args[0]) {
+		return listAdmitQueue(rootContext(), os.Stdout)
+	}
 	opts, err := parseAdmit(args)
 	if err != nil {
 		return err
@@ -122,6 +127,11 @@ func routeAdmit(ctx, waitCtx context.Context, opts admitOptions, path string) er
 	if err := waitCtx.Err(); err != nil {
 		return waitStatus(ctx, waitCtx, err)
 	}
+	if _, err := parseLocalBuilderLimit(opts.builderLimit); err == nil {
+		if err := opts.checkProgram(); err != nil {
+			return err // without the line below, which advises --remote for a word that may be no program anywhere
+		}
+	}
 	if _, err := fmt.Fprintf(os.Stderr, "may need the workstation: %s; %s\n", logWord(admission.StepName(step)), why); err != nil {
 		return err
 	}
@@ -151,7 +161,7 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	if err := admission.CheckLocalPlatform(); err != nil {
 		return err
 	}
-	limit, err := parseLocalBuilderLimit(opts.builderLimit)
+	limit, err := opts.localSlots()
 	if err != nil {
 		return err
 	}
@@ -506,6 +516,8 @@ func parseAdmit(args []string) (admitOptions, error) {
 	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
 	lightText := fs.String("max-light-commits", cmp.Or(os.Getenv(admitLightLimitEnv), "0"),
 		"local commits with listed hook jobs beside the builders, 0 closes the lane (default from "+admitLightLimitEnv+")")
+	fs.BoolFunc("list", "alone: show the running builders and the waiting steps of the workstation, without a place in the queue",
+		func(string) error { return errors.New("--list takes no other flag and no command") })
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
 	high := fs.String("memory-high", "16G", "MemoryHigh of the step's scope: above it the kernel reclaims from the step")
 	limit := fs.String("memory-max", "24G", "MemoryMax of the step's scope: above it the kernel swaps the step out")

@@ -330,18 +330,68 @@ func reserveInTurn(ctx context.Context, roots []*os.Root, limit int, ticket *loc
 	return count + 1, place, release, ctx.Err()
 }
 
-// liveWaitTickets merges request order across the locked roots, including tickets in a former primary root.
+// ReadLocalQueue reads the running local builders and the waiting steps, in the order in which a free slot asks them. It takes no place in
+// the queue. As each poll of a waiting step does, it removes the tickets and leases of processes that have ended. Steps of the light lane hold
+// no ticket and are not in it.
+func ReadLocalQueue(ctx context.Context) (LocalQueue, error) {
+	var queue LocalQueue
+	if err := CheckLocalPlatform(); err != nil {
+		return queue, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, leaseIOTimeout)
+	defer cancel()
+	err := withLockedLeaseRoots(ctx, localExecutor, func(roots []*os.Root) error {
+		tickets, err := liveTickets(ctx, roots)
+		if err != nil {
+			return err
+		}
+		running, err := scanLocalLeaseRoots(ctx, roots)
+		if err != nil {
+			return err
+		}
+		now := localQueueNow()
+		queue = LocalQueue{Builders: running.count}
+		for _, name := range rankWaitTickets(tickets, running.sessions, now) {
+			queue.Waiting = append(queue.Waiting, queuedStep(name, now))
+		}
+		return nil
+	})
+	return queue, err
+}
+
+// queuedStep reads a ticket name. A part that cannot be read is zero.
+func queuedStep(name string, now time.Time) QueuedStep {
+	segments := strings.Split(name, "-")
+	step := QueuedStep{Limit: ticketLimit(name), Lands: ticketLands(name), Parked: strings.HasSuffix(name, heldTicketSuffix)}
+	if at, err := strconv.ParseInt(segments[0], 10, 64); err == nil {
+		step.Waited = max(now.Sub(time.Unix(0, at)), 0)
+	}
+	if len(segments) > 1 {
+		if pid, err := strconv.Atoi(segments[1]); err == nil {
+			step.PID = pid
+		}
+	}
+	return step
+}
+
+// liveWaitTickets lists the waiting tickets that are not parked, in request order.
 func liveWaitTickets(ctx context.Context, roots []*os.Root) ([]string, error) {
-	var waiting []string
+	tickets, err := liveTickets(ctx, roots)
+	return slices.DeleteFunc(tickets, func(name string) bool { return !strings.HasSuffix(name, waitTicketSuffix) }), err
+}
+
+// liveTickets merges request order across the locked roots, including tickets in a former primary root.
+func liveTickets(ctx context.Context, roots []*os.Root) ([]string, error) {
+	var tickets []string
 	for _, root := range roots {
 		names, err := scanWaitTickets(ctx, root)
 		if err != nil {
 			return nil, err
 		}
-		waiting = append(waiting, names...)
+		tickets = append(tickets, names...)
 	}
-	slices.Sort(waiting)
-	return waiting, nil
+	slices.Sort(tickets)
+	return tickets, nil
 }
 
 // scanWaitTickets requires a complete snapshot for FIFO. On overflow, a bounded reclamation pass can make room.
@@ -351,17 +401,17 @@ func scanWaitTickets(ctx context.Context, root *os.Root) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		waiting, err := reclaimWaitTickets(ctx, root, entries)
+		tickets, err := reclaimWaitTickets(ctx, root, entries)
 		if err != nil || len(entries) <= maxExecutorLeaseDirEntries {
-			return waiting, err
+			return tickets, err
 		}
 	}
 	return nil, executorLeaseCapError(localExecutor)
 }
 
-// reclaimWaitTickets removes unlocked waiting and parked tickets from one directory sample.
+// reclaimWaitTickets removes unlocked waiting and parked tickets from one directory sample and returns the others.
 func reclaimWaitTickets(ctx context.Context, root *os.Root, entries []os.DirEntry) ([]string, error) {
-	var waiting []string
+	var live []string
 	for i := 0; i < len(entries) && i <= maxExecutorLeaseDirEntries; i++ {
 		entryName := entries[i].Name()
 		if !strings.HasSuffix(entryName, waitTicketSuffix) && !strings.HasSuffix(entryName, heldTicketSuffix) {
@@ -371,9 +421,9 @@ func reclaimWaitTickets(ctx context.Context, root *os.Root, entries []os.DirEntr
 		if err != nil {
 			return nil, err
 		}
-		if held && strings.HasSuffix(entryName, waitTicketSuffix) {
-			waiting = append(waiting, entryName)
+		if held {
+			live = append(live, entryName)
 		}
 	}
-	return waiting, nil
+	return live, nil
 }

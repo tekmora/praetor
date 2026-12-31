@@ -42,6 +42,9 @@ func admitLocalInTurn(context.Context, int, *localTicket) (int, int, func() erro
 	return 0, 0, nil, CheckLocalPlatform()
 }
 
+// ReadLocalQueue refuses platforms without local admission.
+func ReadLocalQueue(context.Context) (LocalQueue, error) { return LocalQueue{}, CheckLocalPlatform() }
+
 // inheritedLocalLease refuses platforms without local admission.
 func inheritedLocalLease(context.Context, int) (bool, error) {
 	return false, CheckLocalPlatform()

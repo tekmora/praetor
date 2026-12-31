@@ -24,6 +24,24 @@ praetorctl admit --local --label verify-all -- make verify-all
 Everything after `--` is the step. Set `PRAETOR_ADMIT_EXECUTORS` to the inventory path
 for remote runs. Select the workstation explicitly with `--local` or `PRAETOR_ADMIT_EXECUTOR=local`.
 
+A step that stays on this host and names no program here is refused at once with exit status 2, before it takes a
+place in the queue. `praetorctl admit status` used to wait there, once for an hour. The command behind a memory scope
+counts too, where `admit` reads all options of that scope. One behind another program, such as `nice`, does not. A program that another step still builds has to exist when `admit` is called. A step that an executor runs is
+not judged, because that has programs of its own (`checkProgram` in `cmd/standardsctl/admit_queue.go`).
+
+`praetorctl admit --list` shows the queue of the workstation, in the order in which a free slot asks the waiting steps. A
+step held by its own host check, or by its own builder limit, is passed over:
+
+```text
+4 local builder(s) running, 2 step(s) waiting
+1. push or landing of pid 3038121, waits 47m15s, builder limit 4
+2. step of pid 1475078, waits 31m2s, builder limit 4, held by its own host check
+```
+
+The list takes no place. Like each poll of a waiting step, reading creates the folder of the queue where there is none
+and removes the tickets and leases of processes that have ended. The queue records no label and no command, so `ps -p <pid>` tells what waits. Commits in the
+[lane for light commits](#a-lane-for-light-commits) hold no ticket and are not listed.
+
 ## Where a step runs
 
 Admission sends a step automatically only when every word matches the tables below, the checkout holds
