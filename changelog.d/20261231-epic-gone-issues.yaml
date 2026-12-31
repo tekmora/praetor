@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Give the lines of a published epic the new number when `praetorctl needs epic --publish` creates a deleted issue again, and fail with the number of a deleted issue that a hand-written `Depends-On` or backlink of a task, or a `- [ ] #7` line of the epic, still names"
+issue: "#837"

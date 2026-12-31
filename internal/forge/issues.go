@@ -32,6 +32,8 @@ type IssueSpec struct {
 	// Identity names the planned issue whatever its title says. An IssueBatch writes it into the body as a marker line and finds the
 	// issue by it again. Empty, the title is the identity.
 	Identity string `json:"-" yaml:"-"`
+	// URL is the web address of a listed issue. It is read, never declared.
+	URL string `json:"-" yaml:"-"`
 }
 
 // SubIssueSummary counts the sub-issues GitHub attaches to an issue and how many of them
@@ -187,7 +189,16 @@ type IssueBatch struct {
 	forge    Forge
 	planned  map[string]bool
 	existing map[string]IssueSpec
+	listed   map[int]bool
+	address  string
 }
+
+// ErrIssueGone says that the forge shows no issue of a number: it was deleted, it never existed, or it moved to a repository the token
+// cannot read.
+var ErrIssueGone = errors.New("the forge has no such issue")
+
+// ErrNotAnIssue says that a number belongs to a pull request, or to an issue that moved and is read under another number.
+var ErrNotAnIssue = errors.New("the number is no issue here")
 
 // PrepareIssueBatch validates planned and finds the existing issue of each without
 // mutating anything: the one that carries the marker of its Identity, else the one with
@@ -206,8 +217,28 @@ func PrepareIssueBatch(ctx context.Context, f Forge, planned []IssueSpec) (*Issu
 	if err != nil {
 		return nil, err
 	}
-	return &IssueBatch{forge: f, planned: titles, existing: existing}, nil
+	listed := make(map[int]bool, len(current))
+	for i := range current {
+		listed[current[i].ID] = true
+	}
+	return &IssueBatch{forge: f, planned: titles, existing: existing, listed: listed, address: issueAddress(current)}, nil
 }
+
+// Address returns the web address of the issues in the inventory up to the number, or "" when no listed issue has one.
+func (b *IssueBatch) Address() string { return b.address }
+
+// issueAddress returns the web address of a listed issue up to its number.
+func issueAddress(issues []IssueSpec) string {
+	for i := range issues {
+		if prefix, ok := strings.CutSuffix(issues[i].URL, "/"+strconv.Itoa(issues[i].ID)); ok {
+			return prefix + "/"
+		}
+	}
+	return ""
+}
+
+// Listed reports whether the inventory of the batch holds an issue of that number, or Ensure created it since.
+func (b *IssueBatch) Listed(number int) bool { return b.listed[number] }
 
 // Ensure resolves spec to its existing issue, which it leaves untouched, or creates the
 // issue when there is none. An issue found by its title that lacks the marker of the
@@ -237,6 +268,7 @@ func (b *IssueBatch) Ensure(ctx context.Context, spec IssueSpec) (*IssueUpsertRe
 	if created == nil {
 		return nil, fmt.Errorf("%s created issue %q but returned no issue", b.forge.Name(), spec.Title)
 	}
+	b.listed[created.Number] = true
 	b.existing[strings.TrimSpace(spec.Title)] = IssueSpec{ID: created.Number, Title: spec.Title, Body: spec.Body, State: created.State}
 	return &IssueUpsertResult{IssueResponse: *created, Outcome: IssueCreated}, nil
 }

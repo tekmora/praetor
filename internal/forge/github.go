@@ -874,11 +874,12 @@ func (g *GitHubDriver) ListIssues(ctx context.Context, state string) ([]IssueSpe
 }
 
 type ghIssueRaw struct {
-	Number int    `json:"number"`
-	Title  string `json:"title"`
-	Body   string `json:"body"`
-	State  string `json:"state"`
-	Labels []struct {
+	Number  int    `json:"number"`
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	State   string `json:"state"`
+	HTMLURL string `json:"html_url"`
+	Labels  []struct {
 		Name string `json:"name"`
 	} `json:"labels"`
 	Assignees []struct {
@@ -944,6 +945,7 @@ func issueSpecFromRaw(r ghIssueRaw) IssueSpec {
 		Assignees: assignees,
 		DependsOn: depStrs,
 		SubIssues: r.SubIssues,
+		URL:       r.HTMLURL,
 	}
 }
 
@@ -961,7 +963,11 @@ func (g *GitHubDriver) GetIssue(ctx context.Context, number int) (IssueSpec, err
 	if err != nil {
 		return IssueSpec{}, fmt.Errorf("failed reading issue #%d: %w", number, err)
 	}
-	if status != http.StatusOK {
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusGone:
+		return IssueSpec{}, fmt.Errorf("issue #%d: %w (status %d)", number, ErrIssueGone, status)
+	default:
 		return IssueSpec{}, fmt.Errorf("unexpected status %d reading issue #%d: %s", status, number, util.BodyPreview(body))
 	}
 	var raw ghIssueRaw
@@ -969,7 +975,7 @@ func (g *GitHubDriver) GetIssue(ctx context.Context, number int) (IssueSpec, err
 		return IssueSpec{}, fmt.Errorf("failed parsing issue #%d (raw: %q): %w", number, util.BodyPreview(body), err)
 	}
 	if raw.Number != number || raw.PullRequest != nil {
-		return IssueSpec{}, fmt.Errorf("issue #%d reads back as #%d (pull request: %t)", number, raw.Number, raw.PullRequest != nil)
+		return IssueSpec{}, fmt.Errorf("issue #%d reads back as #%d (pull request: %t): %w", number, raw.Number, raw.PullRequest != nil, ErrNotAnIssue)
 	}
 	return issueSpecFromRaw(raw), nil
 }

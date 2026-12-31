@@ -604,7 +604,9 @@ func writeEpicTaskChecklist(sb *strings.Builder, tasks []epicTask) {
 // "- [ ] #N", ticked when the child is already closed (linkEpicChildren), so the planning
 // sync and the forge can tick the box when the child closes (#837). That edit is the only
 // change publishing makes to an existing issue, and a parent that already names every
-// child is not edited. forge.IssueUpdated is the result for an existing parent that gained
+// child is not edited. The one other change repairs what an earlier publish wrote: when an
+// issue of the epic was deleted and is created again, the generated lines that name its
+// old number get the new one (epic_gone.go). forge.IssueUpdated is the result for an existing parent that gained
 // child lines and for an issue that got its marker.
 //
 // Publishing does not otherwise synchronize existing issues. Their labels, dependency
@@ -636,14 +638,14 @@ func PublishPreMigrationEpic(ctx context.Context, f forge.Forge, epic *PreMigrat
 		return nil, nil, fmt.Errorf("failed to publish parent epic issue: %w", err)
 	}
 
-	childResults, err := ensureEpicChildren(ctx, batch, epic, parentRes)
+	childResults, stale, err := ensureEpicChildren(ctx, f, batch, epic, parentRes)
 	if err != nil {
-		return parentRes, childResults, err
+		return parentRes, childResults, errors.Join(err, stale)
 	}
 	if err := linkEpicChildren(ctx, f, batch, epic, parentRes, childResults); err != nil {
-		return parentRes, childResults, fmt.Errorf("write the child task lines into parent epic #%d: %w", parentRes.Number, err)
+		return parentRes, childResults, errors.Join(stale, fmt.Errorf("the task list of parent epic #%d: %w", parentRes.Number, err))
 	}
-	return parentRes, childResults, nil
+	return parentRes, childResults, stale
 }
 
 // plainEpicKey is a repository name that an issue marker can hold as it is, with room for the place of the issue beside it.
@@ -698,22 +700,38 @@ func epicTaskSlots(epic *PreMigrationEpic, count int) []int {
 
 // ensureEpicChildren publishes the epic's tasks in order, each chained onto the real number
 // of the task before it (chainChildTask). On an error it returns the tasks published so far
-// with the error, so the caller reports a partial publish as one.
-func ensureEpicChildren(ctx context.Context, batch *forge.IssueBatch, epic *PreMigrationEpic,
-	parentRes *forge.IssueUpsertResult) ([]*forge.IssueUpsertResult, error) {
+// with the error, so the caller reports a partial publish as one. The first error is the one for lines
+// a person has to correct (errStaleReference): it holds back no task.
+func ensureEpicChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, epic *PreMigrationEpic,
+	parentRes *forge.IssueUpsertResult) ([]*forge.IssueUpsertResult, error, error) {
+	previous := 0
+	var stale error
+	address := batch.Address()
+	if address == "" {
+		address = strings.TrimSuffix(parentRes.URL, strconv.Itoa(parentRes.Number))
+	}
 	childResults := make([]*forge.IssueUpsertResult, 0, len(epic.ChildIssues))
 	for i := range epic.ChildIssues {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return childResults, ctxErr
+			return childResults, stale, ctxErr
 		}
 		spec := chainChildTask(epic, parentRes, epic.ChildIssues[i], childResults)
 		res, cErr := batch.Ensure(ctx, spec)
 		if cErr != nil {
-			return childResults, fmt.Errorf("failed to publish child task %d: %w", i+1, cErr)
+			return childResults, stale, fmt.Errorf("failed to publish child task %d: %w", i+1, cErr)
 		}
 		childResults = append(childResults, res)
+		err := repairReferences(ctx, f, batch, spec, res, taskPlace{repo: epic.RepoName, address: address, parent: parentRes, previous: previous})
+		if err != nil {
+			err = fmt.Errorf("the references of child task %d (#%d): %w", i+1, res.Number, err)
+		}
+		if err != nil && !errors.Is(err, errStaleReference) {
+			return childResults, stale, err
+		}
+		stale = errors.Join(stale, err)
+		previous = res.Number
 	}
-	return childResults, nil
+	return childResults, stale, nil
 }
 
 // legacyTaskLine is a task slot of the checklist an epic is first published with:
@@ -742,17 +760,22 @@ func linkEpicChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBatc
 		return fmt.Errorf("parent epic %q is not resolved in the issue batch", epic.ParentEpic.Title)
 	}
 	links := epicChildLinks(epic, children)
-	if _, changed, err := withChildTaskLines(current.Body, links); err != nil || !changed {
-		return err
+	place := taskPlace{repo: epic.RepoName}
+	gone, stale := place.goneChildren(ctx, f, batch, current.Body, links)
+	if stale != nil && !errors.Is(stale, errStaleReference) {
+		return stale
+	}
+	if _, changed, left := place.linkedParent(current.Body, links, gone); !changed {
+		return errors.Join(stale, left)
 	}
 	// The children were published since the parent was read, and a person may have edited it meanwhile: the lines go into its present body.
 	fresh, err := f.GetIssue(ctx, parent.Number)
 	if err != nil {
 		return err
 	}
-	body, changed, err := withChildTaskLines(fresh.Body, links)
-	if err != nil || !changed {
-		return err
+	body, changed, left := place.linkedParent(fresh.Body, links, gone)
+	if !changed {
+		return errors.Join(stale, left)
 	}
 	if err := f.EditIssueBody(ctx, parent.Number, body); err != nil {
 		return err
@@ -760,7 +783,17 @@ func linkEpicChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBatc
 	if parent.Outcome == forge.IssueUnchanged {
 		parent.Outcome = forge.IssueUpdated
 	}
-	return nil
+	return errors.Join(stale, left)
+}
+
+// linkedParent returns the parent's body with the line of every child (withChildTaskLines), whether that changed it, and the error for a line of
+// a gone issue that is left in it. A body it cannot read is unchanged, with the error for that.
+func (p taskPlace) linkedParent(body string, links []epicChildLink, gone map[int]bool) (string, bool, error) {
+	linked, changed, err := withChildTaskLines(body, links, gone)
+	if err != nil {
+		return body, false, err
+	}
+	return linked, changed, goneLeft(p.childNumbers(linked), gone)
 }
 
 // epicChildLinks pairs each published child with its task slot (epicTaskSlots).
@@ -780,12 +813,13 @@ const endOfList = "\n<!-- -->\n\n"
 // whether that changed it. A child the body already names in a task item keeps its line
 // and its box as they are. The missing lines go below the body, or above it where a code
 // block it leaves open would swallow them and every later publish would add them again.
-func withChildTaskLines(body string, links []epicChildLink) (string, bool, error) {
+// The line of an issue in gone goes to the next child without one.
+func withChildTaskLines(body string, links []epicChildLink, gone map[int]bool) (string, bool, error) {
 	named, err := namedChildren(body)
 	if err != nil {
 		return "", false, err
 	}
-	linked := replaceSlotLines(body, links, named)
+	linked := replaceSlotLines(replaceGoneLines(body, links, named, gone), links, named)
 	whole := linked
 	if section := missingChildren(links, named); section != "" {
 		if whole != "" && !strings.HasSuffix(whole, "\n") {
@@ -826,25 +860,31 @@ func replaceSlotLines(body string, links []epicChildLink, named map[int]bool) st
 	for _, link := range links {
 		bySlot[link.slot] = link
 	}
-	lines := strings.Split(body, "\n")
-	var fence util.MarkdownFence
-	for i := 0; i < len(lines) && i < forge.MaxLinesLimit; i++ {
-		if fence.Inside(strings.Trim(lines[i], " \t\r")) {
-			continue
-		}
+	lines := bodyLines(strings.Split(body, "\n"))
+	eachTaskReaderLine(lines, func(i int) {
 		m := legacyTaskLine.FindStringSubmatch(lines[i])
 		if m == nil {
-			continue
+			return
 		}
 		slot, err := strconv.Atoi(m[2])
 		link, ok := bySlot[slot]
 		if err != nil || !ok || named[link.number] {
-			continue
+			return
 		}
-		lines[i] = childTaskLine(link, m[1] != " ")
+		lines.set(i, childTaskLine(link, m[1] != " "))
 		named[link.number] = true
-	}
+	})
 	return strings.Join(lines, "\n")
+}
+
+// eachTaskReaderLine calls visit for each line outside a code block as forge.ParseTaskItems reads one, within the bound of lines it takes.
+func eachTaskReaderLine(lines []string, visit func(i int)) {
+	var fence util.MarkdownFence
+	for i := 0; i < len(lines) && i < forge.MaxLinesLimit; i++ {
+		if !fence.Inside(strings.Trim(lines[i], " \t\r")) {
+			visit(i)
+		}
+	}
 }
 
 // missingChildren returns a "## Child Issues" section for the children of links that named lacks, or "".
@@ -879,19 +919,23 @@ func chainChildTask(epic *PreMigrationEpic, parent *forge.IssueUpsertResult,
 	spec forge.IssueSpec, published []*forge.IssueUpsertResult) forge.IssueSpec {
 	if len(published) > 0 {
 		prev := published[len(published)-1]
-		spec.DependsOn = []string{fmt.Sprintf("%s#%d", epic.RepoName, prev.Number)}
+		spec.DependsOn = []string{fmt.Sprintf("%s#%d", epic.RepoName, prev.Number)} // read back by taskPlace.previousOf
 	}
 
 	body := spec.Body
 	if len(spec.DependsOn) > 0 {
 		body = fmt.Sprintf("%s\n\nDepends-On: %s", body, strings.Join(spec.DependsOn, ", "))
 	}
-	backlink := fmt.Sprintf("*Part of Epic #%d*", parent.Number)
-	if parent.URL != "" {
-		backlink = fmt.Sprintf("*Part of Epic #%d (%s)*", parent.Number, parent.URL)
-	}
-	spec.Body = fmt.Sprintf("%s\n\n---\n%s\n", body, backlink)
+	spec.Body = fmt.Sprintf("%s\n\n---\n%s\n", body, epicBacklink(parent))
 	return spec
+}
+
+// epicBacklink is the last line of a task, which names the epic it is part of.
+func epicBacklink(parent *forge.IssueUpsertResult) string {
+	if parent.URL == "" {
+		return fmt.Sprintf("*Part of Epic #%d*", parent.Number)
+	}
+	return fmt.Sprintf("*Part of Epic #%d (%s)*", parent.Number, parent.URL)
 }
 
 // WriteEpicMarkdown exports the pre-migration epic to the specified file path.

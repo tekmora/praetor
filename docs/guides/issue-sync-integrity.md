@@ -159,16 +159,32 @@ It finds its issues by a marker, and not by their titles:
   two is lost. Where the parent ends in a code block that starts at the beginning of a
   line and never closes, the lines of the tasks go above it, with an empty comment between them and the body.
 - **How task lines are read:** a code block begins and ends at a line of three or more backticks or tildes, with any blanks in
-  front. The forge does not take such a line as an end when it stands four blanks in, after a tab or in another list level. The
-  program then writes the lines of the tasks below, and the forge shows them as code. It counts them all the same and does not
-  write them twice. Close the block at the beginning of a line.
+  front. The forge does not take such a line as an end when it stands more than three columns behind the edge of the text of its
+  list item, a tab reaching to the next multiple of four, when it stands in another list level, or when a no-break space stands
+  behind it. The program then writes the lines of the tasks below, and the forge shows them as code. It counts them all the same and does not
+  write them twice. Close a block at the column where it opens.
 - **Two issues with one marker** stop the publish before anything is written, and the error names both. Remove the line
   from the one that is not the planned issue. Two publishes at the same moment can cause this.
 - **A marker behind a code block that never closes** stops the publish as well when no other issue shows it, since nobody can
   tell whether it is a quote. The error names the issue: close the block, or remove the line. The blocks are read as
   CommonMark, as the forge renders them.
 
-An existing issue keeps its title, text, labels and state.
+- **An issue that was deleted** on the forge is created again. The lines an earlier publish wrote get its new number: the task
+  list of the parent, the `Depends-On` line of the task behind it, and the epic each task names when the parent is new
+  (`internal/needs/epic_gone.go`). Only a line that the program would write again just so is changed, the letter case of the
+  repository and blanks at the end of the line aside, outside code blocks and raw HTML as the forge reads them, and only when
+  the forge shows no issue of that number. Another reference stays as you left it: in the parent a task item in the form
+  `- [ ] #7` or `- [x] owner/name#7`, in a task a gone issue directly behind `Depends-On:` or a comma there, or a line that
+  begins with the words of the backlink. The publish creates and links every issue, and then fails with the numbers in each run
+  until you correct or remove the line. A task item with another list sign, in a quote or with an address in place of the number
+  is not seen. Other references and words are not searched for numbers, such as a `Depends-On` in the parent or a task
+  item in a task. The name in a reference is compared with the name the scan found for the repository, so one that names the
+  forge's repository by another name is not seen. A backlink with the address of a repository of another name stays, so after
+  a rename you correct it by hand. A task that this publish does not plan is not read, so its lines stay as they are. An issue
+  that moved to a repository the token cannot read looks like a deleted one; one that moved and can still be read counts as
+  present.
+
+Apart from that, an existing issue keeps its title, text, labels and state.
 
 ### The scheduled run in this repository
 

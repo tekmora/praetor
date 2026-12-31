@@ -2,7 +2,9 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -101,5 +103,74 @@ func TestGitHubDriver_GetIssueEditIssueBody_Boundary(t *testing.T) {
 	}
 	if raw := fake.requests[1].Raw; raw != `{"body":""}` {
 		t.Fatalf("empty body must be sent explicitly, got %s", raw)
+	}
+}
+
+// GetIssue tells an issue that is gone from a number that is no issue, and neither from a read the forge refuses.
+func TestGitHubDriver_GetIssue_NamesWhatIsMissing(t *testing.T) {
+	answers := map[string]struct {
+		status int
+		body   map[string]any
+	}{
+		"5": {http.StatusForbidden, map[string]any{"message": "no"}}, "7": {http.StatusOK, map[string]any{"number": 7, "pull_request": map[string]string{"url": "u"}}},
+		"8": {http.StatusOK, map[string]any{"number": 9}}, "10": {http.StatusNotFound, map[string]any{"message": "Not Found"}},
+		"11": {http.StatusGone, map[string]any{"message": "This issue was deleted"}},
+	}
+	gh, _ := newFakeForge(t, func(w http.ResponseWriter, r *http.Request, _ int) {
+		answer := answers[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]
+		writeJSON(t, w, answer.status, answer.body)
+	})
+	for number, want := range map[int][2]bool{5: {false, false}, 7: {false, true}, 8: {false, true}, 10: {true, false}, 11: {true, false}} {
+		_, err := gh.GetIssue(t.Context(), number)
+		if got := [2]bool{errors.Is(err, ErrIssueGone), errors.Is(err, ErrNotAnIssue)}; err == nil || got != want {
+			t.Errorf("GetIssue(%d): %v is gone and no issue %v, want %v", number, err, got, want)
+		}
+	}
+}
+
+// Positive: lines the forge shows as text are named, also behind a block in a list, and with carriage returns. Negative: lines of a code block, of
+// raw HTML and of a comment, at any depth, and each line of a body that is nested too deeply.
+func TestPlainLines_CommentsAndCodeBlocks(t *testing.T) {
+	for body, want := range map[string][]int{
+		"a\n<!-- x -->\nb":                       {0, 2},
+		"a\n\n   <!--\nhidden\n-->\nb":           {0, 1, 5},
+		"<!-- a --> <!--\n```\nin code\n```\nb":  {1, 3, 4},
+		"```\n<!--\n```\nb":                      {0, 2, 3},
+		"<!--\n```\n-->\nb":                      {3},
+		"Write `<!--` first\nb":                  {0, 1},
+		"a\n\n    <!--\n\nb":                     {0, 1, 3, 4},
+		"- item\n\n  <!--\n\nb":                  {0, 1, 4},
+		"- item\n\n  ```\n  in code\n  ```\nb":   {0, 1, 2, 4, 5},
+		"<details>\nraw\n\ntext\n\n</details>\n": {2, 3, 4, 6},
+		"a\r\n\r\n<!--\r\nhidden\r\n-->\r\nb":    {0, 1, 5},
+		strings.Repeat("> ", 200) + "a":          nil,
+	} {
+		if got := PlainLines(body); !slices.Equal(got, want) {
+			t.Errorf("%q: %v, want %v", body[:min(len(body), 60)], got, want)
+		}
+	}
+}
+
+// Positive: a listed issue has the address of its page, not the one of the API.
+func TestGitHubDriver_ListIssuesReadsTheAddress(t *testing.T) {
+	gh, _ := newFakeForge(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(t, w, http.StatusOK, []map[string]any{{"number": 7, "title": "a", "state": "open",
+			"url": "https://api.forge.test/repos/a/b/issues/7", "html_url": "https://forge.test/a/b/issues/7"}})
+	})
+	listed, err := gh.ListIssues(t.Context(), "all")
+	if err != nil || len(listed) != 1 || listed[0].URL != "https://forge.test/a/b/issues/7" {
+		t.Errorf("%+v, %v", listed, err)
+	}
+}
+
+// Positive: the address comes from the first listed issue that has one for its own number. Negative: none, and one for another number.
+func TestIssueAddress_FromTheInventory(t *testing.T) {
+	for want, issues := range map[string][]IssueSpec{
+		"https://forge.test/a/b/issues/": {{ID: 1}, {ID: 2, URL: "https://forge.test/a/b/issues/2"}, {ID: 3, URL: "https://forge.test/c/d/issues/3"}},
+		"":                               {{ID: 1}, {ID: 2, URL: "https://forge.test/a/b/issues/12"}},
+	} {
+		if got := issueAddress(issues); got != want {
+			t.Errorf("%q, want %q", got, want)
+		}
 	}
 }
