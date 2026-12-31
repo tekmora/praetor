@@ -365,6 +365,12 @@ func TestLoad_Boundary_EveryKeyOfTheSchema(t *testing.T) {
 	keys := maps.Clone(schemaKeys)
 	keys["skip_output"] = schemaKey{value: "[meta]"}
 	keys["unknown_setting"] = schemaKey{value: "1", changes: true}
+	// Planted (#2399): lefthook decodes these mappings into its hooks and templates, whatever their letter case.
+	keys["hooks"] = schemaKey{value: "{pre-commit: {skip: true}}", changes: true}
+	keys["HOOKS"] = schemaKey{value: "{pre-commit: {commands: {gov: {run: make gate}}}}", changes: true}
+	keys["Templates"] = schemaKey{value: "{gov: make gate}", changes: true}
+	keys["Remotes"] = schemaKey{value: "{git_url: https://example.com/h}", changes: true}
+	keys["post-hooks"] = schemaKey{value: "{commands: {lint: {run: make lint}}}"}
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
 		read, _ := load(t, map[string]string{MainFile: key + ": " + keys[key].value + "\npre-commit:\n"})
 		if hidden := len(read.Hidden) > 0; hidden != keys[key].changes {

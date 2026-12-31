@@ -7,6 +7,7 @@ package adopt
 import (
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -316,6 +317,9 @@ func (s stepState) files(line string) map[string]string {
 // calls of the programs it starts, all stubs, and its exit code.
 func runPreCommit(t *testing.T, files map[string]string) ([]string, int) {
 	t.Helper()
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell stubs required")
+	}
 	stubs, log := linkTools(t, "git", "lefthook"), filepath.Join(t.TempDir(), "calls.log")
 	for _, name := range []string{"praetorctl", "make", "golangci-lint"} {
 		recordingStub(t, stubs, name, log, 0)

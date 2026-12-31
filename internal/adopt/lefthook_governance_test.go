@@ -182,6 +182,12 @@ func TestAuditLefthook_Boundary_MoreThanTheCall(t *testing.T) {
 				"pre-commit/commands/hiss-audit may run it")
 		})
 	}
+	// Planted (#2399): a carriage return that YAML escapes reaches the shell as a part of the word. One at the end of a line of the file does not.
+	for _, run := range []string{`"praetorctl\raudit"`, `"praetorctl audit\r"`} {
+		escaped := "pre-commit:\n  commands:\n" + contextJob + "    hiss-audit:\n      run: " + run + "\n"
+		mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: escaped}), "pre-commit/commands/hiss-audit may run it")
+	}
+	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: crlfText(auditWith("praetorctl audit"))}))
 }
 
 // Boundary: what hides part of the configuration leaves both commands unverified: a remote
@@ -194,6 +200,9 @@ func TestAuditLefthook_Boundary_HiddenConfiguration(t *testing.T) {
 		"extends names more than":                     {lefthookFile: "extends:\n" + strings.Repeat("  - absent.yml\n", 65) + governanceJobs},
 		"setting rc: can change what every job runs":  {lefthookFile: "rc: hook.rc\n" + governanceJobs},
 		"setting lefthook: can change":                {lefthookFile: "lefthook: 'true'\n" + governanceJobs},
+		"setting hooks: lefthook applies it":          {lefthookFile: "hooks: {pre-commit: {skip: true}}\n" + governanceJobs},
+		"setting Hooks: lefthook applies it":          {lefthookFile: "Hooks:\n  " + strings.ReplaceAll(strings.TrimSuffix(governanceJobs, "\n"), "\n", "\n  ") + "\n"},
+		"own.yml: setting hooks: lefthook":            {lefthookFile: "extends: [own.yml]\n" + governanceJobs, "own.yml": "hooks: {pre-commit: {skip: true}}\n"},
 		"extends ../up.yml lies outside":              {lefthookFile: "extends: [../up.yml]\n" + governanceJobs},
 		"unread file: the lefthook configuration":     {lefthookFile: "pre-commit: [unterminated\n"},
 		"more than once":                              {lefthookFile: "extends: [a.yml]\n", "a.yml": "extends: [a.yml]\n"},
@@ -218,6 +227,7 @@ func canonicalPolicyBundle(t *testing.T) map[string]string {
 	for name := range canonicalPolicyDigests {
 		names = append(names, name)
 	}
+	names = append(names, evasionHookFile, evasionWordsFile)
 	for _, name := range names {
 		files[name] = strings.ReplaceAll(mustRead(t, filepath.Join("..", "..", filepath.FromSlash(name))), "\r\n", "\n")
 	}
@@ -249,6 +259,15 @@ func TestAuditLefthook_Negative_CanonicalPolicyInDoubt(t *testing.T) {
 		delete(files, name)
 		mustWarn(t, lefthookRepo(t, files), push+"own script: "+name)
 	}
+	// Planted (#2399): the script starts the command guard first, and a push ends there without it or without its part.
+	for _, name := range []string{evasionHookFile, evasionWordsFile} {
+		files := canonicalPolicyBundle(t)
+		delete(files, name)
+		mustWarn(t, lefthookRepo(t, files), push+"the command guard stops each push: "+name+" is missing")
+	}
+	damaged := canonicalPolicyBundle(t)
+	damaged[evasionWordsFile] = damaged[evasionWordsFile][:200]
+	mustWarn(t, lefthookRepo(t, damaged), push+"the command guard stops each push: "+evasionWordsFile+" holds no text")
 	const job = "      use_stdin: true\n      runner: sh\n"
 	for reason, edit := range map[string][2]string{
 		"started other than with runner: sh": {job, "      use_stdin: true\n      runner: 'true'\n"},

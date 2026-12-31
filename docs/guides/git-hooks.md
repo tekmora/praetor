@@ -841,7 +841,7 @@ The audit recognises a hook by the marker its runner uses to recognise its own f
 | Runner | Marker | Configuration the runner reads |
 | --- | --- | --- |
 | Lefthook | the `LEFTHOOK` fingerprint Lefthook 2.1.14 checks for (`isLefthookFile`), together with its template's last line, `call_lefthook run "pre-commit"` | `lefthook.yml`, or another main name lefthook loads |
-| Praetor's fallback hook, which adoption writes when lefthook cannot install | `# praetor-managed pre-commit hook` (`fallbackPreCommitMarker` in `internal/adopt/hooks.go`) | `lefthook.yml`, or another main name lefthook loads |
+| Praetor's fallback hook, which adoption writes when lefthook cannot install | `# praetor-managed pre-commit hook` (`fallbackPreCommitMarker` in `internal/adopt/hooks.go`) | none: it runs the two commands itself (`buildFallbackPreCommitScript`). The audit judges lefthook's main configuration beside it, see below |
 | The pre-commit framework | an ID the framework counts as its own hook's: the `# ID:` line pre-commit 4.6.2 writes, or an earlier template's (`is_our_script` in `pre_commit/commands/install_uninstall.py`) | `.pre-commit-config.yaml`, which must be the file the hook passes as `--config` |
 
 The hook must also be runnable by git's own rule (`is_executable` in git's `run-command.c`).
@@ -909,9 +909,12 @@ pre-commit:
 - Each part of a hook has the form that lefthook's own schema documents, the one `lefthook validate`
   judges with: `jobs` is a list of mappings, `commands` a mapping, `fail_on_changes` one of its
   eight values. A key without a value, a text in the `jobs` list beside a job, a text for `skip` or
-  `only`, and one plain value in the place of another, such as a number as a tag, stay verified,
-  since lefthook reads them as they stand. A `timeout` without a unit does not: it counts
-  nanoseconds. The pattern in a `ref` of `skip` and `only` is not checked.
+  `only`, and one plain value in the place of another, such as a number as a tag, are forms that
+  lefthook reads as they stand, so they alone cost no hook its verified state. What a `skip` or
+  `only` says still counts on the job, group or hook of a governance command: a condition such as
+  `skip: merge` warns (`limits` in `internal/lefthookconfig/active.go`), `skip: true` and
+  `only: false` switch the command off, and a key without a value changes nothing. A `timeout`
+  without a unit is no such form: it counts nanoseconds. The pattern in a `ref` of `skip` and `only` is not checked.
 - The hook holds at most 512 jobs and 2048 entries, and groups at most 16 deep.
 
 #### No job names the command
@@ -919,14 +922,16 @@ pre-commit:
 A command is missing where no `pre-commit` job names it, and only where all of this holds:
 
 - every file is read, no file but the main one says anything under `pre-commit`, a main file in
-  JSONC or TOML says nothing there either, and no file holds `remotes`, `rc`, `lefthook` or a
-  setting that lefthook's schema does not know. Every other setting of lefthook 2.2.2, such as
+  JSONC or TOML says nothing there either, and no file holds `remotes`, `rc`, `lefthook`, a `hooks`
+  mapping, which lefthook applies to its hooks once more, or a setting that lefthook's schema does
+  not know. Every other setting of lefthook 2.2.2, such as
   `$schema`, `output` or `source_dir`, and `skip_output` of lefthook 1, leaves jobs as they are;
 - every `pre-commit` job that may start is one command of `gofmt`, `goimports`, `golangci-lint`,
   `go build`, `fmt`, `mod`, `test` or `vet`, `prettier`, `eslint`, `biome`, `tsc`, `ruff`,
   `black`, `mypy`, `pytest`, `cargo clippy`, `fmt` or `test`, `shellcheck`, `shfmt`, `yamllint`,
   `actionlint`, `markdownlint`, `codespell`, `gitleaks` or `typos` (`engineFreeTools`). The line
-  holds no shell operator, variable or `-exec`, `-toolexec` or `-vettool`, and names no
+  holds no shell operator or variable, no option that hands the tool a program to start (`-exec`,
+  `-toolexec`, `-vettool`, `-shellcheck`, `-pyflakes`, `--config` of `cargo`), and names no
   `templates` entry; lefthook's file placeholders and a closing `&& git add` are allowed;
 - nothing else in the hook runs: no group, script, `setup`, `files`, `root`, `env`, `args` or
   condition command, and no key or shape the audit does not read.
@@ -959,7 +964,7 @@ on the others. These are the ways to the verified form:
   job that ran before has to be there with the same settings.
 - A `skip`, `only`, `exclude` or `files` on the hook holds for the new jobs too. Put it on the
   jobs that need it.
-- `rc`, `lefthook`, `remotes`, a setting the audit does not know and an `extends` entry outside
+- `rc`, `lefthook`, `remotes`, `hooks`, a setting the audit does not know and an `extends` entry outside
   the repository keep the warning: the audit cannot see what they run.
 - For the canonical policy, let no other file say anything under `pre-push`, and copy the scripts
   the line names from this release. The copy replaces your own changes in them, so compare first.
@@ -990,7 +995,9 @@ A configuration whose `pre-push` starts `pushed-checks.sh` with `runner: sh` and
 does, is verified when that script, `python.sh`, `hooks.py` and the modules it imports
 (`checks.py`, `common.py`, `common_gitenv.py`, `common_process.py`, `common_session.py`,
 `common_tools.py`, `privacy.py`, `toolchain.py`) hold the text of the running release, with LF or
-CRLF line endings, and no other file sets `pre-push`. Otherwise it is unverified and the line names
+CRLF line endings, and no other file sets `pre-push`. The script starts the command guard first, so
+`.config/agent/hooks/block_evasion.py` has to be there, and `shell_words.py` beside it with the text
+of a Praetor release: without them every push ends there. Otherwise it is unverified and the line names
 the file, or what filters, conditions or hides the job. A `pre-push/pushed-checks.sh` of your own in
 another folder that lefthook reads (`source_dir`, `source_dir_local`, `.lefthook`, `.lefthook-local`,
 `.config/lefthook-local`) runs beside the canonical one. A folder of that name in one of these places

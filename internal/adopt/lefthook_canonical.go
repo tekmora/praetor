@@ -91,7 +91,29 @@ func canonicalDoubts(ctx context.Context, at checkout, read *lefthookconfig.Conf
 	if len(differing) > 0 {
 		doubts = append(doubts, "own script: "+strings.Join(differing, ", ")+" is not this release's text")
 	}
-	return doubts, nil
+	if guard := commandGuardDoubt(ctx, at.root); guard != "" {
+		doubts = append(doubts, guard)
+	}
+	return doubts, ctx.Err()
+}
+
+// commandGuardDoubt says why the command guard ends each push before governance runs, "" when it does not. pre_push of hooks.py starts it first
+// (guard), and it refuses everything without its part. The guard itself may be the repository's own text; what it does then is its own to say.
+func commandGuardDoubt(ctx context.Context, rootDir string) string {
+	const stops = "the command guard stops each push: "
+	digests, err := checkoutDigests(ctx, rootDir, []string{evasionHookFile, evasionWordsFile})
+	if err != nil {
+		return stops + err.Error()
+	}
+	for _, name := range []string{evasionHookFile, evasionWordsFile} {
+		if digests[name] == "" {
+			return stops + name + " is missing"
+		}
+	}
+	if _, known := priorEvasionWordsDigests[digests[evasionWordsFile]]; !known {
+		return stops + evasionWordsFile + " holds no text a Praetor release wrote"
+	}
+	return ""
 }
 
 // irregularScripts names each place of the canonical script that is no regular file. lefthook runs the script of every folder it reads, one

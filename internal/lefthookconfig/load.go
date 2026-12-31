@@ -336,12 +336,21 @@ func hiddenSettings(name string, doc map[string]any) []string {
 			continue
 		case key == "remotes":
 			why = Shown(name) + ": remote configuration (remotes:) is not read"
+		case mergedSetting(key):
+			why = Shown(name) + ": setting " + Shown(key) + ": lefthook applies it to its hooks or templates once more"
 		case section || plainSettings[key]:
 			continue
 		}
 		hidden = append(hidden, why)
 	}
 	return hidden
+}
+
+// mergedSetting reports a mapping that lefthook decodes beside the one the audit reads. It fills its settings by their field names in any letter
+// case, and hooks, a field its schema does not show, holds jobs and conditions for any hook. Templates in another spelling holds templates.
+func mergedSetting(key string) bool {
+	return strings.EqualFold(key, "hooks") || key != "templates" && strings.EqualFold(key, "templates") ||
+		key != "remotes" && strings.EqualFold(key, "remotes")
 }
 
 // extendsList is the extends list of doc. Lefthook reads the key as a list only (koanf

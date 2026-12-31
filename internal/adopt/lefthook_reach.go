@@ -43,10 +43,11 @@ func engineCall(run string) (program string, args []string, sole bool) {
 	return match[1], strings.Fields(match[2]), true
 }
 
-// shellBlank reports what separates words for a shell or ends a CRLF line. Any other space, a
-// no-break space included, is part of a word.
+// shellBlank reports what separates words for a shell. Any other space is part of a word, a no-break space and a carriage return included: the
+// parsers of a file with CRLF line ends give a run text without them, so one that is there was written, and the shell looks for a program of
+// that name.
 func shellBlank(r rune) bool {
-	return r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	return r == ' ' || r == '\t' || r == '\n'
 }
 
 // runLines returns the lines of run that are neither blank nor a comment, at most maxRunLines+1.

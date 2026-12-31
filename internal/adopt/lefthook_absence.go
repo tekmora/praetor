@@ -34,8 +34,9 @@ var (
 	filePlaceholders = regexp.MustCompile(`\{(?:staged_files|push_files|all_files|files|[0-9])\}`)
 	// restage adds again what a formatter changed, the one second command a line may hold.
 	restage = regexp.MustCompile(`&& *git add(?: +[A-Za-z0-9_./*{}-]+)* *$`)
-	// programFlags hand go a program of the caller's to run.
-	programFlags = regexp.MustCompile(`^--?(?:exec|toolexec|vettool)(?:=|$)`)
+	// programFlags hand go or actionlint a program of the caller's to run, cargoSettings cargo a setting that can name one.
+	programFlags  = regexp.MustCompile(`^--?(?:exec|toolexec|vettool|shellcheck|pyflakes)(?:=|$)`)
+	cargoSettings = regexp.MustCompile(`^--config(?:=|$)`)
 	// quotes go before the words are looked at, as the shell takes them off.
 	quotes = strings.NewReplacer("'", "", `"`, "")
 )
@@ -52,6 +53,9 @@ func engineFree(run string, templates []string) bool {
 	command := quotes.Replace(filePlaceholders.ReplaceAllString(restage.ReplaceAllString(lines[0], ""), ""))
 	words := strings.FieldsFunc(command, shellBlank)
 	if len(words) == 0 || strings.ContainsAny(command, ";&|<>$`(){}\\") || slices.ContainsFunc(words, programFlags.MatchString) {
+		return false
+	}
+	if words[0] == "cargo" && slices.ContainsFunc(words, cargoSettings.MatchString) {
 		return false
 	}
 	subcommands, listed := engineFreeTools[words[0]]
