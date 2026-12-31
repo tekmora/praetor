@@ -94,12 +94,12 @@ func ownLeases(t *testing.T, dir string) int {
 // TestLocalLeaseDirs_Order: the temporary root comes first, then the run-user root when that directory is private.
 func TestLocalLeaseDirs_Order(t *testing.T) {
 	ctx, tmpBase, runBase := localRootsFixture(t, true)
-	dirs, err := localLeaseDirs(ctx)
+	dirs, err := localLeaseDirs(ctx, localExecutor)
 	if want := []string{localLeaseDirUnder(tmpBase), localLeaseDirUnder(runBase)}; err != nil || !slices.Equal(dirs, want) {
 		t.Fatalf("both roots: got (%q, %v), want %q", dirs, err, want)
 	}
 	ctx, tmpBase, _ = localRootsFixture(t, false)
-	dirs, err = localLeaseDirs(ctx)
+	dirs, err = localLeaseDirs(ctx, localExecutor)
 	if err != nil || !slices.Equal(dirs, []string{localLeaseDirUnder(tmpBase)}) {
 		t.Fatalf("no run-user directory: got (%q, %v), want the temporary root only", dirs, err)
 	}
@@ -110,13 +110,13 @@ func TestLocalLeaseDirs_Order(t *testing.T) {
 func TestLocalLeaseDirs_SkipsForeignTempRoot(t *testing.T) {
 	ctx, tmpBase, runBase := localRootsFixture(t, true)
 	foreignOwner(t, tmpBase)
-	dirs, err := localLeaseDirs(ctx)
+	dirs, err := localLeaseDirs(ctx, localExecutor)
 	if err != nil || !slices.Equal(dirs, []string{localLeaseDirUnder(runBase)}) {
 		t.Fatalf("foreign temporary root: got (%q, %v), want the run-user root only", dirs, err)
 	}
 	ctx, tmpBase, _ = localRootsFixture(t, false)
 	foreignOwner(t, tmpBase)
-	if _, err := localLeaseDirs(ctx); !errors.Is(err, errForeignLeaseRoot) || !strings.Contains(err.Error(), "no private lease root") {
+	if _, err := localLeaseDirs(ctx, localExecutor); !errors.Is(err, errForeignLeaseRoot) || !strings.Contains(err.Error(), "no private lease root") {
 		t.Fatalf("foreign root and no run-user directory: got %v, want a named refusal", err)
 	}
 }
@@ -133,14 +133,14 @@ func TestLocalLeaseDirs_OwnBadRootFailsClosed(t *testing.T) {
 	if err := os.Chmod(tmpBase, 0o755); err != nil { // #nosec G302 -- planted wrong mode for the refusal case
 		t.Fatal(err)
 	}
-	if _, err := localLeaseDirs(ctx); err == nil || errors.Is(err, errForeignLeaseRoot) {
+	if _, err := localLeaseDirs(ctx, localExecutor); err == nil || errors.Is(err, errForeignLeaseRoot) {
 		t.Fatalf("own 0755 root: got %v, want a refusal", err)
 	}
 	ctx, tmpBase, _ = localRootsFixture(t, true)
 	if err := os.Symlink(t.TempDir(), tmpBase); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := localLeaseDirs(ctx); err == nil || errors.Is(err, errForeignLeaseRoot) {
+	if _, err := localLeaseDirs(ctx, localExecutor); err == nil || errors.Is(err, errForeignLeaseRoot) {
 		t.Fatalf("own link as root: got %v, want a refusal", err)
 	}
 }
@@ -372,7 +372,7 @@ func TestAdmitExecutorLease_SameInodeOnce(t *testing.T) {
 		t.Skip("local admission requires Linux")
 	}
 	ctx, tmpBase, runBase := localRootsFixture(t, true)
-	dirs, err := localLeaseDirs(ctx) // creates both roots
+	dirs, err := localLeaseDirs(ctx, localExecutor) // creates both roots
 	if err != nil || len(dirs) != 2 {
 		t.Fatalf("both roots: got (%q, %v)", dirs, err)
 	}

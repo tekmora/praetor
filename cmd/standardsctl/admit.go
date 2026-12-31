@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -12,19 +13,23 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/admission"
+	"github.com/cordanaLLM/praetor/internal/lightcommit"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // admitUsage is the usage line `admit` prints on a malformed call.
-const admitUsage = "usage: praetorctl admit [--local | --remote] [--landing] [--max-local-builders N] [--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
+const admitUsage = "usage: praetorctl admit [--local | --remote] [--landing] [--max-local-builders N] [--max-light-commits N] " +
+	"[--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
 	"[--min-swap-free-gib 15] [--min-workspace-free-gib 6] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...]"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
 const admitExecutorsEnv = "PRAETOR_ADMIT_EXECUTORS"
 const admitBuilderLimitEnv = "PRAETOR_ADMIT_MAX_LOCAL_BUILDERS"
+const admitLightLimitEnv = "PRAETOR_ADMIT_MAX_LIGHT_COMMITS"
 const admitLocalLeaseEnv = "PRAETOR_ADMIT_LOCAL_LEASE_PID"
 
 // maxAdmitGiB bounds the memory thresholds a call may ask for, far above any workstation.
@@ -43,6 +48,7 @@ type admitOptions struct {
 	remote       bool
 	defaultLoad  bool
 	builderLimit string
+	lightLimit   string
 	fallbackMode string
 }
 
@@ -150,12 +156,14 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 		return err
 	}
 	label := opts.label + " on local (named)"
-	waiter := admission.Waiter{Policy: opts.policy, MaxWait: opts.wait, Poll: opts.poll,
-		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
+	waiter := opts.localWaiter()
 	var verdict admission.Verdict
 	if nested {
 		verdict, err = waiter.Wait(waitCtx, label)
 	} else {
+		if ran, err := runLightAdmit(ctx, waitCtx, opts, &waiter); ran || err != nil {
+			return err
+		}
 		var release func() error
 		verdict, release, err = waiter.WaitLocal(waitCtx, label, limit)
 		if release != nil {
@@ -173,18 +181,161 @@ func runLocalAdmit(ctx, waitCtx context.Context, opts admitOptions, nested bool)
 	}
 	stepCtx, stepCancel := context.WithTimeout(ctx, opts.timeout)
 	defer stepCancel()
-	step := admission.DefaultStep(label, opts.argv, opts.limits)
-	if opts.policy.Landing {
-		if stepCtx, err = util.WithCommandEnvironmentEntry(stepCtx, admission.LandingEnv, "1"); err != nil {
-			return err
+	return opts.runLocalStep(stepCtx, admission.DefaultStep(label, opts.argv, opts.limits), nested)
+}
+
+// localWaiter judges this host by the policy of the call.
+func (o admitOptions) localWaiter() admission.Waiter {
+	return admission.Waiter{Policy: o.policy, MaxWait: o.wait, Poll: o.poll,
+		Read: admission.HostReader("."), Sleep: admission.SleepContext, Log: os.Stderr}
+}
+
+// withLanding tells the step that it lands a change, where it does (admission.LandingEnv).
+func (o admitOptions) withLanding(ctx context.Context) (context.Context, error) {
+	if !o.policy.Landing {
+		return ctx, nil
+	}
+	return util.WithCommandEnvironmentEntry(ctx, admission.LandingEnv, "1")
+}
+
+// judgeLightCommit says why a step is no light commit; tests replace it.
+var judgeLightCommit = lightcommit.Judge
+
+// runLightAdmit runs a commit whose hooks start no compiler, no test and no container in the lane of light commits, and reports whether it
+// did. Any other step, and every step while the lane is closed, is left to the builders. The hooks and the staged files can change during
+// the wait, so the step is judged again once it has its place. It publishes no lease of a builder: what such a hook admits after all waits
+// for a slot of its own.
+func runLightAdmit(ctx, waitCtx context.Context, opts admitOptions, builder *admission.Waiter) (ran bool, resultErr error) {
+	limit, err := parseLightLimit(opts.lightLimit)
+	if err != nil || limit == 0 {
+		return false, err
+	}
+	argv := admission.UnscopedStep(opts.argv)
+	label := opts.label + " on local (light)"
+	if why := judgeLightCommit(waitCtx, argv); why != "" {
+		explainBuilderWait(builder, argv, "", why)
+		return false, nil
+	}
+	limits, ok := opts.lightLimits(argv)
+	if !ok {
+		explainBuilderWait(builder, argv, "", "the caller's scope must be kept")
+		return false, nil
+	}
+	if ok, why := admission.ScopesAvailable(waitCtx); !ok {
+		explainBuilderWait(builder, argv, "", why)
+		return false, nil
+	}
+	verdict, release, err := opts.localWaiter().WaitLight(waitCtx, label, limit)
+	if err != nil {
+		return true, waitStatus(ctx, waitCtx, err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, release()) }()
+	if why := judgeLightCommit(waitCtx, argv); why != "" {
+		explainBuilderWait(builder, argv, " after all", why)
+		return false, nil
+	}
+	if _, err := remainingWait(waitCtx); err != nil { // the second judgement can outlast the budget without a word
+		return true, waitStatus(ctx, waitCtx, err)
+	}
+	if err := logAdmitted(label, verdict); err != nil {
+		return true, err
+	}
+	stepCtx, stepCancel := context.WithTimeout(ctx, opts.timeout)
+	defer stepCancel()
+	if stepCtx, err = opts.withLanding(stepCtx); err != nil {
+		return true, err
+	}
+	// Start the scope directly. If the manager disappears after the check, Run's unscoped fallback would lose the bound.
+	args := admission.ScopeArgs(admission.UnitName(label, time.Now()), limits, argv)
+	return true, childExitStatus(util.RunCommandPassthrough(stepCtx, "", "systemd-run", os.Stdin, os.Stdout, os.Stderr, args...))
+}
+
+// explainBuilderWait emits the reason once, on the first held reading of a local commit.
+func explainBuilderWait(w *admission.Waiter, argv []string, suffix, why string) {
+	if !lightcommit.Candidate(argv) {
+		return
+	}
+	sleep := w.Sleep
+	w.Sleep = func(ctx context.Context, delay time.Duration) error {
+		if why != "" {
+			if _, err := fmt.Fprintf(w.Log, "waits for a builder%s: %s: %s\n", suffix, logWord(admission.StepName(argv)), logWord(why)); err != nil {
+				return err
+			}
+			why = ""
+		}
+		return sleep(ctx, delay)
+	}
+}
+
+// lightLimits combines the lane, admit flags and properties of the wrapper already validated by UnscopedStep.
+// A scope with other resource controls stays intact on the builder path.
+func (o admitOptions) lightLimits(argv []string) (admission.Limits, bool) {
+	limits := admission.LightLimits()
+	limits.MemoryHigh = tighterLimit(limits.MemoryHigh, o.limits.MemoryHigh)
+	limits.MemoryMax = tighterLimit(limits.MemoryMax, o.limits.MemoryMax)
+	limits.MemorySwapMax = tighterLimit(limits.MemorySwapMax, o.limits.MemorySwapMax)
+	for _, word := range o.argv[:len(o.argv)-len(argv)] {
+		property := strings.TrimPrefix(strings.TrimPrefix(word, "--property="), "-p")
+		name, value, set := strings.Cut(property, "=")
+		if !set {
+			continue
+		}
+		switch name {
+		case "MemoryHigh":
+			limits.MemoryHigh = tighterLimit(limits.MemoryHigh, value)
+		case "MemoryMax":
+			limits.MemoryMax = tighterLimit(limits.MemoryMax, value)
+		case "MemorySwapMax":
+			limits.MemorySwapMax = tighterLimit(limits.MemorySwapMax, value)
+		case "--expand-environment":
+		default:
+			return limits, false
 		}
 	}
-	return runLocalStep(stepCtx, step, nested)
+	return limits, limits.Check() == nil
+}
+
+// tighterLimit compares validated scope sizes, including unlimited properties and zero swap.
+func tighterLimit(current, requested string) string {
+	if requested == "infinity" || current == "0" {
+		return current
+	}
+	if requested == "0" {
+		return requested
+	}
+	size := func(value string) (uint64, error) {
+		return admission.LimitsMemoryMaxBytes(admission.Limits{MemoryHigh: value, MemoryMax: value, MemorySwapMax: "0"})
+	}
+	want, err := size(requested)
+	have, currentErr := size(current)
+	if err != nil || currentErr != nil {
+		return "" // lightLimits refuses the scope
+	}
+	if want < have {
+		return requested
+	}
+	return current
+}
+
+// parseLightLimit reads the number of light commits at a time.
+func parseLightLimit(value string) (int, error) {
+	limit, err := strconv.Atoi(value)
+	if err == nil {
+		err = admission.CheckLightLimit(limit)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("--max-light-commits (%s) %q: %w", admitLightLimitEnv, value, err)
+	}
+	return limit, nil
 }
 
 // runLocalStep publishes the lease owner only to its child. Nested steps retain the
 // original owner and execute directly so their processes remain in the outer scope.
-func runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
+func (o admitOptions) runLocalStep(ctx context.Context, step admission.Step, nested bool) error {
+	ctx, err := o.withLanding(ctx)
+	if err != nil {
+		return err
+	}
 	step.InheritScope = nested
 	if !nested {
 		marked, err := util.WithCommandEnvironmentEntry(ctx, admitLocalLeaseEnv, strconv.Itoa(os.Getpid()))
@@ -262,7 +413,9 @@ func remainingWait(waitCtx context.Context) (time.Duration, error) {
 
 // runAdmittedRemoteStep acquires an executor lease within the wait budget, calculates job parallelism, and executes the
 // step on the admitted remote host under ctx.
-func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, executor admission.Executor, info admission.RemoteAdmitInfo, verdict admission.Verdict) (resultErr error) {
+func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, executor admission.Executor,
+	info admission.RemoteAdmitInfo, verdict admission.Verdict,
+) (resultErr error) {
 	concurrent, releaseLease, err := admitExecutorLease(waitCtx, executor.Name, 0)
 	if err != nil {
 		return waitStatus(ctx, waitCtx, err)
@@ -348,20 +501,26 @@ func parseAdmit(args []string) (admitOptions, error) {
 	label := fs.String("label", "", "name of the step in admission lines and its scope (default: the command's name)")
 	local := fs.Bool("local", false, "run on the workstation explicitly")
 	remote := fs.Bool("remote", false, "require a remote executor even for an unknown kind of step")
-	landing := fs.Bool("landing", false, "the step pushes or lands a change: it goes before builds and is judged by the running threads (git push, git commit and gh pr merge are known)")
+	landing := fs.Bool("landing", false, "the step pushes or lands a change: "+
+		"it goes before builds and is judged by the running threads (git push, git commit and gh pr merge are known)")
 	limitText := fs.String("max-local-builders", localBuilderDefault(), "maximum concurrent local builders (default from "+admitBuilderLimitEnv+")")
+	lightText := fs.String("max-light-commits", cmp.Or(os.Getenv(admitLightLimitEnv), "0"),
+		"local commits with listed hook jobs beside the builders, 0 closes the lane (default from "+admitLightLimitEnv+")")
 	fallback := fs.String("fallback", "", "when a remote executor loses a step mid-run, run on the workstation if MODE is local")
 	high := fs.String("memory-high", "16G", "MemoryHigh of the step's scope: above it the kernel reclaims from the step")
 	limit := fs.String("memory-max", "24G", "MemoryMax of the step's scope: above it the kernel swaps the step out")
-	swapMax := fs.String("memory-swap-max", "4G", "MemorySwapMax of the step's scope: past MemoryMax plus this the step alone is killed; 0 keeps it out of swap")
+	swapMax := fs.String("memory-swap-max", "4G", "MemorySwapMax of the step's scope: "+
+		"past MemoryMax plus this the step alone is killed; 0 keeps it out of swap")
 	wait := fs.Duration("wait", 6*time.Hour, "longest the step is held before it is refused")
 	poll := fs.Duration("poll", time.Minute, "time between host readings while held")
 	timeout := fs.Duration("timeout", 6*time.Hour, "longest the step runs once admitted")
 	policy := admission.DefaultPolicy()
 	minAvail := fs.Uint64("min-available-gib", policy.MinAvailableBytes>>30, "least MemAvailable, in GiB, the host must report")
 	minSwap := fs.Uint64("min-swap-free-gib", policy.MinSwapFreeBytes>>30, "least SwapFree, in GiB, the host must report")
-	minRoom := fs.Uint64("min-workspace-free-gib", policy.MinWorkspaceFreeBytes>>30, "least room, in GiB, the work folder of a remote executor must have; 0 judges none")
-	maxLoad := fs.Float64("max-load", policy.MaxLoad1, "highest one-minute load average and number of running threads admitted (default 1.25 per CPU); a landing step is judged by the threads")
+	minRoom := fs.Uint64("min-workspace-free-gib", policy.MinWorkspaceFreeBytes>>30, "least room, in GiB, "+
+		"the work folder of a remote executor must have; 0 judges none")
+	maxLoad := fs.Float64("max-load", policy.MaxLoad1, "highest one-minute load average and number of running threads admitted "+
+		"(default 1.25 per CPU); a landing step is judged by the threads")
 	argv, err := parseInterspersed(fs, args)
 	if err != nil {
 		return admitOptions{}, err
@@ -378,7 +537,8 @@ func parseAdmit(args []string) (admitOptions, error) {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}
 	opts := admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
-		builderLimit: *limitText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, remote: *remote, defaultLoad: true, fallbackMode: *fallback}
+		builderLimit: *limitText, lightLimit: *lightText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, remote: *remote,
+		defaultLoad: true, fallbackMode: *fallback}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "max-load" {
 			opts.defaultLoad = false
@@ -414,7 +574,8 @@ func localBuilderDefault() string {
 // admitPolicy constructs an admission policy from GiB thresholds and load average, refusing values exceeding maxAdmitGiB or negative loads.
 func admitPolicy(minAvail, minSwap, minRoom uint64, maxLoad float64) (admission.Policy, error) {
 	if max(minAvail, minSwap, minRoom) > maxAdmitGiB || maxLoad < 0 || math.IsNaN(maxLoad) || math.IsInf(maxLoad, 0) {
-		return admission.Policy{}, fmt.Errorf("--min-available-gib, --min-swap-free-gib and --min-workspace-free-gib must be at most %d, --max-load finite and at least 0", maxAdmitGiB)
+		return admission.Policy{}, fmt.Errorf("--min-available-gib, --min-swap-free-gib and --min-workspace-free-gib "+
+			"must be at most %d, --max-load finite and at least 0", maxAdmitGiB)
 	}
 	return admission.Policy{MinAvailableBytes: minAvail << 30, MinSwapFreeBytes: minSwap << 30, MaxLoad1: maxLoad,
 		MinWorkspaceFreeBytes: minRoom << 30}, nil

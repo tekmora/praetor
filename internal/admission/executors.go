@@ -166,7 +166,7 @@ func (e Executor) validate() error {
 // validateDestination checks the name and the SSH destination: host, user, port and the pinned known_hosts line.
 func (e Executor) validateDestination() error {
 	switch {
-	case !validExecutorName(e.Name):
+	case !validExecutorName(e.Name) || e.Name == lightExecutor:
 		return fmt.Errorf("invalid or reserved executor name %q", e.Name)
 	case !validSSHHost(e.SSHHost) || !executorUser.MatchString(e.SSHUser):
 		return fmt.Errorf("invalid SSH host or user")
