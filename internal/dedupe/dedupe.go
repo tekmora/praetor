@@ -949,12 +949,21 @@ func collectStaleExceptions(exceptions []config.Exception, used []bool, report *
 	}
 }
 
+// exceptionName names an entry by its file, and by its fingerprint where it has one, since a file can have many entries.
+func exceptionName(entry config.Exception) string {
+	if entry.Fingerprint == "" {
+		return entry.Target()
+	}
+	return entry.Target() + " with fingerprint " + entry.Fingerprint
+}
+
+// classifyUnusedException files an entry that excused nothing: as stale, or as not checked where the scan did not read its language.
 func classifyUnusedException(entry config.Exception, report *DedupeReport) {
 	lang := exceptionLanguage(entry)
 	if isScannedLanguage(lang, report) {
 		report.StaleExceptions = append(report.StaleExceptions, fmt.Sprintf(
 			"exceptions entry %s (%s): excuses no duplicate function block; remove the entry",
-			entry.Target(), config.ExceptionRuleDedupe))
+			exceptionName(entry), config.ExceptionRuleDedupe))
 		return
 	}
 	report.NotCheckedExceptions = append(report.NotCheckedExceptions, fmt.Sprintf(

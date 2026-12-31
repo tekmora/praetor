@@ -1,0 +1,3 @@
+type: changed
+title: '`praetorctl dedupe scan` leaves the draft step out that adoption writes into every job of a hosted gate, and names a stale exceptions entry with its fingerprint. A clone group that held the step is gone or has another hash in most cases: remove each entry the scan names as stale and write one for a group that remains'
+breaking: true

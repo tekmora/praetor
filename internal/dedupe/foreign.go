@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -42,6 +44,14 @@ type jscpdConfig struct {
 	Reporters   []string            `json:"reporters"`
 	Output      string              `json:"output"`
 	Absolute    bool                `json:"absolute"`
+	// IgnorePattern leaves the tokens out that a pattern covers, so a block of repository text behind a generated one still counts.
+	IgnorePattern []string `json:"ignorePattern"`
+}
+
+// generatedBlock is a pattern for exactly the block text, with the line ends of either platform. jscpd reads it as a Rust regular expression,
+// in which the characters that QuoteMeta escapes may be escaped as well.
+func generatedBlock(text string) string {
+	return strings.ReplaceAll(regexp.QuoteMeta(text), "\n", `\r?\n`)
 }
 
 type rawJscpdReport struct {
@@ -292,6 +302,9 @@ func writeJscpdConfig(path, outputDir string) error {
 		Reporters: []string{"json"},
 		Output:    outputDir,
 		Absolute:  true,
+		// Adoption writes this step into every job of a hosted gate, and the repository cannot fold the copies: each job has to stop on
+		// a draft by itself. A copy with one changed character is the repository's text and is reported.
+		IgnorePattern: []string{generatedBlock(ghworkflow.HostedGateDraftStep)},
 	}
 	data, err := json.Marshal(cfg)
 	if err != nil {
