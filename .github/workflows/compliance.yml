@@ -99,12 +99,26 @@ jobs:
 
       # The licence check runs from the image the emitted REUSE gate runs, read from the one place
       # that pins it, by the emitted gate's own script (internal/adopt,
-      # TestComplianceRunsTheEmittedReuseGate).
+      # TestComplianceRunsTheEmittedReuseGate). A pull request runs this step of the merge on the
+      # files of its head, so a branch from before the pin has none and takes that of the default
+      # branch.
       - name: REUSE Compliance Check
         shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          digest=$(sed -n 's/^[[:space:]]*ReuseImageDigest[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' \
-            internal/supplychain/reuse_lint.go)
+          pin=internal/supplychain/reuse_lint.go
+          pinned() {
+            sed -n 's/^[[:space:]]*ReuseImageDigest[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p'
+          }
+          digest=$(pinned < "$pin")
+          if [ -z "$digest" ]; then
+            echo "::notice title=REUSE image of $DEFAULT_BRANCH::$pin of this checkout names no digest."
+            if ! digest=$(git show "refs/remotes/origin/$DEFAULT_BRANCH:$pin" | pinned); then
+              echo "::error title=REUSE image unknown::no ReuseImageDigest: $pin of $DEFAULT_BRANCH cannot be read."
+              exit 1
+            fi
+          fi
           REUSE_IMAGE="docker.io/fsfe/reuse@${digest:?no ReuseImageDigest in reuse_lint.go}"
           for attempt in 1 2 3; do
             docker pull --quiet "$REUSE_IMAGE" && break
