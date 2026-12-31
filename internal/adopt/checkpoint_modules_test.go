@@ -238,7 +238,7 @@ const scriptLineCeiling = 499
 // The number may only fall; an entry whose script fits is refused.
 var scriptsOverCeiling = map[string]int{
 	// Split by the block_evasion slice of engine-codacy-split-sequence-20261222.
-	evasionHookFile: 1552,
+	evasionHookFile: 1371,
 }
 
 // pythonCodeLines counts the lines of a Python text that are neither blank nor a comment alone.

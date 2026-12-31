@@ -35,7 +35,8 @@ whose language jobs follow the languages it detects, and it keeps any root
 configuration that is not one of its own renderings, `--force` included: one that
 extends this policy through `extends` or `remotes`, and every other one. Beside a
 configuration extending this policy it refreshes neither the vendored scripts nor
-`.config/agent/hooks/block_evasion.py`. See
+`.config/agent/hooks/block_evasion.py` and the `shell_words.py` it loads; take both from one
+commit. See
 [the lefthook.yml adoption writes](../../docs/guides/git-hooks.md#the-lefthookyml-adoption-writes).
 
 Verified against pinned Lefthook 2.1.14 with real Git and custom agent-job

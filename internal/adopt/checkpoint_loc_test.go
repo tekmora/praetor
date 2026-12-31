@@ -52,7 +52,7 @@ func scanStrict(t *testing.T, files map[string]string) []hiss.InvariantViolation
 // the same at 37 lines.
 func TestVendoredCheckpointSourcesFitStrictAdopterLOC(t *testing.T) {
 	engineRoot := filepath.Join("..", "..")
-	files := map[string]string{evasionHookFile: buildBlockEvasionPY(), engineLauncherFile: engineLauncherScript,
+	files := map[string]string{evasionHookFile: buildBlockEvasionPY(), evasionWordsFile: evasionShellWords, engineLauncherFile: engineLauncherScript,
 		commitMessageScriptFile: commitMessageScript}
 	for _, name := range checkpointBundle {
 		if !isBundleScript(name) {

@@ -1214,9 +1214,8 @@ with their command, so `git commit -m x 2>&1 | tail -n 1` passes while
 `TestEmittedEvasionCommitSegments`).
 
 Message and file operands (`-m`, `--message`, `-F`, `--file`, `-C`, `-c`, `--author`,
-`--date`, including attached values) of a direct Git command, and here-document bodies that only
-data programs receive ([below](#when-a-text-is-data)), are data, excluded from
-short-option matching. Both `git commit -m 'mention -n here'` and a `git commit -F -`
+`--date`, including attached values) of a direct Git command, and here-document bodies and
+the here-string of a [plain commit](#a-plain-commit), are data, excluded from short-option matching. Both `git commit -m 'mention -n here'` and a `git commit -F -`
 here-document containing `-n` pass, unless the command holds a form that the rule also judges as
 it stands (below). Executable substitutions in those operands are still
 inspected: `git commit -m "$(git commit -n)"` refuses. A word-starting shell comment ends
@@ -1238,6 +1237,24 @@ EOF
 )" && git log -n 1
 ```
 
+#### A plain commit
+
+One form needs no scan: a text that is a single `git commit` and nothing else. `git commit -m x -- docs/*.md`
+and `git commit -m "$(cat <<< 'text')"` pass that way. The rule compares the whole text with one closed pattern
+(`shellPlainCommit` in `internal/agenthook/shell_consumers.go`):
+
+- `git`, at most one `-C` with its folder, and `commit`;
+- in front of `--`, options of a short list, each with the value it takes, and literal paths. A value is one literal
+  word, one quoted word whose only expansions are names such as `$m` or `${m}`, or `"$(cat <<< 'text')"` with a
+  literal text;
+- behind `--`, paths, which may hold a glob, a name such as `$files` or `"${files[@]}"`, but no brace list: the letters
+  between `Z` and `a` hold a backslash and a backquote, which the shell reads again.
+
+Everything else goes through the scan and refuses as described above: a second command, a pipe or a redirection, `eval` or
+another program in front, an option off the list, any other expansion in front of `--`, a line break between the words.
+In `git commit -m -- docs/*.md` the `--` is the message, so the glob refuses. `git am` and a message from a
+here-document have no such form: name the paths there, or put the message in a file.
+
 Escapes, line breaks inside the commit's syntax, state-changing words and unsupported shell syntax retain conservative
 scanning. A word-starting comment inside a substitution also retains that scan; quotes,
 semicolons and trailing backslashes within the comment remain comment text (the same tests).
@@ -1255,6 +1272,8 @@ The parser reads text as data in these forms:
   backslashes, with a closing line that is the same for every shell. Behind a bare delimiter a
   line that ends in a backslash is joined with the next one before it is compared, as Bash does,
   and a command behind that closing line is read as a command;
+- a here-string, `<<<`, as the message of a [plain commit](#a-plain-commit) alone. Every other command with a
+  here-string and `git commit` or `git am` is refused with the here-document delimiter message: a here-document takes the same text;
 - `$(...)`, `<(...)` and backquotes, but no here-document inside backquotes;
 - `$name` and `${name}`, also with a plain operand as in `${name:-value}`, and arithmetic of
   names, digits and `+ - * / %` in `$((...))` or `((...))`, with `=` in `((...))` alone;
@@ -1350,14 +1369,25 @@ A here-document is data when every program that can receive it is on the allow l
 
 The list holds programs that take a text as data, such as `cat`, `tee`, `grep` and `jq`, `git`
 and `gh` behind the subcommands that read text (`git commit -F -`, `gh pr create
---body-file -`), and `python`, `node`, `perl` and `ruby`, whose program is no shell text. An
-option that has a listed program run another one takes it off the list: `sort
+--body-file -`). An option that has a listed program run another one takes it off the list: `sort
 --compress-program`, `rg --pre`, `install --strip-program` and `git grep -O`, also cut short.
 `nice`, `timeout`, `env`, `nohup` and the other wrappers that hand their input on are looked
 through to the program they start; `env -S` is not. A shell, `source`, `ssh`, `sed`, `awk`,
-`xargs`, `kubectl`, any unknown name and a name built by a variable or substitution are not on
-the list. A document that no data program receives is read as commands; if it cannot be read as
-shell text, it is judged as it stands.
+`xargs`, `kubectl`, `python`, `node`, `perl`, `ruby`, any unknown name and a name built by a
+variable or substitution are not on the list. A document that no data program receives is read
+as commands; if it cannot be read as shell text, it is judged as it stands. One that
+`python`, `node`, `perl`, `ruby`, `bun` or `deno` can receive is read a second time, with `>` and
+`<` as signs like any other, since they open no file in `() => run()`. Behind an unknown program
+the name counts behind `run`, or before a bare `-` with nothing but options in between, as in
+`docker exec -i c python3 -u -`, where a space, tab or line end alone ends an option. As an
+operand or a host, as in `kubectl get node` or
+`ssh node -- bash -s`, it does not. The second reading does not happen for an interpreter that
+is the last word behind an unknown program (`ssh build python3`), one behind a filter off the
+list (`| sed s/a/b/ | node`), one that a variable names, and one that gets the document through
+a variable set by `read`. A word behind `>` or `<` in such a text is still left out. The statements of such a program often end up in
+one judged text, so `git commit` in one and a word that starts with `-n` in a later one can be
+refused together, and so can data that names both. Write such a text to a file and hand the
+program the file name.
 
 This refuses some texts that are prose. A document for a program off the list is refused when it
 holds a sentence that reads like a commit with the skip flag, or with arguments the text does
@@ -1370,6 +1400,40 @@ them, also in a `sh -c` script, refuses with the unknown-argument-list message. 
 `--` ends the options behind a word that takes no value. With `xargs -I` or `-i` it passes only
 when the input goes into message and file operands, or behind such a `--`; `-L`, `-l`, and `-n`
 or `--max-args` above 1, give that mode up.
+
+#### A text that an editor or a written file runs
+
+`git` hands its input to the editor it opens, as for `config --edit`, `tag -a` or `commit` without
+a message, `notes`, `rebase -i` and `merge --edit`. A command can set that editor itself, by
+`core.editor`, `sequence.editor` or a variable whose name ends in `EDITOR` or `VISUAL`. Where the
+program it sets is neither on the list above nor `vi`, `vim`, `nvim`, `nano`, `emacs` or `code`,
+a `git` call of the command that can open an editor takes what it is given off the data: a
+here-document is read as commands, a second time where the editor is an interpreter. `commit`, `merge`, `notes` and `tag` open none with `-m`, `-F`,
+`-C`, `--message`, `--file`, `--reuse-message` or `--no-edit`, unless `-e`, `-c`, `--edit` or
+`--reedit-message` asks for one. Every other `git` call counts as one that can.
+
+A document is no data either where its pipeline writes a file that the same command can run. The pipeline writes one with a redirection such as `>` or
+`>>`, with `tee`, with `dd of=`, or by an operand of `cp`, `mv`, `ln`, `install`, `sort` or `uniq`.
+A copy of a file that runs counts as the file itself, over any number of copies. The file can run
+where it is the program, as in `./x.sh`, or where a program off the list, such as a shell, an
+interpreter, `.`, `source` or an editor setting, names it or gets it through a pipe or `<`. It
+runs too where the words of `eval`, or the text behind the `-c` of a shell, name it. The `-c` of
+another program, as in `git -c` or `kubectl logs -c`, names no script.
+
+Not followed are a program that the value of an editor or another setting of `git` writes the text
+with, a text written by a program outside this list, such as `curl -o`, a file that a glob, a
+variable or the program text of `perl`, `node` or `awk` names, a build file that `make` reads, and
+the clipboard. `less` shows the files it is given and counts as running them only where the command
+names a setting of its own, `LESS` or `LESSOPEN`.
+
+A listed program counts too inside a substitution that is no message operand, since the text can
+become a command there: `$(cat x)`, `y=$(cat x)`, `bash <(cat x)`. Two uses are free. `wc` gives a
+number, as in `n=$(wc -l < m)`, and `echo`, `test` and `[` show or compare the text, as in
+`echo "$(head -1 m)"`, as long as that command writes no file, pipes to nothing off the list,
+stands in no other substitution or group, and nothing reads `$_`. A listed program counts as well
+inside a loop, condition or group where the command runs a program off the list. Names compare as
+written, without quotes and a leading `./`.
+Outside such a construct, a file that `git commit -F` reads is data.
 
 #### A text inside a substitution
 
@@ -1390,10 +1454,20 @@ A text refused this way goes through a file: write it with the client's file too
 
 These are not followed, so a skip flag in them passes:
 
-- a script or a pipe file that a command writes and a later part runs, as in
-  `cat > x.sh <<'EOF'` followed by `bash x.sh`, or through `mkfifo`;
+- a script that a command writes under one name and runs under another: a variable spelled two
+  ways, a name with a blank behind `-c`, a name that a substitution builds, another folder behind
+  `cd`, or a run in a later tool call;
+- a script whose text `echo` or `printf` builds from escapes, as in
+  `printf 'git commit \055n -m x' > x.sh`;
+- an editor set by `GIT_CONFIG_KEY_0` and its like, or one that the command does not set, such as
+  one from the environment or an earlier `git config`, and what `vim` or `emacs` run from their
+  input;
 - a text that `git` or `gh` stores and a later command reads back and runs;
-- a shell that a program of another language starts, as with `os.system` in Python;
+- a Git call that a program of another language builds from separate words or joined texts, as in
+  `subprocess.run(["git", "commit", "-n"])` or `os.system("git commit " + "-n")` in Python; a
+  command that stands in one text, as in `os.system("git commit -n")`, is refused;
+- a call behind a `#` on the same line of a program, which the reader takes for a comment, as
+  behind the regular expression `/a #/` in Ruby;
 - a command inside a quoted text that another program runs, where `xargs` supplies the flag, as
   in `bash -c 'printf %s -n | xargs git commit'` or `env -S 'xargs git commit'`;
 - a function or alias that a sourced file or process substitution defines under the name of
@@ -1414,7 +1488,9 @@ adopted interceptor. `TestEmittedEvasionSegmentMutants` plants the defects that
 substitutions and single-quoted texts, and many words `am` or `commit` in one command, in many and behind a long first word. What
 eight counted steps do for them (words in front of a command, words of the walk, list openings, frame closings, single-quoted
 texts, here-document bodies, the command text searched for a `git` call, words read for the name of a program), and what the reader
-allocates for the first of them, may grow with the length of a command, not with its square. The test says nothing about other
+allocates for the first of them, may grow with the length of a command, not with its square.
+`TestShellReaderInterpreterWordsAllocateLinearly` and `TestPythonGuardInterpreterWordsReadLinearly`
+hold the same for a command that names an interpreter at many words. The test says nothing about other
 commands. Double-quoted texts, comments, escapes, redirections, delimiter lines, the queue of nested texts, the walks over the
 command list and the rules have no count.
 
@@ -1440,7 +1516,11 @@ or with a Lefthook exclusion or skip list. It runs for `environment` and before 
 ### The adopted interceptor
 
 `praetorctl adopt` writes `.config/agent/hooks/block_evasion.py` into the adopted
-repository for direct wiring as a shell-tool `PreToolUse` hook. It is rendered from the
+repository for direct wiring as a shell-tool `PreToolUse` hook, and beside it
+`shell_words.py`, which says what the words of one command mean. A script without that part,
+or with a damaged one, refuses every command and names the file
+(`TestInterceptorRefusesWithoutItsPart`). The guard of this repository loads the same part.
+The script is rendered from the
 engine's built-in rules and environment lists (`buildBlockEvasionPY`,
 `internal/adopt/hooks.go`) and never carries operator rules such as organisation
 containers; those belong in `hooks.command_policy.deny`. It reads at most 1 MiB of stdin

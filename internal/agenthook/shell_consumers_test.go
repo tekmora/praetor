@@ -6,6 +6,7 @@ package agenthook
 
 import (
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -61,10 +62,12 @@ func TestParityShellInputForms(t *testing.T) {
 }
 
 // shellInputListProgram prints the lists and patterns of the guard at argv[1], under the names of shellInputLists.
-const shellInputListProgram = `import json, runpy, sys
+const shellInputListProgram = `import json, os, runpy, sys
 guard = runpy.run_path(sys.argv[1])
+guard = {**runpy.run_path(os.path.join(os.path.dirname(sys.argv[1]), "shell_words.py")), **guard}
 names = ("DATA_PROGRAMS", "GLOBAL_VALUE_OPTIONS", "OPENERS", "CLOSERS", "REDIRECTORS",
-         "READERS", "APPENDERS", "LISTED", "PREFIX_WORDS", "POSITIONAL_WRAPPERS", "TEXT_PROGRAMS")
+         "READERS", "APPENDERS", "LISTED", "PREFIX_WORDS", "POSITIONAL_WRAPPERS", "TEXT_PROGRAMS", "PLAIN_EDITORS",
+         "SCRIPT_PROGRAMS")
 lists = {name: sorted(guard[name]) for name in names}
 lists["WRAPPERS"] = sorted(guard["WRAPPERS"])
 for name, values in guard["WRAPPERS"].items():
@@ -73,9 +76,10 @@ for name, values in guard["DATA_SUBCOMMANDS"].items():
     lists["subcommands of " + name] = sorted(values)
 for name, pattern in guard["RUNNING_OPTIONS"].items():
     lists["running options of " + name] = [pattern.pattern]
-for name in ("SHELL_TOKEN", "ARITHMETIC", "CONDITION", "REDEFINES_GIT", "INTERPRETER", "ASSIGNMENT",
+for name in ("SHELL_TOKEN", "ARITHMETIC", "CONDITION", "REDEFINES_GIT", "INTERPRETER", "STDIN_OPTION", "ASSIGNMENT",
              "LAST_ARGUMENT", "DEFINES", "XARGS_REPLACE", "XARGS_APPEND", "SCRIPT_OPTION", "TAKES_VALUE",
-             "MESSAGE_OPTION", "FILE_OPTION", "ESCAPED", "NO_VALUE", "XARGS_TAKES"):
+             "MESSAGE_OPTION", "FILE_OPTION", "ESCAPED", "NO_VALUE", "XARGS_TAKES", "EDITOR_SET", "MESSAGE_GIVEN",
+             "EDITOR_ASKED", "EDITOR_SETTING", "SCRIPT_NAME", "PLAIN_COMMIT"):
     lists[name] = [guard[name].pattern]
 lists["WAY_OUT"] = [guard["WAY_OUT"]]
 json.dump(lists, sys.stdout)
@@ -99,10 +103,14 @@ func shellInputPatterns() map[string][]string {
 		"LAST_ARGUMENT": {shellLastArgument.String()}, "DEFINES": {shellDefines.String()},
 		"CONDITION": unanchored(shellConditionSpan, false), "ASSIGNMENT": unanchored(assignmentWord, false),
 		"XARGS_REPLACE": unanchored(shellXargsReplace, false), "INTERPRETER": unanchored(shellInterpreterPattern, true),
+		"STDIN_OPTION": unanchored(shellStdinOption, true), "EDITOR_SET": {strings.TrimSuffix(strings.TrimPrefix(shellEditorSet.String(), "^"), "$")},
+		"EDITOR_SETTING": {strings.TrimSuffix(strings.TrimPrefix(shellEditorSetting.String(), "^"), "$")}, "SCRIPT_NAME": {shellScriptName.String()},
+		"MESSAGE_GIVEN": unanchored(shellMessageGiven, true), "EDITOR_ASKED": unanchored(shellEditorAsked, true),
 		"XARGS_APPEND": unanchored(shellXargsAppend, true), "SCRIPT_OPTION": unanchored(shellScriptOption, true),
 		"TAKES_VALUE": unanchored(shellTakesValue, true), "MESSAGE_OPTION": unanchored(shellMessageOption, true),
 		"FILE_OPTION": unanchored(shellFileOption, true), "ESCAPED": {shellEscaped.String()},
 		"NO_VALUE": unanchored(shellNoValue, true), "XARGS_TAKES": unanchored(shellXargsTakes, true), "WAY_OUT": {skipFlagWayOut},
+		"PLAIN_COMMIT": {strings.TrimSuffix(strings.TrimPrefix(shellPlainCommit.String(), "^"), "$")},
 	}
 }
 
@@ -114,7 +122,8 @@ func shellInputLists() map[string][]string {
 		"DATA_PROGRAMS": shellDataPrograms, "GLOBAL_VALUE_OPTIONS": shellGlobalValueOptions, "OPENERS": shellOpeners,
 		"CLOSERS": shellClosers, "REDIRECTORS": shellRedirectors, "LISTED": shellListed, "READERS": shellReaders,
 		"APPENDERS": shellAppenders, "TEXT_PROGRAMS": shellTextPrograms, "WRAPPERS": shellInputWrappers,
-		"PREFIX_WORDS": append(slices.Clone(admissionPrelude), "{", "time", "-p"),
+		"PREFIX_WORDS": append(slices.Clone(admissionPrelude), "{", "time", "-p"), "PLAIN_EDITORS": shellPlainEditors,
+		"SCRIPT_PROGRAMS": shellScriptPrograms,
 	} {
 		lists[name] = sorted(values)
 	}
@@ -164,13 +173,15 @@ func shellInputRandomCommand(random *rand.Rand) string {
 		"cat", "bash", "sh -s", "tee f", "git commit -F -", "python3 -", "nice -n 5 cat", "timeout 5 bash", "env X=1 python3",
 		"xargs", "grep x", "read v", "mytool", "exec", "source /dev/stdin", "gh pr create -F -", "git -C d rebase", "$SHELL",
 		"xargs git commit -m x", "cat t () ", "[[ -n a ]]", "env -iu v cat", "eval \"$x\"", "set -- a", "cat <<e\ne\\\nx\ne\n",
+		"GIT_EDITOR=sh git commit", "git -c core.editor=python3 tag -a v", "tee r.sh", "cat > r.sh", "bash r.sh", "./r.sh", ". r.sh",
+		"git commit -F r.sh", "git commit -m x -- docs/*", "git commit -F - -- $f", "git commit \"-m\" -- $f", "cat <<< x", "bash <<< x",
 	}
 	joins := []string{" | ", "; ", " && ", "\n", " |\n", " |& ", " \\\n| ", " && \\\n", "\\\n"}
 	frames := []string{
 		"%s", "%s", "( %s )", "{ %s; }", "for i in 1; do %s; done", "x=$(%s)", "bash -c \"$(%s)\"", "git commit -m \"$(%s)\"",
 		"cat <(%s)", "f() { %s; }", "if true; then %s; fi", "echo \"`%s`\"", "case a in a) %s;; esac",
 	}
-	document := " <<'EOF'\n" + heredocFlagged + "\nEOF\n"
+	document := pick([]string{" <<'EOF'\n" + heredocFlagged + "\nEOF\n", " <<'EOF'\n" + heredocFlagged + "\nEOF\n", " <<< '" + heredocFlagged + "'\n"})
 	first := pick(programs) + document
 	if random.IntN(2) == 0 {
 		first = pick(programs) + pick(joins) + first
@@ -257,6 +268,35 @@ var shellWorkShapes = []shellWorkShape{
 	{"long first word, commit", 6, func(words int) string {
 		return shellGitCall(strings.Repeat("p", 8*words) + strings.Repeat(" commit", words))
 	}},
+	{"copies in order", 6, func(words int) string { return shellCopies(words, func(i int) (int, int) { return i, i + 1 }) }},
+	{"copies against the order", 6, func(words int) string { return shellCopies(words, func(i int) (int, int) { return i + 1, i }) }},
+	{"copies to many names", 6, func(words int) string {
+		return shellGitCall("cat <<'E'\nx\nE\necho x | tee" + strings.Repeat(" f0 am", words) + "; sh f0")
+	}},
+	{"many scripts", 6, func(words int) string {
+		return shellGitCall("echo x > f; " + strings.Repeat("eval a; sh -c b; ", words))
+	}},
+}
+
+// shellCopies is a chain of copies whose first and last names run; pair gives the numbers of the names of each copy.
+func shellCopies(words int, pair func(int) (int, int)) string {
+	var text strings.Builder
+	for i := range words {
+		from, to := pair(i)
+		fmt.Fprintf(&text, "cp f%d f%d; ", from, to)
+	}
+	return shellGitCall(fmt.Sprintf("cat <<'E'\nx\nE\n%ssh f0; sh f%d", text.String(), words))
+}
+
+// shellStepOf names the counted step that a shape of shellWorkShapes is there for, beside the ones that every shape counts.
+func shellStepOf(shape string) []string {
+	switch {
+	case strings.HasPrefix(shape, "copies"):
+		return []string{"copy"}
+	case strings.HasSuffix(shape, "scripts"):
+		return []string{"script"}
+	}
+	return nil
 }
 
 // shellWork judges a command that the built-in policy allows. It returns what each counted step of the reader read
@@ -286,7 +326,8 @@ func shellWork(t *testing.T, builtin *Policy, command string) (map[string]int, u
 //
 // Counted are the words asked in front of a command and the closings of a frame, each as one, and the bytes of the opening signs of
 // groups and substitutions in the command list, of the words of the walk, of single-quoted texts, of here-document bodies, of the
-// command text searched for a git call ("commit") and of the words read for the name of a program ("program"). Commands of other
+// command text searched for a git call ("commit"), of the words read for the name of a program ("program") and of those that eval or
+// a shell behind -c runs ("script"), and the names that a copy is made from ("copy"). Commands of other
 // shapes are not judged. Comments, escapes and double-quoted texts, redirections and delimiter lines, the queue of nested texts,
 // the walks that sum up the command list and the rules themselves have no count; a read added there that allocates nothing is not
 // seen.
@@ -295,7 +336,7 @@ func TestShellReaderWorkBound(t *testing.T) {
 	builtin := policy(t)
 	builtin.CommandIn(testsupport.DeadlineContext(t), shellWorkCommand(words), "") // what a first run sets up is not measured
 	for i, shape := range shellWorkShapes {
-		counted, least := []string{"commit", "program"}, 1
+		counted, least := append([]string{"commit", "program"}, shellStepOf(shape.name)...), 1
 		if i == 0 {
 			counted, least = []string{"front", "word", "list", "close", "quote", "document", "commit", "program"}, words/8
 		}
@@ -328,11 +369,84 @@ func checkShellCounted(t *testing.T, name string, counted []string, least int, r
 // checkShellGrowth reports each step whose count grew past the most of shape from words to four times words.
 func checkShellGrowth(t *testing.T, shape shellWorkShape, words int, short, long map[string]int) {
 	t.Helper()
-	for _, step := range []string{"front", "word", "list", "close", "quote", "document", "commit", "program"} {
+	for _, step := range []string{"front", "word", "list", "close", "quote", "document", "commit", "program", "copy", "script"} {
 		t.Logf("%s: %s: %d read at %d words, %d at %d", shape.name, step, short[step], words, long[step], 4*words)
 		if long[step] > shape.most*short[step] {
 			t.Errorf("%s: %s: read grew from %d to %d for four times the command: the step reads again", shape.name, step,
 				short[step], long[step])
 		}
+	}
+}
+
+// TestParityLongSkipFlagInProgramText keeps the last of the 12 replayed commands of engine-hook-interpreter-heredoc-20261229: the long
+// skip flag in the text of a program is refused, in the Go policy and in the Python guard.
+func TestParityLongSkipFlagInProgramText(t *testing.T) {
+	command := "python3 - <<'EOF'\nimport os\nos.system('git commit --no-" + "verify -m x')\nEOF"
+	payload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": command}})
+	python := runGuardScript(t, testsupport.PythonInterpreter(t), pythonGuard, payload, nil, guardEnvironment())
+	if verdict := policy(t).Command(command); verdict.Outcome == Allow || python.exit == 0 {
+		t.Fatalf("Go outcome %v, Python rc=%d, want refusal from both", verdict.Outcome, python.exit)
+	}
+}
+
+// shellManyInterpreters is a here-document beside a command that names an interpreter at every word.
+func shellManyInterpreters(words int) string {
+	return "git commit -m x\ncat <<'E'\nx\nE\nmytool " + strings.Repeat("python3 ", words)
+}
+
+// TestShellReaderInterpreterWordsAllocateLinearly holds what the reader builds for a command that names an interpreter at many
+// words to growth with its length. Joining the words behind each name once cost sixteen times at four times the words.
+func TestShellReaderInterpreterWordsAllocateLinearly(t *testing.T) {
+	const words = 1000
+	builtin := policy(t)
+	builtin.CommandIn(testsupport.DeadlineContext(t), shellManyInterpreters(words), "") // what a first run sets up is not measured
+	_, short := shellWork(t, builtin, shellManyInterpreters(words))
+	_, long := shellWork(t, builtin, shellManyInterpreters(4*words))
+	t.Logf("allocated %d bytes at %d words, %d at %d", short, words, long, 4*words)
+	if long > 8*short {
+		t.Errorf("allocations grew from %d to %d bytes for four times the words: the words behind a name are read again", short, long)
+	}
+}
+
+// pythonInterpretsCost prints how many characters interprets of the guard at argv[1] hands to the guard's patterns, for 1,000 and
+// for 4,000 words that name an interpreter. A count, so a slow machine does not change it.
+const pythonInterpretsCost = `import re, runpy, sys
+guard = runpy.run_path(sys.argv[1])
+names = guard["interprets"].__globals__
+read = [0]
+
+class Counted:
+    def __init__(self, compiled):
+        self.compiled = compiled
+
+    def __getattr__(self, method):
+        def counted(text, *rest):
+            read[0] += len(text)
+            return getattr(self.compiled, method)(text, *rest)
+        return counted
+
+for name, value in list(names.items()):
+    if isinstance(value, re.Pattern):
+        names[name] = Counted(value)
+for words in (1000, 4000):
+    read[0] = 0
+    guard["interprets"](["mytool"] + ["python3"] * words)
+    print(read[0])
+`
+
+// TestPythonGuardInterpreterWordsReadLinearly holds the Python guard to the bound of
+// TestShellReaderInterpreterWordsAllocateLinearly: its patterns read each word a fixed number of times.
+func TestPythonGuardInterpreterWordsReadLinearly(t *testing.T) {
+	result, err := util.RunCommandBytes(testsupport.DeadlineContext(t), "", testsupport.PythonInterpreter(t), 1<<16,
+		"-B", "-c", pythonInterpretsCost, pythonGuard)
+	if err != nil {
+		t.Fatalf("python guard: %v: %s", err, result.Stderr)
+	}
+	var short, long int
+	if _, err := fmt.Sscan(string(result.Stdout), &short, &long); err != nil {
+		t.Fatalf("read %q: %v", result.Stdout, err)
+	}
+	if short == 0 || long > 8*short {
+		t.Errorf("patterns read %d characters for 1,000 words and %d for 4,000: the words behind a name are read again", short, long)
 	}
 }

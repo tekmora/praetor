@@ -10,13 +10,13 @@ Adoption copies the checkpoint evaluator and its shared module into an adopted r
 (internal/adopt/checkpoint.go). .config/lefthook/praetor.yml is the vendorable canonical
 policy: adoption does not write it, but an adopter can vendor it with those scripts and
 extend it from their own lefthook.yml (.config/lefthook/README.md), a setup
-internal/adopt/lefthook_identity.go recognises. Adoption also renders two hook files from
-templates in internal/adopt/hooks.go: the root lefthook.yml and
-.config/agent/hooks/block_evasion.py. Their renderings are committed under
+internal/adopt/lefthook_identity.go recognises. Adoption also renders hook files from
+templates in internal/adopt: the root lefthook.yml, .config/agent/hooks/block_evasion.py and
+shell_words.py beside it, and two shell scripts. Their renderings are committed under
 internal/adopt/testdata/emitted at the paths adoption writes them, and
 TestEmittedHookFixturesMatchTheRendering keeps those fixtures equal to what adoption writes.
 A repository whose own hooks run black, flake8 or yamllint over its whole tree used to fail
-on all five files (BUG-782). The paths are read from the Go constants, so a moved file is
+on these files (BUG-782). The paths are read from the Go constants, so a moved file is
 followed without editing this list.
 
 The managed asset registry (internal/managedasset) is the second set: every locked file a
@@ -186,6 +186,7 @@ EMITTED_CONSTANTS = (
     ("internal/adopt/lefthook_identity.go", "canonicalLefthookPolicy", ""),
     ("internal/adopt/hooks.go", "lefthookFile", RENDERED),
     ("internal/adopt/hooks.go", "evasionHookFile", RENDERED),
+    ("internal/adopt/evasion_words.go", "evasionWordsFile", RENDERED),
     ("internal/adopt/engine_launcher.go", "engineLauncherFile", RENDERED),
     ("internal/adopt/commit_message_script.go", "commitMessageScriptFile", RENDERED),
 )
@@ -623,9 +624,17 @@ class EmittedSourcesTest(LintCase):
         self.assertLintPasses("ruff-plr", self.hooks((".py",)))
 
     def test_ruff_accepts_hook_pairs_and_imports(self):
-        files = self.hooks(("block_evasion.py", "checkpoint_publication.py"))
-        self.assertEqual(len(files), 2)
+        files = self.hooks(("block_evasion.py", "shell_words.py", "checkpoint_publication.py"))
+        self.assertEqual(len(files), 3)
         self.assertLintPasses("ruff-pairs-imports", files)
+
+    def test_every_rendered_script_is_linted(self):
+        """Negative (review of 08a2f7b40): shell_words.py was rendered and in no list here, so no linter read
+        it. A rendered Python or shell script that EMITTED_CONSTANTS does not name fails."""
+        rendered = ROOT / RENDERED
+        found = {path.relative_to(rendered).as_posix() for path in rendered.rglob("*") if path.suffix in (".py", ".sh")}
+        self.assertGreater(len(found), 3)
+        self.assertEqual(found - set(self.hooks((".py", ".sh"))), set())
 
     def checkpoint_scripts(self):
         return {path: text for path, text in self.hooks((".py",)).items()
@@ -642,12 +651,12 @@ class EmittedSourcesTest(LintCase):
         self.assertCheckpointStartPolicy(self.checkpoint_scripts())
 
     def test_ruff_ruf100_accepts_checkpoint_common(self):
-        """Positive: the checkpoint scripts and block_evasion.py pass ruff RUF100 when S is not
-        selected. checkpoint_landed.py keeps a lone BLE001 noqa outside this slice."""
+        """Positive: the checkpoint scripts, block_evasion.py and shell_words.py pass ruff RUF100 when S
+        is not selected. checkpoint_landed.py keeps a lone BLE001 noqa outside this slice."""
         files = {path: text for path, text in self.hooks((".py",)).items()
                  if path != CHECKPOINT_SCRIPTS + "checkpoint_landed.py"}
         self.assertEqual(sorted(files), sorted(
-            {".config/agent/hooks/block_evasion.py", *checkpoint_paths()}
+            {".config/agent/hooks/block_evasion.py", ".config/agent/hooks/shell_words.py", *checkpoint_paths()}
             - {CHECKPOINT_SCRIPTS + "checkpoint_landed.py"}))
         self.assertLintPasses("ruff-ruf100", files)
 

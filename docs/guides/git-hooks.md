@@ -182,10 +182,10 @@ held to ruff S603 and S607 as well (all but `checkpoint_landed.py` also to `RUF1
 configuration, as an adopter's rules read them, and to one program start with one Semgrep
 suppression on it ([below](#the-hook-scripts-themselves-run-on-windows)).
 
-The gate also lints the two hook files adoption renders from templates in
-`internal/adopt/hooks.go`, the root `lefthook.yml` (`buildLefthookYAMLFor`) and
-`.config/agent/hooks/block_evasion.py` (`blockEvasionTemplate`), and the two shell scripts it writes,
-`.config/lefthook/engine.sh` and `.lefthook/commit-msg/praetor-message.sh`. Their renderings are
+The gate also lints the hook files adoption renders from templates in `internal/adopt`: the
+root `lefthook.yml` (`buildLefthookYAMLFor`), `.config/agent/hooks/block_evasion.py`
+(`blockEvasionTemplate`) and `shell_words.py` beside it (`evasionShellWords`), and the two shell scripts it
+writes, `.config/lefthook/engine.sh` and `.lefthook/commit-msg/praetor-message.sh`. Their renderings are
 committed under `internal/adopt/testdata/emitted`, at the paths adoption writes them, and
 `TestEmittedHookFixturesMatchTheRendering` fails when a fixture differs from the rendering.
 After a template change, regenerate them with
@@ -491,7 +491,7 @@ them. An adopter's Codacy reports a file of 500 lines of code or more, and an ad
 change a file Praetor writes, so every Python script of the checkpoint bundle stays below that
 number (`TestRenderedPythonScriptsFitTheCeiling` in `internal/adopt/checkpoint_modules_test.go`).
 Adoption also writes `block_evasion.py`, which is still longer; the same test names it as the
-one exception.
+one exception, with the most lines it may hold. `shell_words.py` is the first part split from it.
 
 A repository that keeps an older `checkpoint.py` and `common.py` needs none of these modules.
 Adoption activates its Git hooks when every file the kept scripts import is there
@@ -1167,6 +1167,7 @@ in its own line endings. An edited one is kept, `--force` included, with a warni
 | File | Unedited earlier text | Edited copy | Tests (`internal/adopt`) |
 | --- | --- | --- | --- |
 | `.config/agent/hooks/block_evasion.py` | refreshed to the current rendering (`priorEvasionHookDigests`, `testdata/evasion`) | kept | `TestAdopt_Positive_PriorEvasionHookRefreshedOnPlainRun`, `TestAdopt_Negative_EditedEvasionHookKeptUnderForce` |
+| `.config/agent/hooks/shell_words.py` | refreshed to the current text (`priorEvasionWordsDigests`), before the script that loads it | kept | `TestAdoptWritesThePartBesideTheInterceptor` |
 | `.config/lefthook/scripts/checkpoint.py` and `common.py`, the modules they import, and `.config/lefthook/python.sh` | refreshed to the `--lock-source-root` bundle (`priorCheckpointDigests`, `testdata/checkpoint`) | kept; the checkpoint lifecycle is unavailable and no other bundle file is written | `TestReconcileCheckpointBundle_Positive_PriorScriptRefreshedOnPlainRun`, `TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile`, `TestAdopt_Boundary_ForceKeepsDriftedCheckpointScriptLifecycleUnavailable` |
 | `.config/lefthook/engine.sh` ([the engine the hooks run](#the-engine-the-hooks-run)) | refreshed to the current text (`priorEngineLauncherDigests`) | kept | `TestAdopt_EngineLauncher_InstalledAndRefreshed`, `TestAdopt_EngineLauncher_EditedCopyKept`, `TestPriorEngineLauncherDigests_Boundary_CurrentTextRecorded`, `TestEngineMakefile_Positive_KeptCustomLefthookInstallsLauncherAndEngineMk`, `TestEngineMakefile_Boundary_KeptCustomLefthookKeepsEditedLauncherWithWarning` |
 | `.lefthook/commit-msg/praetor-message.sh` (the script of the `commit-msg` job, written executable) | refreshed to the current text (`priorCommitMessageScriptDigests`); a lost mode is set again | kept | `TestAdopt_CommitMessageScript_Installed`, `TestAdopt_CommitMessageScript_EarlierTextRefreshed`, `TestAdopt_CommitMessageScript_OwnScriptsKept`, `TestPriorCommitMessageScriptDigests_Boundary_CurrentTextRecorded` |

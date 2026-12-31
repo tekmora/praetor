@@ -85,7 +85,7 @@ func agentArtifacts(pinnedSkills []string) []string {
 // hookArtifacts are the hook configuration, the scripts and launchers it runs, and the policy
 // the checkpoint script reads.
 func hookArtifacts() []string {
-	return append([]string{lefthookFile, engineLauncherFile, commitMessageScriptFile, checkpointPolicy, evasionHookFile, engineMakefile},
+	return append([]string{lefthookFile, engineLauncherFile, commitMessageScriptFile, checkpointPolicy, evasionHookFile, evasionWordsFile, engineMakefile},
 		checkpointBundle...)
 }
 

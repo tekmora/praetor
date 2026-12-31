@@ -38,7 +38,7 @@ func emittedInterceptor(t *testing.T) (string, string) {
 	t.Helper()
 	python := testsupport.PythonInterpreter(t)
 	script := filepath.Join(t.TempDir(), "block_evasion.py")
-	mustWrite(t, script, buildBlockEvasionPY())
+	writeInterceptor(t, script, buildBlockEvasionPY())
 	return python, script
 }
 
@@ -512,15 +512,10 @@ func evasionSegmentMutants() []struct {
 // TestEmittedEvasionSegmentMutants proves both whole-command matching paths regress.
 func TestEmittedEvasionSegmentMutants(t *testing.T) {
 	python, fixed := emittedInterceptor(t)
-	for _, tc := range slices.Concat(evasionSegmentMutants(), evasionShellInputMutants(), evasionShellReviewMutants()) {
+	mutants := slices.Concat(evasionSegmentMutants(), evasionShellInputMutants(), evasionShellReviewMutants(), evasionBotPointMutants(), evasionTravelMutants())
+	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {
-			rendered := buildBlockEvasionPY()
-			mutant := strings.Replace(rendered, tc.before, tc.after, 1)
-			if mutant == rendered {
-				t.Fatal("mutation did not change the rendering")
-			}
-			script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-			mustWrite(t, script, mutant)
+			script := writeInterceptorMutant(t, tc.before, tc.after)
 			code := runInterceptor(t, python, script, nil, nil, tc.command)
 			fixedCode := runInterceptor(t, python, fixed, nil, nil, tc.command)
 			t.Logf("mutant hook rc=%d; fixed hook rc=%d", code, fixedCode)
@@ -544,7 +539,7 @@ func TestEmittedEvasionRefusalMutant(t *testing.T) {
 		t.Fatal("refusal mutation did not change the rendering")
 	}
 	script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-	mustWrite(t, script, mutant)
+	writeInterceptor(t, script, mutant)
 	const command = "git commit -n"
 	code, stderr := runInterceptorOutput(t, python, script, nil, nil, command)
 	fixedCode, fixedStderr := runInterceptorOutput(t, python, fixed, nil, nil, command)
@@ -560,17 +555,15 @@ func TestEmittedEvasionRefusalMutant(t *testing.T) {
 // TestEmittedEvasionQueueBoundMutant proves over-budget executable work fails closed.
 func TestEmittedEvasionQueueBoundMutant(t *testing.T) {
 	python, _ := emittedInterceptor(t)
-	const bound = "        if len(queue) > len(command) + 1:\n" +
-		"            raise ValueError(\n" +
-		"                f\"invalid shell command: executable span bound exceeded: {len(command) + 1}\"\n" +
-		"            )\n"
+	const bound = "        if len(queue) > bound:\n" +
+		"            raise ValueError(f\"{INVALID}executable span bound exceeded: {bound}\")\n"
 	rendered := strings.Replace(buildBlockEvasionPY(), "queue.extend(nested)",
 		"queue.extend([queue[0]] * (len(command) + 1))", 1)
 	mutant := strings.Replace(rendered, bound, "", 1)
 	if mutant == rendered {
 		t.Fatal("queue-bound mutation did not change the rendering")
 	}
-	const command = "git commit -m x"
+	const command = "git commit -m x; true"
 	for _, tc := range []struct {
 		name, source string
 		want         int
@@ -578,7 +571,7 @@ func TestEmittedEvasionQueueBoundMutant(t *testing.T) {
 		{"bounded", rendered, 2}, {"unbounded", mutant, 0},
 	} {
 		script := filepath.Join(t.TempDir(), tc.name+".py")
-		mustWrite(t, script, tc.source)
+		writeInterceptor(t, script, tc.source)
 		code, stderr := runInterceptorOutput(t, python, script, nil, nil, command)
 		if code != tc.want {
 			t.Errorf("%s rc=%d, want %d: %s", tc.name, code, tc.want, stderr)
@@ -774,7 +767,7 @@ const (
 func renderedModule(t *testing.T, python, text string) interceptorModule {
 	t.Helper()
 	script := filepath.Join(t.TempDir(), "block_evasion.py")
-	mustWrite(t, script, text)
+	writeInterceptor(t, script, text)
 	return loadInterceptorModule(t, python, script)
 }
 
@@ -1211,7 +1204,7 @@ func TestScanPassBudgetRefusesPlantedSuperlinearMatchers(t *testing.T) {
 		{"find rule before #829", `\bfind\b[^\n]*(?i:\.git[/\\]hooks)[^\n]*\s-(delete|exec|execdir|ok)\b`, "planted find lines"},
 	} {
 		script := filepath.Join(t.TempDir(), "planted_block_evasion.py")
-		mustWrite(t, script, plantedInterceptor(t, tc.pattern))
+		writeInterceptor(t, script, plantedInterceptor(t, tc.pattern))
 		shape := shapes[tc.shape]
 		costs := measureScanCosts(t, python, script, []string{shape.command}, 1)
 		findings := scanBudgetFindings([]scanShape{shape}, costs)
@@ -1219,7 +1212,7 @@ func TestScanPassBudgetRefusesPlantedSuperlinearMatchers(t *testing.T) {
 		// Plant the original execution path too: removing only the prefilter
 		// inflates the benign denominator and hides matcher work from the budget.
 		unfiltered := filepath.Join(t.TempDir(), "unfiltered_block_evasion.py")
-		mustWrite(t, unfiltered, plantedInterceptor(t, tc.pattern)+"\nRULE_PREFILTERS.clear()\n")
+		writeInterceptor(t, unfiltered, plantedInterceptor(t, tc.pattern)+"\nRULE_PREFILTERS.clear()\n")
 		old := measureScanCosts(t, python, unfiltered, []string{shape.command}, 1)
 		t.Logf("without prefilter: %s on %s: %.1f passes (plant %.4f s, pass %.6f s)", tc.name, tc.shape, old.passes(0), old.Costs[0][0], old.Pass)
 		if int(old.Costs[0][1]) != shape.want {

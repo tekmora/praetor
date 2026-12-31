@@ -128,6 +128,7 @@ func (e *engineFiles) addHookScripts() error {
 		{engineLauncherFile, engineLauncherScript, priorEngineLauncherDigests},
 		{commitMessageScriptFile, commitMessageScript, priorCommitMessageScriptDigests},
 		{evasionHookFile, buildBlockEvasionPY(), priorEvasionHookDigests},
+		{evasionWordsFile, evasionShellWords, priorEvasionWordsDigests},
 	} {
 		if err := e.write(script.rel, script.text); err != nil {
 			return err

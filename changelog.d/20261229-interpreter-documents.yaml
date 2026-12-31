@@ -1,0 +1,2 @@
+type: security
+title: The skip flag rule reads a here-document or piped text for python, node, perl or ruby as commands again, so git commit with the skip flag in one text of such a program is refused, also behind => where the command names the interpreter in a form the guide lists, unless it stands behind a # on its line; a program that only prints such a command is refused too and goes through a file

@@ -229,10 +229,25 @@ func TestRefreshInterceptor_Negative_ReadOnlyFileRefused(t *testing.T) {
 	}
 }
 
+// A directory that takes no new file cannot get the part the interceptor loads, so the refresh fails and the earlier interceptor, which
+// needs no part, stays at work.
+func TestRefreshInterceptor_Negative_NoRoomForThePart(t *testing.T) {
+	skipWithoutModes(t)
+	repo, full := plantInterceptor(t)
+	setMode(t, filepath.Dir(full), 0o555)
+	if _, err := refreshStep(repo); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("want a permission refusal, got %v", err)
+	}
+	if mustRead(t, full) != earlierInterceptor(t) {
+		t.Error("the interceptor was refreshed without its part")
+	}
+}
+
 // In a directory that takes no new file the interceptor is rewritten in place, its mode kept, and the report says so.
 func TestRefreshInterceptor_Boundary_DirectoryWithoutWriteRight(t *testing.T) {
 	skipWithoutModes(t)
 	repo, full := plantInterceptor(t)
+	mustWrite(t, wordsBeside(full), evasionShellWords)
 	setMode(t, full, 0o700)
 	setMode(t, filepath.Dir(full), 0o555)
 	before, err := os.Stat(full)
