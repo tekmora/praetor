@@ -37,8 +37,7 @@ const (
 type stateRotation struct {
 	// body is STATE.md before the new entry: the preamble and the kept entries.
 	body string
-	// archived holds the verbatim entries moved out in order; empty when the log is
-	// within both triggers.
+	// archived holds the verbatim entries moved out in order, if any.
 	archived string
 	// entries counts the archived entries.
 	entries int
@@ -54,7 +53,15 @@ func planStateRotation(body string) (stateRotation, error) {
 	if len(starts) <= stateRotateEntries && len(body) <= stateRotateBytes || len(starts) == 0 {
 		return stateRotation{body: body}, nil
 	}
-	keep := entriesToKeep(body, starts)
+	keep, markedBytes := recentWorktrees(body, starts, stateKeepEntries, stateKeepMarkedBytes)
+	// Preserve the normal gap between rotations when retained markers alone
+	// exceed the target. Only other entries can make the next archive useful. A log that
+	// has no room for two more entries is rotated in any case, whatever its preamble holds.
+	if len(starts) <= stateRotateEntries && len(body)-starts[0]-markedBytes <= stateRotateBytes-stateKeepBytes &&
+		len(body) <= contextopt.MaxSourceBytes-2*maxStateEntryBytes {
+		return stateRotation{body: body}, nil
+	}
+	keepRecentHistory(body, starts, keep, stateKeepBytes-markedBytes)
 	var kept, archived strings.Builder
 	kept.WriteString(body[:starts[0]])
 	for i := range starts {
@@ -68,13 +75,8 @@ func planStateRotation(body string) (stateRotation, error) {
 	return stateRotation{body: kept.String(), archived: archived.String(), entries: len(starts) - len(keep)}, nil
 }
 
-// entriesToKeep are the entries that a rotation leaves in STATE.md, by index.
-func entriesToKeep(body string, starts []int) map[int]bool {
-	keep := recentWorktrees(body, starts, stateKeepEntries)
-	remaining := stateKeepBytes
-	for i := range keep {
-		remaining -= len(logEntry(body, starts, i))
-	}
+// keepRecentHistory fills the remaining byte budget with whole entries, newest first.
+func keepRecentHistory(body string, starts []int, keep map[int]bool, remaining int) {
 	for i := len(starts) - 1; i >= 0 && len(starts)-i <= stateKeepEntries; i-- {
 		if keep[i] {
 			continue
@@ -85,7 +87,6 @@ func entriesToKeep(body string, starts []int) map[int]bool {
 		}
 		keep[i] = true
 	}
-	return keep
 }
 
 // logEntry is entry i of body, from its heading to the next one.
@@ -97,25 +98,26 @@ func logEntry(body string, starts []int, i int) string {
 	return body[starts[i]:end]
 }
 
-// recentWorktrees marks the newest entry per worktree in the given window, as far as
-// stateKeepMarkedBytes reaches. Entries without a marker also count toward the window.
-func recentWorktrees(body string, starts []int, window int) map[int]bool {
+// recentWorktrees returns the newest entry per worktree and their combined size.
+// Entries without a marker count toward the window but consume no marker budget.
+func recentWorktrees(body string, starts []int, window, budget int) (map[int]bool, int) {
 	keep := make(map[int]bool)
 	seen := make(map[string]bool)
-	remaining := stateKeepMarkedBytes
+	used := 0
 	for i := len(starts) - 1; i >= 0 && len(starts)-i <= window; i-- {
 		entry := logEntry(body, starts, i)
 		fields := worktreeMarker.FindStringSubmatch(entry)
 		if fields == nil || seen[fields[markerAt]] {
 			continue
 		}
-		if remaining -= len(entry); remaining < 0 {
+		if used+len(entry) > budget {
 			break
 		}
+		used += len(entry)
 		seen[fields[markerAt]] = true
 		keep[i] = true
 	}
-	return keep
+	return keep, used
 }
 
 // entryOffsets returns the byte offset of every entry heading line in body.

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -53,6 +54,34 @@ func setupStateWorktreeFixture(t *testing.T) (string, string) {
 	}
 
 	return mainRepo, linkedWT
+}
+
+// TestStateTaskAdd_OutsideGit adds a row to the checkout that --dir names from a folder outside every repository, as a service in the home folder
+// does. Each git call has to run in that checkout, since one in the working folder ends with status 128 there.
+func TestStateTaskAdd_OutsideGit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for git is a shell script")
+	}
+	mainRepo, _ := setupStateWorktreeFixture(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubs := t.TempDir()
+	writeAdmitExecutable(t, stubs, "git", "#!/bin/sh\npwd -P >> \""+filepath.Join(stubs, "folders")+"\"\nexec \""+git+"\" \"$@\"\n")
+	t.Setenv("PATH", stubs+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Chdir(t.TempDir())
+	if err := dispatchCommand("state", []string{"task", "add", "--dir", mainRepo, "row from outside"}); err != nil {
+		t.Fatal(err)
+	}
+	if open := readFixtureFile(t, mainRepo, ".workingdir/OPEN.md"); strings.Count(open, "- [ ] row from outside") != 1 {
+		t.Errorf("the row is not in the checkout:\n%s", open)
+	}
+	for folder := range strings.Lines(readFixtureFile(t, stubs, "folders")) {
+		if folder = strings.TrimSpace(folder); !sameDir(folder, mainRepo) {
+			t.Errorf("git ran in %s, want the checkout %s", folder, mainRepo)
+		}
+	}
 }
 
 func TestStateStatus_LinkedWorktreeWithoutWorkingDir(t *testing.T) {

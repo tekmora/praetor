@@ -28,10 +28,10 @@ type CompactReport struct {
 var (
 	legacyEntryHeading = regexp.MustCompile("^### \\[([^\\]]+)\\] Commit `([^`]*)` on `(.*)`$")
 	legacyActivity     = regexp.MustCompile(`^- \*\*Activity\*\*: (.*)$`)
-	legacyCounts       = regexp.MustCompile(`^- (?:\*\*Tasks\*\*: (\d+) open, (\d+) completed \| )?\*\*Open Bugs\*\*: (\d+) \| \*\*Pending Questions\*\*: (\d+)$`)
-	legacyGit          = regexp.MustCompile(`^- \*\*Git State\*\*: (\S+) \| \*\*Clean\*\*: (true|false) \| \*\*Dirty Paths\*\*: (\d+)$`)
-	compactSummary     = regexp.MustCompile(`(?m)^- compact [0-9]+ entries, [0-9]+ markers dropped \| tasks `)
-	legacyMarkerLine   = regexp.MustCompile(`^<!-- praetor-state:v1 sha256:[a-f0-9]{64} -->$`)
+	legacyCounts       = regexp.MustCompile(`^- (?:\*\*Tasks\*\*: (\d+) open, (\d+) completed \| )?` +
+		`\*\*Open Bugs\*\*: (\d+) \| \*\*Pending Questions\*\*: (\d+)$`)
+	legacyGit        = regexp.MustCompile(`^- \*\*Git State\*\*: (\S+) \| \*\*Clean\*\*: (true|false) \| \*\*Dirty Paths\*\*: (\d+)$`)
+	legacyMarkerLine = regexp.MustCompile(`^<!-- praetor-state:v1 sha256:[a-f0-9]{64} -->$`)
 )
 
 // CompactState rewrites legacy STATE.md entries into the compact template once,
@@ -57,20 +57,19 @@ func CompactState(ctx context.Context, rootPath string) (*CompactReport, error) 
 		return nil, err
 	}
 	report.BytesBefore, report.BytesAfter = len(content), len(content)
-	if compacted == body {
+	if !report.Changed {
 		return &report, nil
 	}
-	summary := fmt.Sprintf("compact %d entries, %d markers dropped", report.Rewritten, report.MarkersDropped)
-	written, err := certifyStateRewrite(ctx, rootPath, content, compacted, summary)
+	written, err := certifyStateRewrite(ctx, rootPath, content, compacted, &report)
 	if err != nil {
 		return nil, err
 	}
-	report.BytesAfter, report.Changed = written, true
+	report.BytesAfter = written
 	return &report, VerifyStateSync(ctx, rootPath)
 }
 
 // certifyStateRewrite replaces STATE.md with base plus a fresh sync entry.
-func certifyStateRewrite(ctx context.Context, rootPath string, expected []byte, base, summary string) (int, error) {
+func certifyStateRewrite(ctx context.Context, rootPath string, expected []byte, base string, report *CompactReport) (int, error) {
 	snap, err := InspectState(ctx, rootPath)
 	if err != nil {
 		return 0, err
@@ -89,14 +88,44 @@ func certifyStateRewrite(ctx context.Context, rootPath string, expected []byte, 
 			break
 		}
 	}
+	base, summary, err := binding.fitCertificate(base, snap, report)
+	if err != nil {
+		return 0, err
+	}
 	return binding.writeStateEntry(ctx, stateFile, expected, base, snap, summary)
 }
 
-// compactStateBody rewrites the log while retaining recent v2 markers. Output is
-// canonical: the preamble, then entries separated by one blank line, every line
-// newline-terminated. Canonical output is a fixed point, which makes a second
-// compaction a no-op.
+// fitCertificate budgets the final log, including the separator, shortened previous marker
+// and full certificate. The digest has fixed width. Another drop can widen the decimal count,
+// so repeat only while pruning markers from the bounded window.
+func (b syncBinding) fitCertificate(base string, snap *StateSnapshot, report *CompactReport) (string, string, error) {
+	base = supersedeMarkers(base)
+	marker, _ := b.marker("")
+	for pass := 0; pass <= stateKeepEntries; pass++ {
+		summary := fmt.Sprintf("compact %d entries, %d markers dropped", report.Rewritten, report.MarkersDropped)
+		size := len(entryFromSnapshot(snap, summary).render()) + 1 + len(marker)
+		// The separator belongs to the preceding entry, just as in logEntry.
+		projected, cut, err := compactStateWindow(base+"\n", stateKeepEntries-1, stateKeepMarkedBytes-size)
+		if err != nil {
+			return "", "", err
+		}
+		if cut.MarkersDropped == 0 {
+			return projected, summary, nil
+		}
+		report.MarkersDropped += cut.MarkersDropped
+		base = projected
+	}
+	return "", "", errors.New("state compaction exceeded the marker window")
+}
+
+// compactStateBody detects a needed rewrite without prematurely shedding markers.
+// Replacing the caller's entry can free space for another worktree's marker.
 func compactStateBody(body string) (string, CompactReport, error) {
+	return compactStateWindow(body, stateKeepEntries, len(body))
+}
+
+// compactStateWindow keeps the newest markers that fit and normalizes blank lines between entries.
+func compactStateWindow(body string, window, budget int) (string, CompactReport, error) {
 	var report CompactReport
 	if body == "" {
 		return "", report, nil
@@ -105,14 +134,9 @@ func compactStateBody(body string) (string, CompactReport, error) {
 	if err != nil {
 		return "", report, err
 	}
-	// A second compact sees the certification appended by the first one.
-	// Keep the same input window until another entry follows that certificate.
-	window := stateKeepEntries
-	if len(starts) > window && compactSummary.MatchString(body[starts[len(starts)-1]:]) {
-		window++
-	}
 	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
-	preamble, blocks := stateBlocks(lines, recentWorktrees(body, starts, window), &report)
+	keep, markedBytes := recentWorktrees(body, starts, window, budget)
+	preamble, blocks := stateBlocks(lines, keep, &report)
 	parts := make([]string, 0, len(blocks)+1)
 	if kept := trimBlankTail(preamble); len(kept) > 0 {
 		parts = append(parts, strings.Join(kept, "\n")+"\n")
@@ -120,7 +144,9 @@ func compactStateBody(body string) (string, CompactReport, error) {
 	for _, block := range blocks {
 		parts = append(parts, compactBlock(trimBlankTail(block), &report))
 	}
-	return strings.Join(parts, "\n"), report, nil
+	compacted := strings.Join(parts, "\n")
+	report.Changed = compacted != body || markedBytes > stateKeepMarkedBytes
+	return compacted, report, nil
 }
 
 // stateBlocks splits log lines into the preamble and one block per `### [`
@@ -147,6 +173,7 @@ func isEntryHeading(line string) bool {
 	return strings.HasPrefix(line, "### [")
 }
 
+// trimBlankTail removes blank lines after the last nonblank line.
 func trimBlankTail(lines []string) []string {
 	end := len(lines)
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {

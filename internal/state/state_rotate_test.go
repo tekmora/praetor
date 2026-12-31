@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
 // syntheticLog renders a STATE.md body: the default preamble, then count compact entries.
@@ -144,6 +146,37 @@ func TestSyncStateRefusesOversizedEntryAndArchiveCollision(t *testing.T) {
 	assertIntegrityFile(t, filepath.Join(root, WorkingDirName, name), "first\n")
 	if strings.ContainsAny(name, `:\/`) {
 		t.Fatalf("archive name %q is not a portable flat filename", name)
+	}
+}
+
+// Boundary: entries beside the retained markers move once they pass the room between the trigger and the target, not at that size, and at
+// any size once the log has no room for two more entries.
+func TestPlanStateRotation_Room(t *testing.T) {
+	const marker = "<!-- praetor-state:v2 tree:%064d at:%016d -->"
+	entry := func(text string) string { return "### [2026-12-31T00:00:00Z] x\n- " + text + "\n\n" }
+	marked := entry(strings.Repeat("m", 200<<10) + "\n" + fmt.Sprintf(marker, 1, 1))
+	if keep, _ := recentWorktrees(marked, []int{0}, 1, len(marked)); len(keep) != 1 {
+		t.Fatal("the planted marker is not one, so this test proves nothing")
+	}
+	const room = stateRotateBytes - stateKeepBytes
+	other := entry(strings.Repeat("o", room-len(entry(""))))
+	if len(other) != room {
+		t.Fatalf("the other entry has %d bytes", len(other))
+	}
+	full := strings.Repeat("p", contextopt.MaxSourceBytes-2*maxStateEntryBytes-len(marked)-len(other)-1) + "\n"
+	for name, test := range map[string]struct {
+		body  string
+		moved int
+	}{
+		"at the room":     {other + marked, 0},
+		"past the room":   {strings.Replace(other, "o", "oo", 1) + marked, 1},
+		"room for two":    {full + other + marked, 0},
+		"no room for two": {"p" + full + other + marked, 1},
+	} {
+		plan, err := planStateRotation(test.body)
+		if err != nil || plan.entries != test.moved {
+			t.Errorf("%s: moved %d, %v; want %d", name, plan.entries, err, test.moved)
+		}
 	}
 }
 
