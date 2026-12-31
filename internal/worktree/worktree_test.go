@@ -1266,3 +1266,43 @@ func TestWorktree_Boundary_ManagerPathNormalization(t *testing.T) {
 		t.Errorf("unexpected fallback path for nil manager: %s", defaultPath)
 	}
 }
+
+// DiscardPartial removes each part a cut creation can leave, says nothing about none, and names a part that stays.
+func TestDiscardPartial_3D(t *testing.T) {
+	repo := setupTestGitRepo(t)
+	m := NewManager(repo)
+	ctx := t.Context()
+	gone := func(name string) {
+		t.Helper()
+		if err := m.DiscardPartial(ctx, "cut"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if left, err := m.partUnlocked(ctx, "cut"); left != "" || err != nil {
+			t.Errorf("%s: %q is left, %v", name, left, err)
+		}
+	}
+	gone("nothing")
+	if _, err := m.runGit(ctx, "branch", BranchPrefix+"cut"); err != nil {
+		t.Fatal(err)
+	}
+	gone("branch alone")
+	if _, err := m.Create(ctx, "cut", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	gone("whole worktree")
+
+	// Negative: a folder git knows nothing about is not deleted, and is named.
+	if err := os.Rename(t.TempDir(), m.WorktreePath("cut")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DiscardPartial(ctx, "cut"); err == nil || !strings.Contains(err.Error(), "folder "+m.WorktreePath("cut")) {
+		t.Errorf("foreign folder: %v", err)
+	}
+	if err := m.DiscardPartial(ctx, "../cut"); err == nil {
+		t.Error("an unsafe task id was taken")
+	}
+	var none *Manager
+	if err := none.DiscardPartial(ctx, "cut"); !errors.Is(err, ErrNilManager) {
+		t.Errorf("nil manager: %v", err)
+	}
+}

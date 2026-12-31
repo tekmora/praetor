@@ -79,15 +79,16 @@ func requireCargo(cfg *stageConfig) error {
 // a cut by the run's deadline is named by attributeRunCut instead.
 func commandFailure(ctx, cmdCtx context.Context, what string, bound time.Duration, out string, maxBytes int, err error) error {
 	excerpt := util.TruncateOutput(out, maxBytes)
-	if cmdCtx.Err() != nil && ctx.Err() == nil {
-		return fmt.Errorf("%s did not finish within its %s bound, so this is not a finding: %w: %s",
-			what, bound, err, excerpt)
+	if boundRanOut(ctx, cmdCtx) {
+		return boundCutError{fmt.Errorf("%s did not finish within its %s bound, so this is not a finding: %w: %s",
+			what, bound, err, excerpt)}
 	}
 	return fmt.Errorf("%s failed: %w: %s", what, err, excerpt)
 }
 
 // runCargoPrefetch is the prefetch stage's Cargo part: cargo fetch --locked downloads the
-// crates Cargo.lock pins and fails when the lockfile no longer matches the manifests.
+// crates Cargo.lock pins and fails when the lockfile no longer matches the manifests. A transient
+// kill gets a second run (retryPrefetch).
 func runCargoPrefetch(ctx context.Context, cfg *stageConfig) (string, error) {
 	if cfg.dryRun {
 		return "", skipped("dry run: cargo fetch --locked not run")
@@ -95,12 +96,18 @@ func runCargoPrefetch(ctx context.Context, cfg *stageConfig) (string, error) {
 	if err := requireCargo(cfg); err != nil {
 		return "", err
 	}
-	pCtx, cancel := context.WithTimeout(ctx, DefaultPrefetchTimeout)
-	defer cancel()
-	if out, err := cfg.run(pCtx, cfg.repoDir, "cargo", "fetch", "--locked"); err != nil {
-		return "", commandFailure(ctx, pCtx, "cargo fetch --locked", DefaultPrefetchTimeout, out, maxCargoOutputBytes, err)
+	note, err := retryPrefetch(ctx, func() error {
+		pCtx, cancel := context.WithTimeout(ctx, DefaultPrefetchTimeout)
+		defer cancel()
+		if out, err := cfg.run(pCtx, cfg.repoDir, "cargo", "fetch", "--locked"); err != nil {
+			return commandFailure(ctx, pCtx, "cargo fetch --locked", DefaultPrefetchTimeout, out, maxCargoOutputBytes, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
-	return "cargo fetch --locked passed", nil
+	return "cargo fetch --locked passed" + note, nil
 }
 
 // runCargoSecurity is the security stage's Cargo part: cargo audit checks Cargo.lock against the

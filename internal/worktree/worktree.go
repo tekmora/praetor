@@ -1,6 +1,7 @@
 package worktree
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -182,6 +183,47 @@ func (m *Manager) forceRemoveUnlocked(ctx context.Context, wtPath, branch string
 		return fmt.Errorf("worktree removed at %s, but failed deleting branch %s: %w", wtPath, branch, err)
 	}
 	return removeErr
+}
+
+// DiscardPartial removes what a Create of taskID that was cut short left behind: the worktree, its registration and its branch. git makes the
+// branch first, so a cut can leave that alone. Nothing left behind is no error. Call it only for a taskID that no other Create can have used.
+func (m *Manager) DiscardPartial(ctx context.Context, taskID string) error {
+	if m == nil {
+		return ErrNilManager
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := validateTaskID(taskID); err != nil {
+		return fmt.Errorf("invalid taskID for discard: %w", err)
+	}
+	if left, err := m.partUnlocked(ctx, taskID); err != nil || left == "" {
+		return err
+	}
+	removeErr := m.forceRemoveUnlocked(ctx, m.WorktreePath(taskID), BranchPrefix+taskID)
+	left, err := m.partUnlocked(ctx, taskID)
+	if err != nil || left != "" {
+		return errors.Join(fmt.Errorf("%s of a cut worktree creation is left", left), err, removeErr)
+	}
+	return nil // the removal of a worktree that was never registered fails although nothing is left
+}
+
+// partUnlocked names a part of the task's worktree that exists, its folder or its branch, or returns an empty text.
+func (m *Manager) partUnlocked(ctx context.Context, taskID string) (string, error) {
+	path, branch := m.WorktreePath(taskID), BranchPrefix+taskID
+	if _, err := os.Lstat(path); err == nil {
+		return "folder " + path, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("failed reading %s: %w", path, err)
+	}
+	out, err := m.runGit(ctx, "for-each-ref", "--format=%(refname)", "refs/heads/"+branch)
+	if err != nil {
+		return "", fmt.Errorf("failed reading branch %s: %w", branch, err)
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return "", nil
+	}
+	return "branch " + branch, nil
 }
 
 // CheckRemoval verifies that path is a registered, clean linked worktree owned by

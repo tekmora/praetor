@@ -162,6 +162,7 @@ func nodeInstallArgs(manager string, yarnClassic bool) []string {
 }
 
 // runNodePrefetch is the prefetch stage's Node part: installs locked dependencies without lifecycle scripts in an isolated worktree.
+// A transient kill gets a second run in a new worktree (retryPrefetch).
 func runNodePrefetch(ctx context.Context, cfg *stageConfig) (string, error) {
 	manager, _, err := resolveNodeManager(cfg.repoDir)
 	if err != nil {
@@ -183,17 +184,19 @@ func runNodePrefetch(ctx context.Context, cfg *stageConfig) (string, error) {
 	}
 	args := nodeInstallArgs(manager, classic)
 	what := manager + " " + strings.Join(args, " ")
-	err = inStageWorktree(ctx, cfg, DefaultPrefetchTimeout, "", func(tCtx context.Context, dir string) error {
-		out, runErr := cfg.run(tCtx, dir, manager, args...)
-		if runErr != nil {
-			return commandFailure(ctx, tCtx, what, DefaultPrefetchTimeout, out, maxNodeOutputBytes, runErr)
-		}
-		return nil
+	note, err := retryPrefetch(ctx, func() error {
+		return inStageWorktree(ctx, cfg, DefaultPrefetchTimeout, "", func(tCtx context.Context, dir string) error {
+			out, runErr := cfg.run(tCtx, dir, manager, args...)
+			if runErr != nil {
+				return commandFailure(ctx, tCtx, what, DefaultPrefetchTimeout, out, maxNodeOutputBytes, runErr)
+			}
+			return nil
+		})
 	})
 	if err != nil {
 		return "", err
 	}
-	return what + " passed", nil
+	return what + " passed" + note, nil
 }
 
 // nodeAuditArgs returns the audit arguments for manager.

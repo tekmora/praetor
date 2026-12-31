@@ -405,7 +405,7 @@ func TestExecuteStageAttributesARunCut(t *testing.T) {
 // the Cargo commands had spent it, however high the stage bound was raised.
 func TestResolveRepoRunBudget_3D(t *testing.T) {
 	const bound = 12 * time.Minute
-	cargoAllowance := OtherStagesAllowance + DefaultPrefetchTimeout + CargoAuditTimeout
+	cargoAllowance := OtherStagesAllowance + 2*DefaultPrefetchTimeout + CargoAuditTimeout
 	goForm := "12m0s race stage bound + 5m0s for the other stages"
 	cases := []struct {
 		name      string
@@ -416,13 +416,13 @@ func TestResolveRepoRunBudget_3D(t *testing.T) {
 	}{
 		// Positive: a mixed repository reserves a bound per suite and the Cargo commands' bounds.
 		{"go and cargo", []string{"go.mod", CargoLockFile}, 2, cargoAllowance,
-			"2 test suites at a 12m0s stage bound each + 9m0s for the other stages"},
+			"2 test suites at a 12m0s stage bound each + 10m0s for the other stages"},
 		{"cargo only", []string{"Cargo.toml", CargoLockFile}, 1, cargoAllowance,
-			"12m0s race stage bound + 9m0s for the other stages"},
+			"12m0s race stage bound + 10m0s for the other stages"},
 		{"go and node", []string{"go.mod", PackageJsonFile, "package-lock.json"}, 2, cargoAllowance,
-			"2 test suites at a 12m0s stage bound each + 9m0s for the other stages"},
+			"2 test suites at a 12m0s stage bound each + 10m0s for the other stages"},
 		{"node only", []string{PackageJsonFile, "package-lock.json"}, 1, cargoAllowance,
-			"12m0s race stage bound + 9m0s for the other stages"},
+			"12m0s race stage bound + 10m0s for the other stages"},
 		// Negative: a Go repository keeps exactly the budget it had before Cargo support.
 		{"go only", []string{"go.mod"}, 1, OtherStagesAllowance, goForm},
 		// Boundary: a Cargo.toml without its Cargo.lock runs no Cargo command and adds nothing.

@@ -28,13 +28,13 @@ import (
 const OtherStagesAllowance = 5 * time.Minute
 
 // CargoStagesAllowance is what a Cargo.lock adds to OtherStagesAllowance: the bounds cargo fetch
-// --locked and cargo audit run under, beside the Go prefetch and scanners the allowance already
+// --locked, twice for its one retry (retryPrefetch), and cargo audit run under, beside the Go prefetch and scanners the allowance already
 // covers. Without it the two Cargo commands could spend the whole allowance on their own.
-const CargoStagesAllowance = DefaultPrefetchTimeout + CargoAuditTimeout
+const CargoStagesAllowance = 2*DefaultPrefetchTimeout + CargoAuditTimeout
 
 // NodeStagesAllowance is what a package.json with a single lockfile adds to OtherStagesAllowance:
-// the bounds prefetch install and audit run under.
-const NodeStagesAllowance = DefaultPrefetchTimeout + NodeAuditTimeout
+// the bounds prefetch install, twice for its one retry, and audit run under.
+const NodeStagesAllowance = 2*DefaultPrefetchTimeout + NodeAuditTimeout
 
 // errStageBoundFired is the cause the race stage's own context carries when its bound fires. It
 // is what lets the stage blame its bound only when that bound, and not its caller, stopped it.
@@ -286,7 +286,7 @@ func cutError(stageCtx context.Context, what string, bound time.Duration, origin
 	case cause == nil:
 		return nil
 	case errors.Is(cause, errStageBoundFired):
-		return stageBoundError(what, bound, origin, dir, output)
+		return boundCutError{stageBoundError(what, bound, origin, dir, output)}
 	default:
 		return callerCutError(what, cause, bound, dir, output)
 	}

@@ -937,13 +937,20 @@ The rule ignores `testdata/`, `vendor/`, dot-prefixed and underscore-prefixed di
 the result bounded at 64 modules. A larger repository fails closed with `too many tracked Go
 modules`; it is never silently truncated.
 
-Each stage visits modules in discovery order. Prefetch runs `go mod verify` and `go mod download`;
-a module whose first attempt ends in a transient kill (its own per-attempt `DefaultPrefetchTimeout`
-deadline, SIGKILL or SIGTERM, exit status 137 or 143, or a wrapped error whose text holds one of
-these: `context deadline exceeded`, `signal: killed`, `signal: terminated`, `exit status 137`,
-`exit status 143`) runs once more under a fresh window and the stage message names the retry. A
-cancelled or expired caller context is never retried, and a second failure or any other failure
-fails the stage
+Each stage visits modules in discovery order. Prefetch runs `go mod verify` and `go mod download`.
+
+A download whose first attempt ends in a transient kill runs once more under a fresh window, and the
+stage message names the retry. This holds for each Go module, for `cargo fetch` and for the Node
+install, which gets a new worktree for it. A transient kill is one of these:
+
+- its own per-attempt `DefaultPrefetchTimeout` ran out, whatever exit status the killed command gave
+- SIGKILL or SIGTERM, or exit status 137 or 143
+- an error whose text holds `context deadline exceeded`, `signal: killed`, `signal: terminated`,
+  `exit status 137` or `exit status 143`
+
+A cancelled or expired caller context is never retried, nor is a Node worktree that could not be
+removed. What a worktree creation that was cut short left behind is removed too. A second failure or any
+other failure fails the stage
 ([`internal/gating/prefetch.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/prefetch.go)).
 Security runs symbol-level `govulncheck` against the repository-root OpenVEX document and `gosec`
 over the non-test Go package files in each tracked module, generated code included (a finding takes a declared exception; see
@@ -1084,7 +1091,7 @@ instead of it ([`internal/gating/cargo.go`](https://github.com/cordanaLLM/praeto
 
 | Stage | Cargo command | Runs in | Bound |
 | :--- | :--- | :--- | :--- |
-| Prefetch & Lockfiles | `cargo fetch --locked` | the repository | `DefaultPrefetchTimeout`, 60 s |
+| Prefetch & Lockfiles | `cargo fetch --locked` | the repository | `DefaultPrefetchTimeout`, 60 s per attempt |
 | Security & SCA Scan | `cargo audit`, when `cargo-audit` is on `PATH` | the repository | `CargoAuditTimeout`, 3 min |
 | Race-Detector Tests | `cargo test --workspace --locked`, then `cargo clippy --workspace --all-targets -- -D warnings` | the isolated worktree | a race stage bound of its own |
 
@@ -1106,9 +1113,9 @@ instead of it ([`internal/gating/cargo.go`](https://github.com/cordanaLLM/praeto
 - A repository without a `Cargo.lock` runs the same commands and records the same verdicts and
   reasons as before Cargo support, so its signed output is unchanged
   (`TestToolchainStages_Positive_GoPathUnchanged`).
-- The Cargo suite runs in a worktree of its own under a whole race stage bound (default 3 min),
+- The Cargo suite runs in a worktree of its own under a whole race stage bound (default 20 min),
   not what the Go suite left of one. The run deadline reserves that bound beside the Go suite's
-  and adds the `cargo fetch` and `cargo audit` bounds to the other stages' allowance
+  and adds the `cargo fetch` bound, twice for its one retry, and the `cargo audit` bound to the other stages' allowance
   ([the whole run's deadline](#the-whole-runs-deadline)). Raise `PRAETOR_TEST_STAGE_TIMEOUT` as
   [the race stage's bound](#the-race-stages-bound-and-what-firing-it-means) describes; it applies
   to each suite.
@@ -1181,7 +1188,7 @@ Where the repository root holds `package.json` plus exactly one supported lockfi
 
 | Stage | npm | pnpm | Yarn Classic (v1) | Yarn Berry (v2+) | Runs in | Bound |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Prefetch & Lockfiles | `npm ci --ignore-scripts` | `pnpm install --frozen-lockfile --ignore-scripts` | `yarn install --frozen-lockfile --ignore-scripts` | `yarn install --immutable --mode=skip-build` | an isolated worktree | `DefaultPrefetchTimeout`, 60 s |
+| Prefetch & Lockfiles | `npm ci --ignore-scripts` | `pnpm install --frozen-lockfile --ignore-scripts` | `yarn install --frozen-lockfile --ignore-scripts` | `yarn install --immutable --mode=skip-build` | an isolated worktree | `DefaultPrefetchTimeout`, 60 s per attempt |
 | Security & SCA Scan | `npm audit --audit-level=high --json` | `pnpm audit --audit-level=high --json` | `yarn audit --level=high --json` | `yarn npm audit --severity=high --json` | the repository | `NodeAuditTimeout`, 3 min |
 | Race-Detector Tests | `npm run test`, then `npm run lint` | `pnpm run test`, then `pnpm run lint` | `yarn run test`, then `yarn run lint` | `yarn run test`, then `yarn run lint` | the isolated worktree | a race stage bound of its own |
 
@@ -2338,17 +2345,17 @@ The deadline is sized to the repository `--path` names (`ResolveRepoRunBudget` i
 | Tracked toolchain state | Test suites, one bound each | Allowance for the other stages |
 | :--- | :--- | :--- |
 | N discoverable `go.mod` files, no `Cargo.lock` and no Node lockfile | N (at least 1 for the deadline calculation) | 5 min |
-| `Cargo.lock` or Node lockfile, no discoverable `go.mod` | 1 | 5 min + 1 min prefetch + 3 min audit = 9 min |
-| N discoverable `go.mod` files, `Cargo.lock`, and/or Node lockfile | N + non-Go suites | 5 min + 4 min per present non-Go language |
+| `Cargo.lock` or Node lockfile, no discoverable `go.mod` | 1 | 5 min + 2 × 1 min prefetch + 3 min audit = 10 min |
+| N discoverable `go.mod` files, `Cargo.lock`, and/or Node lockfile | N + non-Go suites | 5 min + 5 min per present non-Go language |
 
-A mixed repository with one Go module therefore gets 2 × 20 + 9 = 49 minutes by default. Sized for one suite, the run
+A mixed repository with one Go module therefore gets 2 × 20 + 10 = 50 minutes by default. Sized for one suite, the run
 deadline let the Go suite and the Cargo commands spend the time the Cargo suite needed, and no value
 of the variable could fix it. `gate deadline` takes the same `--path` (default `.`) and reports the
 suite count as `test_suites` in its JSON:
 
 ```text
 $ praetorctl gate deadline --path=.
-Run Deadline: 49m0s (2 test suites at a 20m0s stage bound each + 9m0s for the other stages)
+Run Deadline: 50m0s (2 test suites at a 20m0s stage bound each + 10m0s for the other stages)
 ```
 
 A run that will build the repository's devcontainer
