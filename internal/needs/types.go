@@ -190,6 +190,10 @@ type FrameworkIndex struct {
 	Name     string `json:"name"`
 	RootPath string `json:"root_path"`
 	Version  string `json:"version"`
+	// Revision is the state of the checkout the index was observed from; nil for a declared framework and for a checkout without a
+	// commit of its own. RevisionUnread is what of it git could not tell.
+	Revision       *FrameworkRevision `json:"revision,omitempty"`
+	RevisionUnread string             `json:"revision_unread,omitempty"`
 	// Ecosystem is the package ecosystem a contract's third-party names belong to (go, npm,
 	// pypi, cargo or system); empty means go.
 	Ecosystem string `json:"ecosystem,omitempty"`

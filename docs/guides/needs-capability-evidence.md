@@ -345,6 +345,36 @@ confined to the server root under the existing server policy. `needs aggregate` 
 `needs requests` scan the dev root (`PRAETOR_DEV_ROOT`, otherwise `PRAETOR_DEV_DIR`,
 otherwise `$HOME/dev`) unless `--dev-dir` is given.
 
+### Which revision was read
+
+A report against a checkout names its source below the coverage basis:
+
+```text
+Framework: example.com/acme/framework (unverified) | Mapping availability: 0.0%
+
+Coverage basis: source-observed; builds and tests not run
+Framework source: commit 3f9d2c1b7a6e5d4c3b2a19087f6e5d4c3b2a1908, tag v0.23.2, clean tree
+```
+
+- **Tag:** the version tag of the root module on that commit, the highest of several by the rules of
+  semantic versions, with or without a `v`. A tag of a nested module, such as `core/v0.14.2`, and one that is no semantic
+  version, such as `v2024.01.15`, do not count, and neither does any tag when the checkout is a folder below the root.
+- **Tree:** `changed tree` means that a file differs from the commit, is new, is left out by a sparse checkout, or is marked
+  assume-unchanged. Such a mark hides changes from Git, so the file may equal the commit and nobody has checked it. The
+  report counts as one of that tag only with a `clean tree`. Files that Git ignores do not count.
+- **Nothing to name:** without git data, before the first commit, or in a folder that the repository around it does not
+  hold, the line says that there is no commit. When git fails, it says what git could not read, without the words of git,
+  which name folders of the host; `git rev-parse HEAD` and `git --no-pager tag --points-at HEAD` in the checkout show them. `git status`
+  shows why a tree is not compared, but it runs the filters that the configuration of the checkout names, so use it only in a
+  checkout you trust.
+- **Open parts:** where only the tags cannot be listed or only the tree is not compared, the rest stays. The tag is also left
+  open when a version tag has a number that is too large to compare, and the tree when another commit is checked out during
+  the comparison. A tree with submodules or with a clean or process filter is not compared, since that would run commands the
+  checkout names. The report itself is the same.
+
+The line names the source and proves nothing about it: the framework stays `(unverified)`
+(`FrameworkRevision` in `internal/needs/framework_revision.go`, `TestInspectFramework_Revision`).
+
 ## Framework targets
 
 The framework each language is scored against is operator configuration,
@@ -717,15 +747,17 @@ praetorctl needs epic --path /path/to/consumer --framework /path/to/framework
 praetorctl needs migrate --path /path/to/consumer --framework=""
 ```
 
-`needs epic --publish` resolves the parent epic and each task by title against
-the target repository's full issue inventory before it writes anything
+`needs epic --publish` finds the parent epic and each task in the target
+repository's full issue inventory before it writes anything
 (`PublishPreMigrationEpic` in `internal/needs/epic.go`, on the batch from
-`forge.PrepareIssueBatch` in `internal/forge/issues.go`). Publishing again reuses
-every issue that already exists, leaves it as it is, and creates only the
+`forge.PrepareIssueBatch` in `internal/forge/issues.go`). It finds an issue by the
+[marker line](issue-sync-integrity.md#task-lists-not-sub-issues) in its body, and one
+without a marker by its title, which then gets the line. Publishing again reuses
+every issue that already exists, leaves the rest of it as it is, and creates only the
 missing ones, so an interrupted publish resumes and each new task chains onto the
-real number of the task before it. A duplicate planned title, two existing
-issues sharing a planned title, or an incomplete inventory stops the publish
-before the first issue is created. The command prints `created` or
+real number of the task before it. A duplicate planned title, one marker on two
+existing issues, two unmarked ones sharing a planned title, or an incomplete inventory
+stops the publish before the first issue is created. The command prints `created` or
 `already published` for each issue.
 
 Once every task exists, the parent's body names each one in a task-list line,
@@ -748,13 +780,12 @@ forge and due first, an undated one after every dated one
 (`milestone.ActiveMilestone`). A repository without one publishes no milestone,
 and an unreadable store fails the generation.
 
-Apart from those child lines, publishing creates missing issues and does not
-synchronize existing ones. An issue that already exists keeps its labels,
-dependency references, state and the rest of its body, so an epic republished
-after its readiness changed still shows the text it was first published with,
-and a task the operator closed stays closed. Identity is the trimmed title, not
-a machine marker: renaming a published issue makes the next publish create a
-new one under the generated title.
+Apart from those child lines and the marker, publishing creates missing issues
+and does not synchronize existing ones. An issue that already exists keeps its
+title, labels, dependency references, state and the rest of its body, so an epic
+republished after its readiness changed still shows the text it was first
+published with, and a task the operator closed stays closed. An issue may get
+another title: its marker line names it, and the next publish finds it.
 `TestPublishPreMigrationEpic_RepublishCreatesNothing` pins that a republish
 modifies nothing.
 

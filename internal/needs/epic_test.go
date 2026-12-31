@@ -32,6 +32,10 @@ type fakeForge struct {
 	listErr  error
 	edits    []bodyEdit // every EditIssueBody request, applied to the inventory
 	editErr  error
+	// meanwhile edits the inventory in front of each GetIssue.
+	meanwhile func([]forge.IssueSpec)
+	// onCreate edits the inventory behind each CreateIssue.
+	onCreate func([]forge.IssueSpec)
 }
 
 // bodyEdit is one EditIssueBody request the fake received.
@@ -52,6 +56,19 @@ func (f *fakeForge) EditIssueBody(_ context.Context, number int, body string) er
 		}
 	}
 	return fmt.Errorf("fake forge: issue #%d does not exist", number)
+}
+
+// GetIssue returns the issue as the inventory holds it now. meanwhile, when set, edits the inventory first, as a person could.
+func (f *fakeForge) GetIssue(_ context.Context, number int) (forge.IssueSpec, error) {
+	if f.meanwhile != nil {
+		f.meanwhile(f.existing)
+	}
+	for i := range f.existing {
+		if f.existing[i].ID == number {
+			return f.existing[i], nil
+		}
+	}
+	return forge.IssueSpec{}, fmt.Errorf("fake forge: issue #%d does not exist", number)
 }
 
 func (f *fakeForge) Name() string                       { return "fake" }
@@ -102,6 +119,9 @@ func (f *fakeForge) CreateIssue(_ context.Context, spec forge.IssueSpec) (*forge
 	}
 	f.next += 100
 	f.existing = append(f.existing, forge.IssueSpec{ID: f.next, Title: spec.Title, Body: spec.Body, State: "open"})
+	if f.onCreate != nil {
+		f.onCreate(f.existing)
+	}
 	return &forge.IssueResponse{
 		Number: f.next,
 		URL:    fmt.Sprintf("https://forge.test/issues/%d", f.next),
@@ -482,7 +502,7 @@ func TestPublishPreMigrationEpic_ResumesPartialPublish(t *testing.T) {
 		t.Errorf("resumed task chains onto %v, want %q", next.DependsOn, wantDep)
 	}
 	// The reused parent comes from the inventory, which carries no URL.
-	if want := fmt.Sprintf("*Part of Epic #%d*\n", parent.Number); !strings.HasSuffix(next.Body, want) {
+	if want := fmt.Sprintf("*Part of Epic #%d*\n\n<!-- praetor-issue: pre-migration-epic/test/repo/task-2 -->\n", parent.Number); !strings.HasSuffix(next.Body, want) {
 		t.Errorf("resumed task body lacks backlink %q: %s", want, next.Body)
 	}
 }
@@ -782,8 +802,12 @@ func newFakeIssueForge(t *testing.T) *forge.GitHubDriver {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
-			listed := append([]map[string]any{}, issues...)
-			if err := json.NewEncoder(w).Encode(listed); err != nil {
+			var answer any = append([]map[string]any{}, issues...)
+			var number int
+			if _, err := fmt.Sscanf(r.URL.Path, "/repos/test/repo/issues/%d", &number); err == nil && number >= 1 && number <= len(issues) {
+				answer = issues[number-1]
+			}
+			if err := json.NewEncoder(w).Encode(answer); err != nil {
 				t.Errorf("failed encoding fake listing: %v", err)
 			}
 			return

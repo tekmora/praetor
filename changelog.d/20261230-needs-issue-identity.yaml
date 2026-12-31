@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Find the issues of `praetorctl needs epic --publish` by a marker line in their body, so a changed title no longer creates a second issue; an issue without the line gets it at the next publish"
+issue: "#298"

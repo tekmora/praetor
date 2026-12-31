@@ -26,8 +26,9 @@ const (
 // observed from source, against its own capabilities.yaml or else the configured contract,
 // and its own .needs.yaml supplies the framework's declared non-goals (loadFrameworkNonGoals);
 // a contract alone declares packages without observing them; a module alone names the
-// framework without declaring a package; nothing selected is not configured. It does not
-// run builds or establish tested correctness.
+// framework without declaring a package; nothing selected is not configured. The revision of a
+// checkout is named beside it (FrameworkRevision). It does not run builds or establish tested
+// correctness.
 func InspectFramework(ctx context.Context, source FrameworkSource) (*FrameworkIndex, error) {
 	if ctx == nil {
 		return nil, errors.New("framework inspection requires a context")
@@ -52,6 +53,7 @@ func InspectFramework(ctx context.Context, source FrameworkSource) (*FrameworkIn
 		if err := loadFrameworkNonGoals(ctx, index); err != nil {
 			return nil, err
 		}
+		observeFrameworkRevision(ctx, index)
 	case source.Contract != "":
 		if err := declareContractFramework(ctx, index, source.Contract); err != nil {
 			return nil, err

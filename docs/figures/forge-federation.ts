@@ -178,14 +178,14 @@ export default {
           },
           {
             edges: 'epic->github',
-            say: 'PrepareIssueBatch checks the token and lists the existing issues by title.',
+            say: 'PrepareIssueBatch checks the token and finds the existing issues by marker or title.',
             show: {
               github: [{ tag: 'call', tone: 'blue', text: 'ListIssues("all")', meta: 'issues.go', mono: true }],
             },
           },
           {
             edges: 'epic->github',
-            say: 'IssueBatch.Ensure calls CreateIssue only for a title the forge does not have yet.',
+            say: 'IssueBatch.Ensure calls CreateIssue only for an issue the forge does not have yet.',
             show: {
               github: [
                 { tag: 'call', tone: 'blue', text: 'ListIssues("all")', meta: 'issues.go', mono: true },

@@ -1,6 +1,9 @@
 package semver
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Positive: every node-semver comparator operator is split off, the two-character ones whole.
 func TestCutOperator_Positive_SplitsEveryComparator(t *testing.T) {
@@ -135,6 +138,41 @@ func TestCompare_Boundary_BuildMetadataIgnoredAndPrereleaseOrdering(t *testing.T
 		}
 		if Compare(lo, hi) >= 0 {
 			t.Errorf("expected %q < %q, got Compare = %d", order[i], order[i+1], Compare(lo, hi))
+		}
+	}
+}
+
+// Boundary: every identifier counts, however many there are, and a number of any length is a number. A dash makes an identifier a word.
+func TestCompare_Boundary_LongPrereleases(t *testing.T) {
+	many := "1.0.0-" + strings.Repeat("a.", 32)
+	for _, order := range [][2]string{
+		{many + "1", many + "2"},
+		{"1.0.0-99999999999999999999", "1.0.0-100000000000000000000"},
+		{"1.0.0-9223372036854775807", "1.0.0-9223372036854775808"},
+		{"1.0.0-100000000000000000000", "1.0.0-a"},
+		{"1.0.0-7", "1.0.0--7"},
+		{"1.0.0-0", "1.0.0-1"},
+	} {
+		lower, okLower := Parse(order[0])
+		higher, okHigher := Parse(order[1])
+		if !okLower || !okHigher {
+			t.Fatalf("%q does not parse", order)
+		}
+		if Compare(lower, higher) != -1 || Compare(higher, lower) != 1 || Compare(higher, higher) != 0 {
+			t.Errorf("%s and %s: %d, %d", order[0], order[1], Compare(lower, higher), Compare(higher, lower))
+		}
+	}
+}
+
+// Valid takes what Parse takes, and a version with a number no int holds, which Parse refuses.
+func TestValid_3D(t *testing.T) {
+	const long = "v1.99999999999999999999.0-rc.1"
+	if _, parsed := Parse(long); parsed || !Valid(long) {
+		t.Errorf("%s: parsed %v, valid %v", long, parsed, Valid(long))
+	}
+	for text, want := range map[string]bool{"1.2.3": true, "v1.2.3+b": true, "v1.2": false, "v01.2.3": false, "core/v1.2.3": false, "": false} {
+		if Valid(text) != want {
+			t.Errorf("Valid(%q) = %v", text, !want)
 		}
 	}
 }
