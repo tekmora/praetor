@@ -78,7 +78,12 @@ func createJob() (syscall.Handle, error) {
 // Windows refuses to assign it. It refuses one that is ending too, before that process counts as
 // ended, so a refused one gets refusedJobWait to end; only one that stays is an error. A caller
 // whose deadline is shorter sees that deadline instead.
-func assignToJob(job syscall.Handle, pid int) (resultErr error) {
+func assignToJob(job syscall.Handle, pid int) error {
+	return assignToJobWithin(job, pid, refusedJobWait)
+}
+
+// assignToJobWithin is assignToJob with wait milliseconds for a refused process to end.
+func assignToJobWithin(job syscall.Handle, pid int, wait uint32) (resultErr error) {
 	process, err := syscall.OpenProcess(processSetQuota|syscall.PROCESS_TERMINATE|syscall.SYNCHRONIZE, false, uint32(pid)) // #nosec G115 -- a process id Windows returned as a 32-bit value.
 	if err != nil {
 		return fmt.Errorf("util: open process %d for its job object: %w", pid, err)
@@ -88,7 +93,7 @@ func assignToJob(job syscall.Handle, pid int) (resultErr error) {
 	if assigned != 0 {
 		return nil
 	}
-	if state, waitErr := syscall.WaitForSingleObject(process, refusedJobWait); waitErr == nil && state == syscall.WAIT_OBJECT_0 {
+	if state, waitErr := syscall.WaitForSingleObject(process, wait); waitErr == nil && state == syscall.WAIT_OBJECT_0 {
 		return nil
 	}
 	return fmt.Errorf("util: assign process %d to its job object: %w", pid, err)
