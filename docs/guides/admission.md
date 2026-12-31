@@ -436,7 +436,7 @@ The command rejects unknown fields, duplicate keys and repeated names in both.
 
 The published form is the object a cluster repository generates, `schemaVersion` 1, with an
 `executors` array whose entries name `name`, `host`, `port`, `user`, `workspaceRoot`, `cores`,
-`memoryGiB`, `class`, `knownHosts` and, optionally, `workspaceGiB`:
+`memoryGiB`, `class`, `knownHosts` and, optionally, `workspaceGiB` and `stepWorkspaceGiB`.
 
 ```json
 {
@@ -467,9 +467,9 @@ pinned key. `port` is 1–65535.
 
 `workspaceGiB` is the most the work folder may hold, in whole GiB; the bare form calls it
 `workspace_gib`. Admission judges the [room in the work folder](#room-in-the-work-folder) against it, and
-that section says which number belongs there. The reader refuses unknown fields, so a `praetorctl` from
-before this field refuses the whole list that carries it: update every `praetorctl` that reads a list
-before the field goes into it.
+that section says which number belongs there. `stepWorkspaceGiB` (`step_workspace_gib` in the bare form)
+sets the expected size of one run folder on this executor. Readers refuse unknown fields. Update every
+`praetorctl` that reads the list before adding a new field.
 
 The bare form is a JSON array of entries that require `name`, `ssh_host`, `ssh_user`,
 `workspace_root`, `memory_gib` and `class`, with optional `ssh_port` and `known_hosts`. `cores` is
@@ -495,8 +495,8 @@ directory below `/`. `memory_gib` is a positive integer; when present, `cores` i
 the pod cgroup. `cpu-offload` is the supported class. Home executors run in a pod whose cgroup
 is the memory barrier: the pod carries a small CPU request, a memory limit equal to the step's
 `MemoryMax`, and an `emptyDir` workspace. The executor needs a POSIX login shell, Bash, Git, GNU
-coreutils 8.31 or later and `setsid` and `flock` of util-linux over SSH. Without a `knownHosts` line its SSH host key must already be trusted by the
-workstation.
+coreutils 8.31 or later, GNU `sed` with `-z`, and `setsid` and `flock` of util-linux over SSH. Without a
+`knownHosts` line its SSH host key must already be trusted by the workstation.
 
 Admission reads `/proc/loadavg`, `/proc/meminfo`, and the pod cgroup counters under
 `/sys/fs/cgroup/` (`memory.max`, `memory.current`, `memory.stat`, `cpu.max`, `cpu.pressure`) and the
@@ -639,14 +639,29 @@ However slow `du` is under its bound, a later probe takes its result, and any nu
 cause one `du`. The admission line says how old the reading is.
 
 The room is the limit less the use, or the free space when that is less. Without a limit it is the free
-space alone, and the line says `limit undeclared`. Each step of the same user on this workstation that
-already holds a lease on the executor takes 3 GiB off the room, for what it may still write. The executor
-is held while the room is below `--min-workspace-free-gib`, 6 GiB by default. A hold names its cause, the
-next step and, where `du` ran, the three largest folders in the work folder with their size and the time
-since their own content changed; a hidden one is named a cache:
+space alone, and the line says `limit undeclared`. For each running step of this user on this workstation,
+admission subtracts the part of its expected size that the run folder has yet to reach. A 1 GiB step
+whose folder already holds 0.4 GiB reserves 0.6 GiB. A folder at or above its estimate reserves zero.
+
+The estimate defaults to 1 GiB. Set `stepWorkspaceGiB` for an executor or pass `--step-workspace-gib 20`
+to override it for one step. Both take whole numbers from 1 to 1,048,576 GiB. The lease records the chosen
+size so later admissions use it even if their own settings differ. The estimate does not cap writes.
+
+The same `du` walk supplies the folder total and individual run sizes. A missing or unreadable run folder,
+a reading that predates the lease, or a disk check without a folder limit leaves the full estimate reserved.
+An older lease without a recorded size reserves 1 GiB. The line gives the total reserve, the number of
+running steps and how many lack a usable reading.
+
+The executor waits while the room is below `--min-workspace-free-gib`, 6 GiB by default. A hold names
+its cause, the next step and, where `du` ran, the three largest folders with their size and the time
+since their own content changed. Hidden folders are labelled as caches. The hold is one line, broken here to fit:
 
 ```text
-10:20:01 admission test: build-executor-0 held: workspace room 5.0 GiB < 6.0 GiB floor (used 25.0 GiB of 30.0 GiB limit, read 40s ago, 100.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s)); next: if no step runs there, remove what a killed session left or trim the caches; largest folders: ".cache" (cache) 14.0 GiB, changed 5m0s ago, ".tmp" (cache) 6.0 GiB, changed 10s ago, "praetor-admit.a1b2c3d4e5" (run folder) 2.0 GiB, changed 13h0m0s ago; swap floor skipped (executor has no swap); pod cpu pressure 0.0% (0.0 of 3.0 waiting cores allowed) (available 20.0 GiB, swap free 0.0 GiB)
+10:20:01 admission test: build-executor-0 held: workspace room 5.0 GiB < 6.0 GiB floor
+(used 25.0 GiB of 30.0 GiB limit, read 40s ago, 100.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), 0 without a reading)
+next: if no step runs there, remove what a killed session left or trim the caches
+largest folders: ".cache" (cache) 14.0 GiB, changed 5m0s ago, ".tmp" (cache) 6.0 GiB, changed 10s ago,
+"praetor-admit.a1b2c3d4e5" (run folder) 2.0 GiB, changed 13h0m0s ago
 ```
 
 Admission removes none of these folders and ends no process of an earlier run: a name, an age and a
@@ -664,7 +679,7 @@ missing process do not prove that nobody works there.
 | `published workspace limit unread: ...` | the published file holds no number | correct the file |
 | `workspace limit ... is not above the ... floor` | no step ever fits | raise `workspaceGiB` or lower the floor |
 
-The 3 GiB per running step rest on the leases, which admit keeps under the executor's name below
+Admission keeps the leases under the executor's name below
 `XDG_RUNTIME_DIR`, or without it below `TMPDIR` (`/tmp` by default). So every launcher of one user that
 shares an executor needs the same one of these and one name for that executor in every list: a service or a
 cron job without `XDG_RUNTIME_DIR`, or a second list with another name for the machine, counts its steps
@@ -678,10 +693,15 @@ nothing and reads nothing of the folder.
 
 The gate has these limits:
 
-- What a running step has written is in the use and in its 3 GiB at once, so the gate holds early rather than late.
+- Growth beyond a step's estimate consumes room until the next reading accounts for it.
+- The reserve covers the run folder alone. What a step writes elsewhere in the work folder, such as its temporary
+  files and caches, counts only once a reading has it. Where steps write much there, set `stepWorkspaceGiB` to what a
+  whole step needs at its peak.
+- A step is not judged by its own estimate: it needs the floor to start, and its estimate holds back the later ones.
 - A kept reading is up to 10 minutes old: what grew since is not in it.
 - Steps of other users and other workstations show in the use only.
-- Two waiters that read at the same moment can both be admitted: counting the leases and taking one are two acts.
+- Two waiters can both pass before either publishes its estimate. An empty lease counts as 1 GiB
+  until the launcher records the size and folder, before sending the checkout.
 - What the pod holds outside the work folder is not read; it is part of the number above.
 
 ## Thresholds
@@ -692,6 +712,7 @@ The gate has these limits:
 | `--min-swap-free-gib` | `15` | least `SwapFree` the host must report |
 | `--max-load` | 1.25 per CPU | highest one-minute load average, and highest number of threads that run or wait for a CPU |
 | `--min-workspace-free-gib` | `6` | least [room in the work folder](#room-in-the-work-folder) of an executor; `0` judges none |
+| `--step-workspace-gib` | executor setting or `1` | expected final size of this remote run folder in whole GiB |
 | `--landing` | off | the step pushes or lands a change ([pushes go first](#pushes-and-landings-go-first)) |
 | `--wait` | `6h` | longest the step is held; after it the step is refused |
 | `--poll` | `1m` | time between readings while held |
