@@ -124,7 +124,8 @@ func TestCompactStateRewritesOnceAndCertifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(data)
-	if !strings.HasPrefix(text, compactStateLog) || strings.Contains(text, "**Activity**") || strings.Count(text, "<!-- praetor-state") != 1 {
+	if !strings.HasPrefix(text, compactStateLog) || strings.Contains(text, "**Activity**") || strings.Count(text, "<!-- praetor-state:v2") != 1 ||
+		strings.Count(text, "<!-- praetor-state:v1") != 1 {
 		t.Fatalf("compaction output wrong:\n%s", text)
 	}
 	if !strings.Contains(text, "- compact 3 entries, 1 markers dropped | ") {

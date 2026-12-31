@@ -75,7 +75,7 @@ func certifyStateRewrite(ctx context.Context, rootPath string, expected []byte, 
 		return 0, err
 	}
 	lRoot := ledgerRoot(ctx, rootPath)
-	binding, err := bindStateV2(ctx, lRoot, snap)
+	binding, err := bindStateWrite(ctx, lRoot, snap)
 	if err != nil {
 		return 0, err
 	}
@@ -103,7 +103,7 @@ func (b syncBinding) fitCertificate(base string, snap *StateSnapshot, report *Co
 	marker, _ := b.marker("")
 	for pass := 0; pass <= stateKeepEntries; pass++ {
 		summary := fmt.Sprintf("compact %d entries, %d markers dropped", report.Rewritten, report.MarkersDropped)
-		size := len(entryFromSnapshot(snap, summary).render()) + 1 + len(marker)
+		size := len(entryFromSnapshot(snap, summary).render()) + 1 + len(marker) + companionSize
 		// The separator belongs to the preceding entry, just as in logEntry.
 		projected, cut, err := compactStateWindow(base+"\n", stateKeepEntries-1, stateKeepMarkedBytes-size)
 		if err != nil {

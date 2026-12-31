@@ -447,13 +447,27 @@ in front of it, which keeps `tree` and `at` for its worktree.
 
 A stale result names the part that differs; one of a former marker names none. Editing an
 earlier entry, moving entries, cutting off the last ones, changing the last marker or adding
-text after it fails the log check. Verification never searches
+text after it, one line of the former kind aside, fails the log check. Verification never searches
 archived history. If rotation moves a worktree's last marked entry or compaction
 drops its marker, verification reports `state synchronization missing for this worktree`.
-Run `praetorctl state sync .` in that worktree. A `praetorctl` from before these markers
-reports a missing synchronization for a ledger that a newer one has written. Two writers starting from the same
+Run `praetorctl state sync .` in that worktree. Two writers starting from the same
 snapshot cannot both replace it. Retry a refused write against the updated log.
 See `internal/state/sync_binding_worktree_test.go` for these cases.
+
+A sync writes a marker of the former kind as the last line of the file, behind its own:
+
+```text
+<!-- praetor-state:v1 sha256:… -->
+```
+
+It is there for a `praetorctl` from before #2408, which reads nothing else: the hooks of an older
+branch, or of a clone whose default branch builds an older engine. That one accepts the checkout that
+synced last and judges every other one by the same line, as it always did. This engine never judges
+that line where its own marker stands in front of it, and the next sync replaces it.
+
+An engine built from `main` between #2408 and this change knows both kinds and judges the former line
+first. With such an engine a checkout can read as stale after another one has synced with this one, as
+before #2408. `praetorctl state sync .` in that checkout ends it, and so does a newer engine.
 
 Git reports both full object IDs for a binary change. The binding therefore detects
 a same-size replacement without buffering a binary patch. If a binary change was
@@ -539,10 +553,10 @@ Both roots are canonicalised before hashing. Windows short and long names and
 macOS paths through `/var` and `/private/var` must resolve to the same directory
 (#135, `internal/state/sync_binding_alias_test.go`).
 
-A final `praetor-state:v1` marker still uses the original combined hash
-(`stateBinding` and `stateLogHash` in `internal/state/sync_binding.go`). The next
-sync writes v2. Earlier v1 entries can stay in the log. Each worktree needs its
-own v2 sync to verify independently.
+A final `praetor-state:v1` marker with none of the present kind in front of it is judged by the
+original combined hash (`stateBinding` and `stateLogHash` in `internal/state/sync_binding.go`). The
+next sync writes v2. Earlier v1 entries can stay in the log. Each worktree needs its own v2 sync to
+verify independently.
 
 One path is outside the Git binding besides `.workingdir`: the gate's Exit-0 receipt
 `.standards-receipt.json` at the ledger root. `praetorctl gate run` writes it after the turn's
