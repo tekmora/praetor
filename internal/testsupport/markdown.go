@@ -15,6 +15,12 @@ import (
 // MarkdownLineLimit is markdownlint's default MD013 line length.
 const MarkdownLineLimit = 80
 
+// ReadmeHeader is a compliant first screen for presentation, adoption and CLI tests.
+const ReadmeHeader = "# Widgets\n\nWidgets builds small tools.\n\n" +
+	"[![Release](https://img.shields.io/badge/release-v1-blue?style=for-the-badge)](releases)\n" +
+	"![Checks](https://img.shields.io/badge/checks-passing-green?style=for-the-badge)\n" +
+	"![Licence](https://img.shields.io/badge/licence-MIT-blue?style=for-the-badge)\n\n"
+
 // maxMarkdownLines bounds one MarkdownFindings scan (HISS-02).
 const maxMarkdownLines = 20000
 

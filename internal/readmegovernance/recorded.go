@@ -40,7 +40,7 @@ func blockBody(content string) ([]string, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("README line endings are inconsistent: %w", err)
 	}
-	first, last, err := util.FindMarkedBlock(normalized, Start, End)
+	first, last, err := util.FindMarkdownBlock(normalized, Start, End)
 	if err != nil {
 		return nil, false, fmt.Errorf("README governance markers: %w", err)
 	}
@@ -88,7 +88,7 @@ func baselineState(state State, description string) (State, error) {
 // only inside the region Praetor re-renders. Content without a managed block comes back
 // unchanged; unbalanced or duplicated markers are an error.
 func WithoutBlockBody(content string) (string, error) {
-	first, last, err := util.FindMarkedBlock(content, Start, End)
+	first, last, err := util.FindMarkdownBlock(content, Start, End)
 	if err != nil {
 		return "", fmt.Errorf("README governance markers: %w", err)
 	}

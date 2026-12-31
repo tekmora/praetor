@@ -10,6 +10,7 @@ import (
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/readmepresentation"
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -19,6 +20,8 @@ const (
 	testReadmeGovernanceEnd   = "<!-- praetor:readme-governance:end -->"
 )
 
+// TestAdoptReadmeGovernanceNeverCertifiesAnUnverifiedRepository checks that a custom
+// badge survives adoption and the footer describes the pending baseline in plain text.
 func TestAdoptReadmeGovernanceNeverCertifiesAnUnverifiedRepository(t *testing.T) {
 	repoPath := newTestRepo(t, "readme-pending")
 	initial := "# Demo\n\n" + legacyPraetorBadge + "\n\nHuman introduction.\n"
@@ -35,7 +38,7 @@ func TestAdoptReadmeGovernanceNeverCertifiesAnUnverifiedRepository(t *testing.T)
 	}
 	assertNoIssues(t, report)
 	content := mustRead(t, filepath.Join(repoPath, readmeFile))
-	for _, falseClaim := range []string{"HISS%20Compliant", "This repository conforms"} {
+	for _, falseClaim := range []string{"HISS%20Compliant", "This repository conforms", "certificate", "praetor-hiss-badge"} {
 		if strings.Contains(content, falseClaim) {
 			t.Fatalf("unverified adoption published %q:\n%s", falseClaim, content)
 		}
@@ -43,16 +46,14 @@ func TestAdoptReadmeGovernanceNeverCertifiesAnUnverifiedRepository(t *testing.T)
 	if strings.Count(content, legacyPraetorBadge) != 1 {
 		t.Fatalf("custom HISS badge was removed or duplicated:\n%s", content)
 	}
-	for _, marker := range []string{testReadmeGovernanceStart, testReadmeGovernanceEnd} {
-		if strings.Count(content, marker) != 1 {
-			t.Fatalf("managed governance marker %q missing or duplicated:\n%s", marker, content)
-		}
-	}
-	if !strings.Contains(content, "not a verification certificate") {
-		t.Fatalf("managed block does not explain its evidence boundary:\n%s", content)
+	assertReadmeFooter(t, content, initial)
+	if !strings.Contains(content, "no recorded baseline yet") {
+		t.Fatalf("expected the pending baseline after the original introduction:\n%s", content)
 	}
 }
 
+// TestAdoptReadmeGovernanceRefreshesManagedStateIdempotently checks plain readoption
+// moves the old header below the introduction and preserves the recorded count on rerun.
 func TestAdoptReadmeGovernanceRefreshesManagedStateIdempotently(t *testing.T) {
 	repoPath := newTestRepo(t, "readme-refresh")
 	readme := "# Legacy\n\n" + testReadmeGovernanceStart + "\nstale generated claim\n" +
@@ -68,9 +69,7 @@ func TestAdoptReadmeGovernanceRefreshesManagedStateIdempotently(t *testing.T) {
 	if strings.Contains(first, "stale generated claim") || !strings.Contains(first, "1%20baselined") {
 		t.Fatalf("managed block was not refreshed from the recorded baseline:\n%s", first)
 	}
-	if !strings.Contains(first, "Human tail.") {
-		t.Fatalf("human README content was not preserved:\n%s", first)
-	}
+	assertReadmeFooter(t, first, "# Legacy\n\nHuman tail.\n")
 	if _, err := Adopt(context.Background(), opts); err != nil {
 		t.Fatalf("second adopt: %v", err)
 	}
@@ -222,10 +221,21 @@ func TestAdoptReadmeGovernanceLinksTheOriginForge(t *testing.T) {
 }
 
 const (
-	testCompliantHeader = "# widgets\n\n[![Release](https://img.shields.io/badge/release-v1.0-blue?style=for-the-badge)](https://example.com)\n\n**Fast widget engine**\n\n"
+	testCompliantHeader = testsupport.ReadmeHeader
 	testCompliantBody   = "## 🚀 Get started\n\nInstall it.\n\n## 🤝 Contribute\n\nSend a PR.\n"
 )
 
+// assertReadmeFooter checks the entire adopter text and exactly one final marker pair.
+func assertReadmeFooter(t *testing.T, got, body string) {
+	t.Helper()
+	if !strings.HasPrefix(got, body+"\n"+testReadmeGovernanceStart+"\n") ||
+		!strings.HasSuffix(got, testReadmeGovernanceEnd+"\n") ||
+		strings.Count(got, testReadmeGovernanceStart) != 1 || strings.Count(got, testReadmeGovernanceEnd) != 1 {
+		t.Fatalf("expected one footer after %q, got:\n%s", body, got)
+	}
+}
+
+// TestAdoptPlacesGovernanceBlockLast checks initial adoption preserves all sections.
 func TestAdoptPlacesGovernanceBlockLast(t *testing.T) {
 	repoPath := newTestRepo(t, "widgets")
 	readmePath := filepath.Join(repoPath, readmeFile)
@@ -239,15 +249,15 @@ func TestAdoptPlacesGovernanceBlockLast(t *testing.T) {
 		t.Fatalf("scratch adopt: %v", err)
 	}
 	adopted := mustRead(t, readmePath)
-	if strings.Index(adopted, testReadmeGovernanceStart) < strings.Index(adopted, "## 🤝 Contribute") {
-		t.Fatalf("scratch adopt did not place governance block at end:\n%s", adopted)
-	}
+	assertReadmeFooter(t, adopted, testCompliantHeader+testCompliantBody)
 	findings, infos, err := readmepresentation.CheckContentWithInfo(repoPath, readmeFile, adopted)
 	if err != nil || len(findings) != 0 || len(infos) != 0 {
 		t.Fatalf("scratch adopt README-05 check: findings=%v infos=%v err=%v", findings, infos, err)
 	}
 }
 
+// TestAdoptForceRelocatesGovernanceBlockAfterH1ToEnd checks that moving the block
+// clears the placement notice without changing any of the adopter's sections.
 func TestAdoptForceRelocatesGovernanceBlockAfterH1ToEnd(t *testing.T) {
 	repoPath := newTestRepo(t, "widgets")
 	readmePath := filepath.Join(repoPath, readmeFile)
@@ -267,12 +277,62 @@ func TestAdoptForceRelocatesGovernanceBlockAfterH1ToEnd(t *testing.T) {
 		t.Fatalf("adopt --force: %v", err)
 	}
 	relocated := mustRead(t, readmePath)
-	if strings.Index(relocated, testReadmeGovernanceStart) < strings.Index(relocated, "## 🤝 Contribute") {
-		t.Fatalf("adopt --force did not move governance block to end:\n%s", relocated)
-	}
+	assertReadmeFooter(t, relocated, testCompliantHeader+testCompliantBody)
 	findings, infos, err = readmepresentation.CheckContentWithInfo(repoPath, readmeFile, relocated)
 	if err != nil || len(findings) != 0 || len(infos) != 0 {
 		t.Fatalf("after adopt --force expected 0 findings and 0 infos, got findings=%v infos=%v err=%v", findings, infos, err)
+	}
+}
+
+// TestAdoptBaselinesStatusBeforeRelocatedFooter checks the first snapshot against the
+// README an enforced audit reads after adoption moves the managed block past Usage.
+func TestAdoptBaselinesStatusBeforeRelocatedFooter(t *testing.T) {
+	const status = testCompliantHeader + "## Status\n\n" +
+		"![Security](https://img.shields.io/badge/security-ok-blue?style=for-the-badge)\n"
+	const usage = "## Usage\n\nRun it.\n"
+	repo := newTestRepo(t, "readme-status")
+	opts := AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repo}
+	if _, err := adoptOrStep(t, opts, false, reconcileManifest); err != nil {
+		t.Fatal(err)
+	}
+	enableReadmePresentationGate(t, repo)
+	path := filepath.Join(repo, readmeFile)
+	mustWrite(t, path, status+"\n"+previousRelativeBlock+"\n\n"+usage)
+	opts.RecordBaseline = true
+	if _, err := Adopt(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	assertReadmeFooter(t, mustRead(t, path), status+"\n"+usage)
+	base, err := baseline.LoadBaseline(filepath.Join(repo, ".readme-baseline.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.Infractions) != 1 || base.Infractions[0].RuleID != readmepresentation.RuleIDBadgeBlock ||
+		base.Infractions[0].LineNumber != strings.Count(status, "\n") {
+		t.Fatalf("expected one finding on the security badge, got %+v", base.Infractions)
+	}
+	if _, err := readmepresentation.Audit(t.Context(), readmepresentation.Options{Root: repo, Baseline: base, Enforce: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAdoptForcePreservesStandaloneFooterCRLF exercises a README whose only evidence
+// of the line ending convention is inside the block that adoption refreshes.
+func TestAdoptForcePreservesStandaloneFooterCRLF(t *testing.T) {
+	repo := newTestRepo(t, "readme-crlf")
+	path := filepath.Join(repo, readmeFile)
+	mustWrite(t, path, strings.ReplaceAll(previousRelativeBlock+"\n", "\n", "\r\n"))
+	opts := AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repo, Force: true, Facets: []string{"security:high"}}
+	step := chainAdoptSteps(reconcileManifest, reconcileLockfile, reconcilePolicyCatalog, reconcileReadme)
+	if _, err := adoptOrStep(t, opts, false, step); err != nil {
+		t.Fatal(err)
+	}
+	got := mustRead(t, path)
+	if !strings.HasSuffix(got, testReadmeGovernanceEnd+"\r\n") || strings.Count(got, "\n") != strings.Count(got, "\r\n") {
+		t.Fatalf("force lost the original line endings: %q", got)
+	}
+	if strings.Contains(got, "praetor-docs-") || !strings.Contains(got, "https://github.com/acme/readme-crlf/blob/HEAD/AGENTS.md") {
+		t.Fatalf("wrong links after a documentation-disabled refresh: %q", got)
 	}
 }
 
@@ -394,6 +454,8 @@ func mustAdoptReadmeBaseline(t *testing.T, _, _ string, opts AdoptOptions) *Adop
 	return rep
 }
 
+// TestAdoptRerecord_PerClassMonotonicAndLegacyDebtCountExcludesReadme keeps presentation debt out of
+// the legacy debt count.
 func TestAdoptRerecord_PerClassMonotonicAndLegacyDebtCountExcludesReadme(t *testing.T) {
 	lockRoot := newAdoptLockSource(t)
 	repoPath := newTestRepo(t, "readme-cancel-hiss")
@@ -421,7 +483,7 @@ func TestAdoptRerecord_PerClassMonotonicAndLegacyDebtCountExcludesReadme(t *test
 	if verifyRep.LegacyDebtCount != 0 {
 		t.Fatalf("verify LegacyDebtCount = %d, want 0", verifyRep.LegacyDebtCount)
 	}
-	mustWrite(t, filepath.Join(repoPath, readmeFile), "# Minimal\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n")
+	mustWrite(t, filepath.Join(repoPath, readmeFile), testCompliantHeader)
 	mustWrite(t, filepath.Join(repoPath, "rec.go"), "package main\nfunc loop(n int) int { return loop(n - 1) }\n")
 	if _, err := Adopt(t.Context(), AdoptOptions{
 		LockSourceRoot: lockRoot, Path: repoPath, RecordBaseline: true, RerecordBaseline: true,
@@ -430,10 +492,12 @@ func TestAdoptRerecord_PerClassMonotonicAndLegacyDebtCountExcludesReadme(t *test
 	}
 }
 
+// TestAdoptRerecord_HISSFixDoesNotCancelNewReadmeDebt prevents HISS fixes from offsetting new README
+// debt.
 func TestAdoptRerecord_HISSFixDoesNotCancelNewReadmeDebt(t *testing.T) {
 	lockRoot := newAdoptLockSource(t)
 	repoPath := newTestRepo(t, "hiss-cancel-readme")
-	mustWrite(t, filepath.Join(repoPath, readmeFile), "# Minimal\n[![a](https://img.shields.io/badge/a-b-blue?style=for-the-badge)](https://x)\n**Tag**\n")
+	mustWrite(t, filepath.Join(repoPath, readmeFile), testCompliantHeader)
 	mustWrite(t, filepath.Join(repoPath, "rec.go"), "package main\nfunc loop(n int) int { return loop(n - 1) }\n")
 	mustAdoptReadmeBaseline(t, lockRoot, repoPath, AdoptOptions{
 		LockSourceRoot: lockRoot, Path: repoPath, RecordBaseline: true,

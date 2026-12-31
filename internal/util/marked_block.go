@@ -53,6 +53,26 @@ func (f *MarkdownFence) Open() bool { return f.marker != "" }
 // opening line rather than recomputing the run.
 func (f *MarkdownFence) Marker() string { return f.marker }
 
+// MarkdownIndentedCode reports whether a line reaches the four-column code indent.
+// A tab in the first four columns always advances to at least that boundary.
+func MarkdownIndentedCode(line string) bool {
+	for i := 0; i < len(line) && i < 4; i++ {
+		if line[i] != ' ' {
+			return line[i] == '\t'
+		}
+	}
+	return len(line) >= 4
+}
+
+// MarkdownBlockLine trims a source line for block recognition. Indented code
+// cannot open or close a fence or supply a live marker.
+func MarkdownBlockLine(line string) string {
+	if MarkdownIndentedCode(line) {
+		return ""
+	}
+	return strings.TrimSpace(line)
+}
+
 // Inside advances the tracker by one line and reports whether that line is fenced content
 // or a fence delimiter. Callers pass an already whitespace-trimmed line, exactly once per
 // line, in document order, and skip every line for which it returns true.
@@ -86,18 +106,24 @@ func (f *MarkdownFence) Inside(trimmed string) bool {
 // ignored inside fenced code. It returns the zero-based line indexes of both markers, or
 // (-1, -1) when neither marker is present.
 func FindMarkedBlock(content, start, end string) (first, last int, err error) {
-	return findMarkedBlock(content, start, end, MaxMarkedBlockLines)
+	return FindMarkedBlockWithinBudget(content, start, end, MaxMarkedBlockLines)
+}
+
+// FindMarkdownBlock applies FindMarkedBlock's checks outside Markdown examples.
+// List and quote containers determine the indentation of each code block.
+func FindMarkdownBlock(content, start, end string) (first, last int, err error) {
+	return findMarkedBlock(content, start, end, MaxMarkedBlockLines, readmeMarkerLines)
 }
 
 // FindMarkedBlockWithinBudget locates a marked block using the caller's positive line
 // budget while retaining FindMarkedBlock's marker, duplication and fenced-code rules.
 func FindMarkedBlockWithinBudget(content, start, end string, maxLines int) (first, last int, err error) {
-	return findMarkedBlock(content, start, end, maxLines)
+	return findMarkedBlock(content, start, end, maxLines, trimmedMarkerLines)
 }
 
 // findMarkedBlock applies the canonical marker and fenced-code rules within an explicit
 // line budget.
-func findMarkedBlock(content, start, end string, maxLines int) (first, last int, err error) {
+func findMarkedBlock(content, start, end string, maxLines int, prepare func([]string)) (first, last int, err error) {
 	if !distinctMarkers(start, end) || maxLines < 1 {
 		return -1, -1, ErrMarkedBlockArguments
 	}
@@ -105,7 +131,8 @@ func findMarkedBlock(content, start, end string, maxLines int) (first, last int,
 	if len(lines) > maxLines {
 		return -1, -1, fmt.Errorf("%w: more than %d lines", ErrMarkedBlockBudget, maxLines)
 	}
-	starts, ends := markerLines(lines, start, end, maxLines)
+	prepare(lines)
+	starts, ends := markerLines(lines, start, end)
 	switch {
 	case len(starts) > 1 || len(ends) > 1:
 		return -1, -1, fmt.Errorf("%w: %s .. %s", ErrMarkedBlockDuplicated, start, end)
@@ -121,14 +148,31 @@ func distinctMarkers(start, end string) bool {
 	return start != "" && end != "" && start != end
 }
 
-// markerLines returns the line indexes of each marker outside fenced code.
-func markerLines(lines []string, start, end string, maxLines int) (starts, ends []int) {
+// trimmedMarkerLines retains indentation-insensitive fence handling for non-README callers.
+func trimmedMarkerLines(lines []string) {
 	fence := MarkdownFence{}
-	for i := 0; i < len(lines) && i < maxLines; i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if fence.Inside(trimmed) {
-			continue
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(line)
+		if fence.Inside(lines[i]) {
+			lines[i] = ""
 		}
+	}
+}
+
+// readmeMarkerLines exposes only standalone markers outside literal source ranges.
+func readmeMarkerLines(lines []string) {
+	for i, line := range ParseReadme(lines) {
+		if line.Code || line.Text != lines[i] {
+			lines[i] = ""
+		} else {
+			lines[i] = strings.TrimSpace(lines[i])
+		}
+	}
+}
+
+// markerLines returns the line indexes of each marker in the prepared document.
+func markerLines(lines []string, start, end string) (starts, ends []int) {
+	for i, trimmed := range lines {
 		if trimmed == start {
 			starts = append(starts, i)
 		}
@@ -220,7 +264,7 @@ func replaceMarkedBlock(content, start, end, body string, maxLines, scanLines in
 	if maxLines < 1 || scanLines < 1 {
 		return "", false, ErrMarkedBlockArguments
 	}
-	first, last, err := findMarkedBlock(content, start, end, scanLines)
+	first, last, err := FindMarkedBlockWithinBudget(content, start, end, scanLines)
 	if err != nil {
 		return "", false, err
 	}

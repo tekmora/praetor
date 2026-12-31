@@ -15,6 +15,165 @@ func testBlock(inner string) string {
 	return testBlockStart + "\n" + inner + "\n" + testBlockEnd
 }
 
+// TestFindMarkdownBlockIndentation checks both fence delimiters and literal markers.
+func TestFindMarkdownBlockIndentation(t *testing.T) {
+	for _, indent := range []string{"    ", "\t", " \t", "   \t"} {
+		for _, tc := range []struct {
+			prefix string
+			start  int
+		}{
+			{indent + "~~~\n", 1},
+			{indent + testBlockStart + "\n" + indent + testBlockEnd + "\n", 2},
+			{"   ~~~\n" + indent + "~~~\n" + testBlock("quoted") + "\n   ~~~\n", 6},
+		} {
+			first, last, err := FindMarkdownBlock(tc.prefix+testBlock("live"), testBlockStart, testBlockEnd)
+			if err != nil || first != tc.start || last != tc.start+2 {
+				t.Errorf("after %q: span %d..%d, err=%v", tc.prefix, first, last, err)
+			}
+		}
+	}
+}
+
+// TestFindMarkdownBlockListIndentation measures literal indentation from the list content.
+func TestFindMarkdownBlockListIndentation(t *testing.T) {
+	for _, tc := range []struct {
+		prefix, indent string
+		live           bool
+	}{
+		{"", "    ", false},
+		{"- Example\n\n", "    ", true},
+		{"- Example\n\n", "     ", true},
+		{"- Example\n\n", "      ", false},
+		{"- Outer\n  - Inner\n\n", "       ", true},
+		{"- Outer\n  - Inner\n\n", "        ", false},
+	} {
+		doc := tc.prefix + tc.indent + testBlockStart + "\n" + tc.indent + testBlockEnd
+		wantFirst, wantLast := -1, -1
+		if tc.live {
+			wantFirst = strings.Count(tc.prefix, "\n")
+			wantLast = wantFirst + 1
+		}
+		first, last, err := FindMarkdownBlock(doc, testBlockStart, testBlockEnd)
+		if err != nil || first != wantFirst || last != wantLast {
+			t.Errorf("document %q: span %d..%d, err=%v", doc, first, last, err)
+		}
+	}
+}
+
+// TestParseReadmeList checks the closing delimiter and the first line outside the fence.
+func TestParseReadmeList(t *testing.T) {
+	view := ParseReadme([]string{"- Example", "", "    ~~~md", "  " + testBlockStart, "  ~~~", "    prose"})
+	if fence := view[2].Fence; fence == nil || !fence.Closed || fence.Language != "md" || fence.Lines != 1 {
+		t.Fatalf("nested fence = %+v", fence)
+	}
+	if !view[2].Code || !view[3].Code || !view[4].Code || view[5].Code {
+		t.Fatal("code boundaries do not match the list example")
+	}
+}
+
+// TestParseReadmeSource checks byte offsets and unmodified input across soft breaks.
+func TestParseReadmeSource(t *testing.T) {
+	const image = "![Check](\n  badge.png)"
+	const content = "π " + image + "\n\nUse `a\n<!--` here."
+	lines := strings.Split(content, "\n")
+	view := ParseReadme(lines)
+	if len(view) != len(lines) || strings.Join(lines, "\n") != content {
+		t.Fatal("source text or line count changed")
+	}
+	want := ReadmeImage{Source: image, Destination: "badge.png", Last: 1}
+	if got := view[0].Images; len(got) != 1 || got[0] != want {
+		t.Fatalf("images = %+v, want %+v", got, want)
+	}
+	if strings.Contains(view[4].Text, "<!--") || !strings.Contains(view[4].Text, "here.") {
+		t.Fatalf("literal opener or missing prose in %q", view[4].Text)
+	}
+}
+
+// TestParseReadmeHTMLRanges checks the closing line and both nested byte ranges.
+func TestParseReadmeHTMLRanges(t *testing.T) {
+	const tag = "<IMG\n  alt='Release' src='v.png'>"
+	const link = "[" + tag + "](\n  releases)"
+	const content = "<pre>\n" + testBlockStart + "\n</pre>\n" + testBlockEnd + "\n\nπ " + link + " tail"
+	lines := strings.Split(content, "\n")
+	view := ParseReadme(lines)
+	for i, line := range view {
+		if line.Code != (i < 3) || line.Original != lines[i] || line.Text != lines[i] {
+			t.Fatalf("line %d: %+v", i, line)
+		}
+	}
+	want := ReadmeImage{Source: link, HTML: tag, Alt: "Release", Destination: "v.png", Last: 7}
+	if images := view[5].Images; len(images) != 1 || images[0] != want {
+		t.Fatalf("images = %+v, want %+v", images, want)
+	}
+}
+
+// TestParseReadmeMixedHTML protects source bytes while exposing both sides of each example.
+func TestParseReadmeMixedHTML(t *testing.T) {
+	const literal = "<PRE title='π > β'><pre>demo</pre></PRE>"
+	const suffix = "<img src='shown'>"
+	lines := []string{"π " + literal + suffix, "", "<pre>", "hidden", "</pre>" + suffix}
+	view := ParseReadme(lines)
+	for i, want := range []string{
+		"π " + strings.Repeat(" ", len(literal)) + suffix, "", "", "", "      " + suffix,
+	} {
+		if view[i].Original != lines[i] || view[i].Code != (i != 1) || view[i].VisibleText() != want {
+			t.Fatalf("line %d: %+v, want visible %q", i, view[i], want)
+		}
+	}
+}
+
+// TestReadmeHTMLImages checks source offsets independently of decoded attribute values.
+func TestReadmeHTMLImages(t *testing.T) {
+	const prefix = "π <!-- <img src='comment'> --><a title='<img src=fake>'>"
+	const tag = "<IMG title='a > b' ALT='A &amp; B' SRC='a&amp;b' src='other' />"
+	count := 0
+	for start, image := range ReadmeHTMLImages(prefix + tag + "</a></img><img") {
+		count++
+		if start != len(prefix) || image.Source != tag || image.HTML != tag || image.Alt != "A & B" || image.Destination != "a&b" {
+			t.Fatalf("image at %d: %+v", start, image)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d images, want one", count)
+	}
+}
+
+// TestParseReadmeNestedPre distinguishes real tags from quoted and commented text.
+func TestParseReadmeNestedPre(t *testing.T) {
+	lines := []string{
+		"<div title='<pre>'>", "<!-- <pre> -->", "visible",
+		"<PRE", " class='π'>", "  sample  ", "</pre>", "visible", "</div>",
+	}
+	for i, line := range ParseReadme(lines) {
+		if line.Code != (i >= 3 && i <= 6) || line.Original != lines[i] || line.Text != lines[i] {
+			t.Fatalf("line %d: %+v", i, line)
+		}
+	}
+}
+
+// TestParseReadmeBoundary covers an empty input, literal images and an open fence at EOF.
+func TestParseReadmeBoundary(t *testing.T) {
+	if got := ParseReadme(nil); len(got) != 0 {
+		t.Fatalf("empty document = %+v", got)
+	}
+	view := ParseReadme([]string{"    ![A](example)", "", "~~~", "![B](example)"})
+	if !view[0].Code || len(view[0].Images) != 0 || !view[3].Code || len(view[3].Images) != 0 {
+		t.Fatalf("literal images leaked into prose: %+v", view)
+	}
+	if fence := view[2].Fence; fence == nil || fence.Closed || fence.Lines != 1 {
+		t.Fatalf("open fence = %+v", fence)
+	}
+}
+
+// TestFindMarkedBlockTrimmedFence preserves the indentation-insensitive scan for existing callers.
+func TestFindMarkedBlockTrimmedFence(t *testing.T) {
+	doc := "\t~~~\n" + testBlock("quoted") + "\n    ~~~\n" + testBlock("live")
+	first, last, err := FindMarkedBlock(doc, testBlockStart, testBlockEnd)
+	if err != nil || first != 5 || last != 7 {
+		t.Fatalf("trimmed scan: span %d..%d, err=%v", first, last, err)
+	}
+}
+
 func TestFindMarkedBlockPositive(t *testing.T) {
 	content := "# Title\n\n  " + testBlockStart + "  \nold\n" + testBlockEnd + "\ntail\n"
 	first, last, err := FindMarkedBlock(content, testBlockStart, testBlockEnd)

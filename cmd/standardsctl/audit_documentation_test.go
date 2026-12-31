@@ -537,6 +537,7 @@ func TestAuditDocumentationGateBranchRulesetDeclineBoundary(t *testing.T) {
 	}
 }
 
+// TestAuditReadmeDocumentationContract rejects drift in the documentation badge or command.
 func TestAuditReadmeDocumentationContract(t *testing.T) {
 	manifest := &config.Manifest{
 		Repository: config.RepositoryMetadata{Owner: "acme", Name: "widgets"},
@@ -561,14 +562,14 @@ func TestAuditReadmeDocumentationContract(t *testing.T) {
 		t.Fatalf("canonical documentation README failed audit: %v", err)
 	}
 	if err := auditReadmeGovernance(t.Context(), &config.Manifest{Repository: manifest.Repository}, opts); err == nil {
-		t.Fatal("documentation-disabled README retained the enabled badge and verification row")
+		t.Fatal("documentation-disabled README retained the enabled badge and command")
 	}
 	for name, stale := range map[string]string{
 		"missing badge": strings.Replace(canonical,
 			"[![Documentation Governance][praetor-docs-badge]][praetor-docs-runs]\n", "", 1),
-		"stale badge": strings.Replace(canonical, "github.com/acme/widgets/", "github.com/acme/old-widgets/", 1),
-		"missing row": strings.Replace(canonical,
-			"**Documentation**: `make docs-lint` enforces locked Markdown style and the\n", "", 1),
+		"stale badge URL": strings.Replace(canonical, "github.com/acme/widgets/", "github.com/acme/old-widgets/", 1),
+		"missing command": strings.Replace(canonical,
+			"Run `make docs-lint` to check the documentation.\n", "", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			writeFixtureFile(t, root, "README.md", stale)

@@ -153,7 +153,7 @@ func TestReconcileNegativeRejectsRelativeLinksAndUnknownForges(t *testing.T) {
 
 // Boundary: without a known forge the badge is an unlinked image, so no state renders a
 // repository-relative link or a guessed forge URL, with the documentation contract too (its
-// workflow badge is the only link); plain Reconcile refreshes the previous block in place,
+// workflow badge is the only link); plain Reconcile moves the refreshed block to the end,
 // keeping the text around it, with no --force equivalent: the whole marker region is
 // Praetor's. A README without a block, or with broken markers, has no linked host.
 func TestReconcileBoundaryUnlinkedBadgeAndPreviousBlockRefresh(t *testing.T) {
@@ -177,7 +177,7 @@ func TestReconcileBoundaryUnlinkedBadgeAndPreviousBlockRefresh(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("previous block not refreshed: changed=%v err=%v", changed, err)
 	}
-	if want := strings.Replace(out, End+"\n", End+"\n\nHuman tail.\n", 1); refreshed != want {
+	if want := strings.Replace(out, Start, "Human tail.\n\n"+Start, 1); refreshed != want {
 		t.Fatalf("refresh differs from a fresh rendering:\n%s\nwant:\n%s", refreshed, want)
 	}
 	if err := Verify(refreshed, state); err != nil {
@@ -196,9 +196,8 @@ const mkdocsBuildTimeout = 2 * time.Minute
 // buildPortal writes readme as the index page of a minimal MkDocs portal, the way a
 // documentation site includes its README, and runs a strict build. It returns the build's
 // combined output and error.
-func buildPortal(t *testing.T, mkdocs, readme string) (string, error) {
+func buildPortal(t *testing.T, root, mkdocs, readme string) (string, error) {
 	t.Helper()
-	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "docs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +213,31 @@ func buildPortal(t *testing.T, mkdocs, readme string) (string, error) {
 	res, err := util.RunCommandBytes(ctx, "", mkdocs, util.MaxCommandOutputBytes, "build", "--strict", "--config-file", filepath.Join(root, "mkdocs.yml"),
 		"--site-dir", filepath.Join(root, "site"))
 	return string(append(res.Stdout, res.Stderr...)), err
+}
+
+// TestReconcileRendersIndentedCode checks that MkDocs renders the example after footer relocation.
+func TestReconcileRendersIndentedCode(t *testing.T) {
+	mkdocs, err := exec.LookPath("mkdocs")
+	if err != nil {
+		t.Skip("mkdocs is not on PATH; TestReconcileMarkdownJoin checks the source boundary")
+	}
+	readme, _, err := Reconcile("Intro.\n"+previousBlock+"\n    example\n", State{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if out, err := buildPortal(t, root, mkdocs, readme); err != nil {
+		t.Fatalf("strict portal build failed: %v\n%s", err, out)
+	}
+	data, err := util.ReadConfinedLimited(root, "site/index.html", util.MaxCommandOutputBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html, _ := util.NormalizeLineEndings(string(data))
+	_, after, found := strings.Cut(html, "<p>Intro.</p>")
+	if !found || !strings.HasPrefix(strings.TrimSpace(after), "<pre><code>example\n</code></pre>") {
+		t.Fatal("expected a paragraph followed by an indented code block")
+	}
 }
 
 // Positive and negative against the real consumer: a strict MkDocs build of a portal whose
@@ -235,11 +259,11 @@ func TestRenderedBlockBuildsInStrictMkDocsPortal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out, err := buildPortal(t, mkdocs, readme); err != nil {
+		if out, err := buildPortal(t, t.TempDir(), mkdocs, readme); err != nil {
 			t.Fatalf("%s: strict portal build failed: %v\n%s", name, err, out)
 		}
 	}
-	out, err := buildPortal(t, mkdocs, "# Widgets\n\n"+previousBlock+"\n")
+	out, err := buildPortal(t, t.TempDir(), mkdocs, "# Widgets\n\n"+previousBlock+"\n")
 	if err == nil || !strings.Contains(out, "'AGENTS.md'") {
 		t.Fatalf("strict portal build accepted the previous block's relative link: %v\n%s", err, out)
 	}

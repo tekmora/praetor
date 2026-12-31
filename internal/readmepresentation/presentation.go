@@ -88,16 +88,9 @@ func CheckContentWithInfo(rootDir, relPath, content string) ([]Finding, []Findin
 	}
 	var findings []Finding
 	var infos []Finding
-	headerStart, headerEnd := findHeaderBounds(lines)
-	checkHeroBanner(lines, headerStart, headerEnd, relPath, &findings)
-	_, blockEnd := checkBadgeBlock(lines, headerStart, headerEnd, relPath, &findings)
-	checkTagline(lines, blockEnd, relPath, &findings)
-
-	headerLimit := headerEnd
-	if blockEnd > headerLimit {
-		headerLimit = blockEnd
-	}
-	scanBodyLines(rootDir, relPath, lines, headerLimit, &findings, &infos)
+	source := util.ParseReadme(lines)
+	headerLimit := checkFirstScreenLayout(source, relPath, &findings)
+	scanBodyLines(rootDir, relPath, source, headerLimit, &findings, &infos)
 	return findings, infos, nil
 }
 
@@ -107,8 +100,6 @@ type bodyScanContext struct {
 	headerLimit          int
 	findings             *[]Finding
 	infos                *[]Finding
-	fence                util.MarkdownFence
-	fenceLine            int
 	inComment            bool
 	secState             *sectionState
 	mermaidWait          bool
@@ -117,15 +108,25 @@ type bodyScanContext struct {
 	mermaidFrontmatter   strings.Builder
 }
 
-func (c *bodyScanContext) checkFenceStart(trimmed string, idx int) {
-	c.fenceLine = idx + 1
-	c.inMermaidFrontmatter = false
-	c.mermaidFrontmatter.Reset()
-	lang := strings.Trim(strings.ToLower(util.MarkdownFenceLanguage(trimmed, c.fence.Marker())), "{}")
-	if lang == "mermaid" || strings.HasPrefix(strings.ToLower(trimmed), "```mermaid") || strings.HasPrefix(strings.ToLower(trimmed), "~~~mermaid") {
+// checkFence inspects only the content Goldmark assigned to this opening line.
+func (c *bodyScanContext) checkFence(lines []util.ReadmeLine, idx int) {
+	fence := lines[idx].Fence
+	if fence.Language == "mermaid" {
 		c.mermaidWait = true
 		c.mermaidLine = idx + 1
+		for i := idx + 1; i <= idx+fence.Lines && i < len(lines) && c.mermaidWait; i++ {
+			c.checkFenceInside(stripBlockquote(lines[i].Text), i)
+		}
 	}
+	if !fence.Closed && !c.mermaidWait {
+		*c.findings = append(*c.findings, Finding{
+			File:    c.relPath,
+			Line:    idx + 1,
+			RuleID:  RuleIDDiagrams,
+			Message: "unterminated code fence",
+		})
+	}
+	c.finishFence()
 }
 
 func (c *bodyScanContext) checkFenceInside(line string, idx int) {
@@ -174,39 +175,33 @@ func (c *bodyScanContext) finishFence() {
 	c.mermaidFrontmatter.Reset()
 }
 
-func (c *bodyScanContext) step(line string, idx int) {
-	unquoted := stripBlockquote(line)
+// step checks visible spans for governance, headings and figures.
+func (c *bodyScanContext) step(line util.ReadmeLine, idx int) {
+	unquoted := stripBlockquote(line.VisibleText())
 	trimmed := strings.TrimSpace(unquoted)
-	wasOpen := c.fence.Open()
-	isInside := c.fence.Inside(trimmed)
-
-	if !wasOpen && isInside {
-		c.checkFenceStart(trimmed, idx)
+	if advanceCommentState(trimmed, &c.inComment) || trimmed == "" {
 		return
 	}
-	if isInside {
-		c.checkFenceInside(unquoted, idx)
-		return
-	}
-	if wasOpen {
-		c.finishFence()
-		return
-	}
-	if advanceCommentState(trimmed, &c.inComment) {
-		return
-	}
-	if leadingSpaces(unquoted) <= 3 && strings.Contains(trimmed, readmegovernance.Start) {
+	if strings.Contains(trimmed, readmegovernance.Start) {
 		c.secState.governanceSeen = true
 	}
-	c.mermaidWait = false
-	if idx > c.headerLimit && leadingSpaces(unquoted) <= 3 {
-		clean := stripInlineComments(unquoted)
-		checkSvgBelowHeader(c.rootDir, stripInlineCode(clean), c.relPath, idx+1, c.findings)
-		checkSectionHeading(clean, idx+1, c.relPath, c.secState, c.findings, c.infos)
+	if idx <= c.headerLimit {
+		return
 	}
+	clean := stripInlineComments(unquoted)
+	checkSvgBelowHeader(c.rootDir, stripInlineCode(clean), c.relPath, idx+1, c.findings)
+	if line.Heading != 2 {
+		return
+	}
+	if !line.Code && line.Original != line.Text {
+		original := line.Original[len(line.Text)-len(unquoted):]
+		clean = removeInlineComments(unquoted, original)
+	}
+	checkSectionHeading(clean, idx+1, c.relPath, c.secState, c.findings, c.infos)
 }
 
-func scanBodyLines(rootDir, relPath string, lines []string, headerLimit int, findings, infos *[]Finding) {
+// scanBodyLines shares source positions and literal ranges with the header checks.
+func scanBodyLines(rootDir, relPath string, lines []util.ReadmeLine, headerLimit int, findings, infos *[]Finding) {
 	ctx := &bodyScanContext{
 		rootDir:     rootDir,
 		relPath:     relPath,
@@ -215,23 +210,11 @@ func scanBodyLines(rootDir, relPath string, lines []string, headerLimit int, fin
 		infos:       infos,
 		secState:    newSectionState(),
 	}
-	n := len(lines)
-	if n > MaxLines {
-		n = MaxLines
-	}
-	for i := 0; i < n; i++ {
-		ctx.step(lines[i], i)
-	}
-	if ctx.fence.Open() {
-		if ctx.mermaidWait {
-			ctx.finishFence()
+	for i, line := range lines {
+		if line.Fence != nil {
+			ctx.checkFence(lines, i)
 		} else {
-			*findings = append(*findings, Finding{
-				File:    relPath,
-				Line:    ctx.fenceLine,
-				RuleID:  RuleIDDiagrams,
-				Message: "unterminated code fence",
-			})
+			ctx.step(line, i)
 		}
 	}
 }

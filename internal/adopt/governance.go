@@ -433,45 +433,45 @@ func reconcileADR(ctx context.Context, s *adoptSession) error {
 	return err
 }
 
-// reconcileReadme refreshes the only README region Praetor owns. A baseline records debt;
-// it never certifies that the repository's full verification cascade passed.
+// reconcileReadme writes the same footer projection used for the presentation baseline.
 func reconcileReadme(ctx context.Context, s *adoptSession) error {
-	documentationEnabled, err := documentationEnabledForSession(s)
-	if err != nil {
-		return fmt.Errorf("resolve documentation facet for README: %w", err)
-	}
 	full, err := repoFile(s.repoPath, readmeFile)
 	if err != nil {
 		return err
 	}
-	data, exists, err := contextopt.ObserveSnapshot(ctx, full)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return nil
-	}
-	state, err := readmeGovernanceState(s, documentationEnabled)
+	content, changed, err := s.planReadme(ctx, full)
 	if err != nil {
 		return s.readmeStateError(err)
 	}
-	if state.RangeIgnore, err = s.readmeRangeIgnore(ctx, string(data)); err != nil {
-		return err
-	}
-	raw := string(data)
-	input := raw
-	if s.opts.Force {
-		input = readmegovernance.StripBlock(raw)
-	}
-	content, _, err := readmegovernance.Reconcile(input, state)
-	if err != nil || content == raw {
-		return err
+	if !changed {
+		return nil
 	}
 	if err := s.write(full, []byte(content), filePerm); err != nil {
 		return err
 	}
 	s.report.recordReconciled(readmeFile, "Reconciled the marker-owned HISS adoption and verification contract")
 	return nil
+}
+
+// planReadme renders the original snapshot without writing it, preserving marker validation
+// and line endings for both the baseline scan and the later README step.
+func (s *adoptSession) planReadme(ctx context.Context, full string) (string, bool, error) {
+	documentationEnabled, err := documentationEnabledForSession(s)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve documentation facet for README: %w", err)
+	}
+	data, exists, err := contextopt.ObserveSnapshot(ctx, full)
+	if err != nil || !exists {
+		return "", false, err
+	}
+	state, err := readmeGovernanceState(s, documentationEnabled)
+	if err != nil {
+		return "", false, err
+	}
+	if state.RangeIgnore, err = s.readmeRangeIgnore(ctx, string(data)); err != nil {
+		return "", false, err
+	}
+	return readmegovernance.Reconcile(string(data), state)
 }
 
 func readmeGovernanceState(s *adoptSession, documentationEnabled bool) (readmegovernance.State, error) {

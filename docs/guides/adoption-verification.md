@@ -411,11 +411,15 @@ while replacing prior UI Makefile renderings on refresh.
 
 ## README governance is adoption evidence, not certification
 
-When `README.md` exists, adoption owns only the region between
-`<!-- praetor:readme-governance:start -->` and
-`<!-- praetor:readme-governance:end -->`. It refreshes that region from the
-recorded debt baseline and preserves content outside it. Where Prettier runs,
-the block carries a range ignore inside its markers
+When `README.md` exists, adoption puts one governance block at the end of
+the file. If the block sits below the title, the next adoption moves it to
+the footer. Your [opening sentence and badges](readme-presentation.md#first-screen)
+stay together. Keep the introduction outside the managed markers.
+
+The block starts with `<!-- praetor:readme-governance:start -->` and ends
+with `<!-- praetor:readme-governance:end -->`. Adoption refreshes it from
+the recorded debt baseline. Where Prettier runs, the block carries a range
+ignore inside its markers
 ([formatter protection](../adoption.md#formatter-protection)). The badge says
 **HISS Adopted**, never **HISS Compliant**: a baseline records existing scanner
 debt, while only a commit-bound signed Exit-0 receipt proves that a particular

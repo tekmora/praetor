@@ -271,6 +271,17 @@ func TestApplyBoundaries(t *testing.T) {
 	}
 }
 
+// TestRepositoryReadmeFundingBadgeMarkers pins both marker lines even when no badges are published.
+func TestRepositoryReadmeFundingBadgeMarkers(t *testing.T) {
+	readme := readFixture(t, filepath.Join("..", ".."), "README.md")
+	readme = strings.ReplaceAll(readme, "\r\n", "\n")
+	for _, marker := range []string{"<!-- praetor:funding-badges:start -->", "<!-- praetor:funding-badges:end -->"} {
+		if strings.Count(readme, "\n  "+marker+"\n") != 1 {
+			t.Errorf("expected one README line with two spaces before %s", marker)
+		}
+	}
+}
+
 // The engine publishes no operator's funding accounts: this repository's own surfaces must
 // be exactly the unconfigured rendering (issue #222, BUG-816). An operational fork, whose
 // manifest records the public repository.source it was overlaid from, carries the operator's

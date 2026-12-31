@@ -14,7 +14,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/cordanaLLM/praetor/internal/readmegovernance"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -40,26 +39,24 @@ func stripBlockquote(line string) string {
 	return s
 }
 
-func leadingSpaces(line string) int {
-	width := 0
-	for i := 0; i < len(line) && i < 16; i++ {
-		switch line[i] {
-		case ' ':
-			width++
-		case '\t':
-			width += 4
-		default:
-			return width
-		}
-	}
-	return width
+func stripInlineComments(line string) string {
+	return removeInlineComments(line, line)
 }
 
-func stripInlineComments(line string) string {
-	if !strings.Contains(line, "<!--") {
-		return line
+// removeInlineComments locates comments outside code on the masked line and
+// copies the same byte ranges from the original to preserve literal punctuation.
+func removeInlineComments(masked, original string) string {
+	if !strings.Contains(masked, "<!--") {
+		return original
 	}
-	return htmlCommentRe.ReplaceAllString(line, "")
+	var out strings.Builder
+	pos := 0
+	for _, span := range htmlCommentRe.FindAllStringIndex(masked, -1) {
+		out.WriteString(original[pos:span[0]])
+		pos = span[1]
+	}
+	out.WriteString(original[pos:])
+	return out.String()
 }
 
 func stripInlineCode(line string) string {
@@ -255,16 +252,20 @@ func parseSvgWidth(content string) (float64, bool) {
 	return 0, false
 }
 
-func checkSectionHeading(line string, lineNum int, relPath string, state *sectionState, findings, infos *[]Finding) {
-	trimmed := strings.TrimSpace(line)
-	if strings.Contains(trimmed, readmegovernance.Start) {
-		state.governanceSeen = true
+// sectionHeading restricts the shared ATX parser to the level that delimits README sections.
+func sectionHeading(trimmed string) (string, bool) {
+	if !strings.HasPrefix(trimmed, "##") || strings.HasPrefix(trimmed, "###") {
+		return "", false
 	}
-	text, ok := util.MarkdownHeadingText(trimmed)
-	if !ok || !strings.HasPrefix(trimmed, "## ") {
+	return util.MarkdownHeadingText(trimmed)
+}
+
+// checkSectionHeading reports duplicate or misordered sections and flags the first H2 after governance.
+func checkSectionHeading(line string, lineNum int, relPath string, state *sectionState, findings, infos *[]Finding) {
+	clean, ok := sectionHeading(strings.TrimSpace(line))
+	if !ok {
 		return
 	}
-	clean := strings.TrimSpace(text)
 	if state.governanceSeen {
 		if !state.governanceInfoEmitted && infos != nil {
 			state.governanceInfoEmitted = true

@@ -236,6 +236,20 @@ entries:
     use: "Statically linked into every binary"
     paths:
       - "go.mod"
+  - name: "Go HTML tokenizer"
+    url: "https://pkg.go.dev/golang.org/x/net/html"
+    detail: "(`golang.org/x/net` v0.65.0)"
+    section: "shipped"
+    kind: "dependency"
+    relation: "shipped"
+    license: "BSD-3-Clause"
+    notice: "© 2009 The Go Authors"
+    use: "Reads image attributes and protects preformatted examples in READMEs"
+    paths:
+      - "go.mod"
+      - "internal/util/readme_markdown.go"
+    packages:
+      - "go:golang.org/x/net"
   - name: "go-toml v2 (Go TOML parser; pronounced go tee-oh-em-el)"
     url: "https://github.com/pelletier/go-toml"
     detail: "(`github.com/pelletier/go-toml/v2` v2.4.3)"
@@ -249,6 +263,20 @@ entries:
       - "go.mod"
     packages:
       - "go:github.com/pelletier/go-toml/v2"
+  - name: "goldmark (Markdown parser for Go, pronounced gold-mark)"
+    url: "https://github.com/yuin/goldmark"
+    detail: "(`github.com/yuin/goldmark` v1.8.8)"
+    section: "shipped"
+    kind: "dependency"
+    relation: "shipped"
+    license: "MIT"
+    notice: "© 2019 Yusuke Inuzuka"
+    use: "Distinguishes README examples from the badges and sections Praetor checks or updates"
+    paths:
+      - "go.mod"
+      - "internal/util/readme_markdown.go"
+    packages:
+      - "go:github.com/yuin/goldmark"
   - name: "go-yaml v3"
     url: "https://github.com/yaml/go-yaml"
     detail: "(`go.yaml.in/yaml/v3` v3.0.5)"
