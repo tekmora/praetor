@@ -105,7 +105,7 @@ func familyArtifacts(families []managedasset.Family) []string {
 // outside the managed families, and the Paperclip harness with its rendering.
 func gateArtifacts() []string {
 	paths := append(devcontainer.UpdateBotBundleFiles(devcontainerFile), sourceArchiveGlob(),
-		reuseWorkflowFile, reuseRequirementsFile, paperclipFile, paperclipRulesFile)
+		reuseWorkflowFile, paperclipFile, paperclipRulesFile)
 	return append(paths, secretsGatePaths()...)
 }
 

@@ -136,6 +136,7 @@ func selectContexts(files []workflowFile, called calledWorkflows, identity strin
 	if err != nil {
 		return nil, err
 	}
+	contexts = keepFirst(contexts, HostedReuseCheck)
 	// declared contexts follow the derived ones in their declared order; a context both derive and declare stays once, where the
 	// workflows put it, so a repository that declares none renders exactly as before (the list is bounded by Validate)
 	for _, declared := range opts.declared {
@@ -146,9 +147,24 @@ func selectContexts(files []workflowFile, called calledWorkflows, identity strin
 	return opts.unread.order(contexts), nil
 }
 
+// HostedReuseCheck is the check the hosted REUSE gate adoption writes reports. A workflow of the
+// repository's own may report it too; the ruleset requires that name once.
+const HostedReuseCheck = "REUSE lint"
+
+// keepFirst returns contexts with every entry name after its first one left out.
+func keepFirst(contexts []string, name string) []string {
+	first := slices.Index(contexts, name)
+	if first < 0 {
+		return contexts
+	}
+	rest := slices.DeleteFunc(contexts[first+1:], func(context string) bool { return context == name })
+	return contexts[:first+1+len(rest)]
+}
+
 // MergeQueueFindings lists, for the repository at repoPath with planned applied over its
 // workflows (RequiredStatusContextsPlanned), every workflow that requires a pull request check
-// but lacks the merge_group trigger. A nil planned reads the workflows on disk alone. With WithUnreadCalls, a call refused offline is
+// but lacks the merge_group trigger, with the checks no workflow with that trigger reports
+// (unreportedFindings). A nil planned reads the workflows on disk alone. With WithUnreadCalls, a call refused offline is
 // no finding; UnreadCalls.NotCompared names it.
 func MergeQueueFindings(ctx context.Context, repoPath string, planned map[string][]byte, opts ...ContextOption) ([]MergeQueueFinding, error) {
 	if ctx == nil {
@@ -170,8 +186,43 @@ func MergeQueueFindings(ctx context.Context, repoPath string, planned map[string
 	}
 	called := auditCalledWorkflows(ctx, files)
 	called.unread = newContextOptions(opts).unread
-	_, findings, err := splitMergeGroupFiles(files, called, identity, func(UnresolvedCheck) {})
-	return findings, err
+	kept, findings, err := splitMergeGroupFiles(files, called, identity, func(UnresolvedCheck) {})
+	if err != nil {
+		return nil, err
+	}
+	return unreportedFindings(findings, kept, called, identity)
+}
+
+// unreportedFindings drops from findings each context that a workflow of kept, those that trigger on merge_group, reports too: a
+// required check is a name, so a merge group reports it whichever of the jobs carries it, and the ruleset of a queue requires it
+// (selectContexts). A finding left without a context is none.
+func unreportedFindings(findings []MergeQueueFinding, kept []workflowFile, called calledWorkflows, identity string) ([]MergeQueueFinding, error) {
+	if len(findings) == 0 {
+		return findings, nil
+	}
+	called.unread = called.unread.aside()
+	reported, err := filesContextsIn(kept, called, identity, func(UnresolvedCheck) {})
+	if err != nil {
+		return nil, err
+	}
+	return narrowFindings(findings, func(check string) bool { return !slices.Contains(reported, check) }), nil
+}
+
+// narrowFindings returns findings with the contexts keep accepts, leaving out a finding that keeps none.
+func narrowFindings(findings []MergeQueueFinding, keep func(string) bool) []MergeQueueFinding {
+	var narrowed []MergeQueueFinding
+	for i := 0; i < len(findings) && i < maxWorkflowFiles; i++ {
+		var contexts []string
+		for _, check := range findings[i].Contexts {
+			if keep(check) {
+				contexts = append(contexts, check)
+			}
+		}
+		if len(contexts) > 0 {
+			narrowed = append(narrowed, MergeQueueFinding{Workflow: findings[i].Workflow, Contexts: contexts})
+		}
+	}
+	return narrowed
 }
 
 // QueueOmissions names, as report lines, the workflows a merge queue leaves out of the required
@@ -199,19 +250,7 @@ func QueueOmissions(ctx context.Context, repoPath string, planned map[string][]b
 // required, the contexts a branch protected by a merge queue requires, and to those contexts.
 // The result is empty when the branch requires nothing a group cannot report.
 func RequiredWithoutMergeGroup(findings []MergeQueueFinding, required []string) []MergeQueueFinding {
-	var stuck []MergeQueueFinding
-	for i := 0; i < len(findings) && i < maxWorkflowFiles; i++ {
-		var contexts []string
-		for _, check := range findings[i].Contexts {
-			if slices.Contains(required, check) {
-				contexts = append(contexts, check)
-			}
-		}
-		if len(contexts) > 0 {
-			stuck = append(stuck, MergeQueueFinding{Workflow: findings[i].Workflow, Contexts: contexts})
-		}
-	}
-	return stuck
+	return narrowFindings(findings, func(check string) bool { return slices.Contains(required, check) })
 }
 
 // queueMergeMethod is the merge method of the queue rule: merge commits break a branch that

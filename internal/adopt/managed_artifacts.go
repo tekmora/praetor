@@ -215,17 +215,26 @@ func reconcileFormatterIgnore(ctx context.Context, s *adoptSession) error {
 	return publishFormatterIgnore(ctx, s, full, data, merged, exists)
 }
 
-// sessionFormatterBlock renders the block for the repository the session adopts.
-func sessionFormatterBlock(ctx context.Context, s *adoptSession) (string, error) {
+// sessionManagedArtifacts is the managed inventory of the repository the session adopts.
+func sessionManagedArtifacts(ctx context.Context, s *adoptSession) ([]string, error) {
 	families, err := enabledManagedFamiliesForSession(ctx, s)
 	if err != nil {
-		return "", fmt.Errorf("resolve the managed families for the formatter inventory: %w", err)
+		return nil, fmt.Errorf("resolve the managed families for the inventory: %w", err)
 	}
 	pinned, err := pinnedSkillNames(ctx, s.repoPath)
 	if err != nil {
+		return nil, err
+	}
+	return managedArtifacts(families, pinned), nil
+}
+
+// sessionFormatterBlock renders the block for the repository the session adopts.
+func sessionFormatterBlock(ctx context.Context, s *adoptSession) (string, error) {
+	paths, err := sessionManagedArtifacts(ctx, s)
+	if err != nil {
 		return "", err
 	}
-	return renderFormatterIgnoreBlock(managedFormatterHeader, managedArtifacts(families, pinned)), nil
+	return renderFormatterIgnoreBlock(managedFormatterHeader, paths), nil
 }
 
 func formatterIgnoreApplicable(ctx context.Context, s *adoptSession) (bool, error) {

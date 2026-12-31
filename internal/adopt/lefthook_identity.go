@@ -53,6 +53,9 @@ const (
 // The "before commit-msg job" entries, one per language set with and without the REUSE job, the
 // tool-module scanner and the checkpoint jobs, are the renderings whose commits met no message policy
 // (Order: engine-adoption-commit-msg-render-20261229).
+// The "reuse-action named" entries, one per
+// language set, with and without the tool-module scanner and the checkpoint jobs, are the renderings with the commit-msg job whose
+// REUSE job named the action fsfe/reuse-action as the one CI runs, after the hosted gate had moved to an image (reuseLintStep).
 var priorLefthookDigests = map[string]string{
 	"76a2e58143c17cab6dd8fdc77deb090c1087abce5d8c558a8fdfbbd495c655d3": "before commit-msg job, governance jobs only",
 	"3cc7590395ab2b7ea71f3d0c62f373d5a18058d6727957ef05031ac48bcd34bb": "before commit-msg job, governance jobs only, checkpoint jobs",
@@ -204,6 +207,18 @@ var priorLefthookDigests = map[string]string{
 	"8bc8c3f25ad4edb8b73b99e4483f26cde5b389ec14d2ace6e88d4ddc4c872dcc": "govulncheck demanded without a module, Go and Rust jobs, checkpoint jobs",
 	"bac8a19622e776fad876af0ec4af3cfff7325007bd6c34844da74b3384f0aec1": "govulncheck demanded without a module, Go and Rust jobs, REUSE job",
 	"411467e88678cf0f74692832f08a59143a1fd9a03df3f35284bee7d1d79051f7": "govulncheck demanded without a module, Go and Rust jobs, REUSE job, checkpoint jobs",
+	"d8d0206d3b68992ea0ec10d5037b9d0677a509ab8e1beb666f7179f5aee729cd": "reuse-action named, governance jobs only, REUSE job",
+	"12bd8e73ba1e94b706ea0caf016f4b7194c36509b538ab6dd05e5d47cf674803": "reuse-action named, governance jobs only, REUSE job, checkpoint jobs",
+	"3d5ddbbdbcf271d42b648e089c8bd5f5105674505cb8d7938df28e6b1014d37e": "reuse-action named, Rust jobs, REUSE job",
+	"2a8b495329640b4145c32117c7fe6f92a48fd8b69e084db53267ce1330c3ad33": "reuse-action named, Rust jobs, REUSE job, checkpoint jobs",
+	"b23ab47f00f0a57ff49aded2fa361a1f5790d154c88e92d70acab612f6910d37": "reuse-action named, Go jobs, REUSE job",
+	"e99fe383a89450cc9fb0eae90abeafa4ec70961b849066c87e614c2b8680c51e": "reuse-action named, Go jobs, REUSE job, checkpoint jobs",
+	"a8c0d8332c30c4f85f5a864cdcacc0a6a209b31a6f105b7b2228d732339ec838": "reuse-action named, Go jobs, REUSE job, tool-module scanner",
+	"3d86c4af21259c2d9916fc1fe597aa9ff6a3655293c7f9f28d470c5ffa5c7c20": "reuse-action named, Go jobs, REUSE job, tool-module scanner, checkpoint jobs",
+	"50e8fb217ebe40cb1b8ed48a83a7bedfa34c939d5cb0d031877c114533ecf120": "reuse-action named, Go and Rust jobs, REUSE job",
+	"29ec94fe43528d0688988190721638259d01232f76084d157a61c99c4db31680": "reuse-action named, Go and Rust jobs, REUSE job, checkpoint jobs",
+	"5e97f75fc84381b3f1497551d632d1076a73e2f65c298044d4e3880517a839f1": "reuse-action named, Go and Rust jobs, REUSE job, tool-module scanner",
+	"9085ee548a561b36300a80a2127a190dbce1d93d7e9ac21ae05537f7d3e200e9": "reuse-action named, Go and Rust jobs, REUSE job, tool-module scanner, checkpoint jobs",
 }
 
 // lefthookIdentity is what adoption concluded about an existing lefthook.yml.

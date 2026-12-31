@@ -21,10 +21,12 @@ import (
 
 // auditLicensing runs the licensing gates (docs/guides/licensing-gates.md): REUSE.toml
 // annotation order, one root licence, copyright holder exact form, BPF dual licensing,
-// and the plurano caller. It reports header-only REUSE labelling too. All checks run before their errors are joined.
+// the plurano caller and the retired REUSE lock. It reports header-only REUSE labelling too. All
+// checks run before their errors are joined.
 func auditLicensing(ctx context.Context, manifest *config.Manifest, rootDir string, today time.Time) error {
 	return errors.Join(auditReuseRecords(ctx, manifest, rootDir, today), auditRootLicense(ctx, manifest, rootDir, today),
 		auditReuseHeadersOnly(ctx, rootDir), adopt.AuditPluranoLicenceCaller(ctx, rootDir, manifest.Repository.Owner),
+		auditRetiredReuseLock(ctx, rootDir),
 		auditCopyrightHolder(ctx, manifest, rootDir), auditBPFLicensing(ctx, manifest, rootDir))
 }
 
@@ -41,6 +43,15 @@ func auditReuseHeadersOnly(ctx context.Context, rootDir string) error {
 		fmt.Printf("[WARN] %s.\n", notice)
 	}
 	return nil
+}
+
+// auditRetiredReuseLock runs adopt.AuditRetiredReuseLock and prints the warning it returns.
+func auditRetiredReuseLock(ctx context.Context, rootDir string) error {
+	warning, err := adopt.AuditRetiredReuseLock(ctx, rootDir)
+	if warning != "" {
+		fmt.Printf("[WARN] %s.\n", warning)
+	}
+	return err
 }
 
 // auditRootLicense runs supplychain.CheckRootLicense over rootDir with the manifest's exceptions

@@ -354,3 +354,22 @@ func TestAuditLicensing_BPF(t *testing.T) {
 }
 
 // REUSE-IgnoreEnd
+
+// Negative: the licensing gates refuse an earlier REUSE gate that installs from the lock, so the
+// check of the retired lock is one of them. Positive: without that gate they name nothing of it.
+func TestAuditLicensing_RefusesTheRetiredReuseGate(t *testing.T) {
+	root := t.TempDir()
+	gate, err := os.ReadFile(filepath.Join("..", "..", "internal", "adopt", "testdata", "reuse-workflow",
+		"reuse-hash-pinned-review-group.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit := func() error { return auditLicensing(t.Context(), &config.Manifest{}, root, time.Now()) }
+	if err := audit(); err != nil && strings.Contains(err.Error(), "installs reuse from") {
+		t.Fatalf("a root without a gate: %v", err)
+	}
+	writeFixtureFile(t, root, ".github/workflows/reuse.yml", string(gate))
+	if err := audit(); err == nil || !strings.Contains(err.Error(), "installs reuse from") {
+		t.Errorf("the earlier gate passed the licensing gates: %v", err)
+	}
+}

@@ -271,7 +271,7 @@ jobs:
 
 // RenderReviewHoldReleaseWorkflow renders the trusted scheduler with the barrier's counter.
 func RenderReviewHoldReleaseWorkflow() string {
-	return reviewHoldReleaseHeader + indentReviewScript(reviewHoldReleaseScript) + `  inspect:
+	return reviewHoldReleaseHeader + IndentRunScript(reviewHoldReleaseScript) + `  inspect:
     if: ` + ReviewHoldReleaseCondition() + ` && ` + reviewEvent + ` && !(` + releaseWritable + `)
     concurrency:
       group: review-hold-inspect-${{ github.event.pull_request.number }}

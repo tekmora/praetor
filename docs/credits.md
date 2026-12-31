@@ -313,7 +313,7 @@ outside a manifest. None of them ships in the binaries.
 | [Syft](https://github.com/anchore/syft) | SBOM generation | tool, used by CI | Apache-2.0 |
 | [Helm](https://github.com/helm/helm) | Lints, packages and pushes the chart in `deploy/helm/praetor` during a release | tool, used by CI | Apache-2.0 |
 | [Renovate](https://github.com/renovatebot/renovate) | Dependency update proposals; `renovate.json` extends its built-in presets `config:recommended`, `:dependencyDashboard`, `:semanticCommits` and `:maintainLockFilesWeekly`, and CI installs it to validate the configuration | tool, used by CI | AGPL-3.0-only |
-| [REUSE](https://reuse.software) | License compliance check (reuse lint), installed from a hash-pinned lock in CI and in the emitted REUSE workflow | tool, used by CI | Apache-2.0 AND CC0-1.0 AND CC-BY-SA-4.0 AND GPL-3.0-or-later, the license expression of the PyPI release |
+| [REUSE](https://reuse.software) | License compliance check (reuse lint), run from the project's image, pinned by digest, in CI and in the emitted REUSE workflow | tool, used by CI | Apache-2.0 AND CC0-1.0 AND CC-BY-SA-4.0 AND GPL-3.0-or-later, the license expression of the PyPI release |
 | [Chromium](https://www.chromium.org) | The browser Playwright downloads in CI to render and check the documentation figures | tool, used by CI | BSD-3-Clause, © 2015 The Chromium Authors |
 | [Probity](https://github.com/nizos/probity) | Optional test-first edit guard for AI coding assistants | tool, used by CI | MIT |
 | [jscpd](https://github.com/kucherenko/jscpd) 5.4.2 | Copy/paste detector for foreign code deduplication in C, C++, CUDA, Python, Rust, shell, and YAML | tool, integrated | MIT, © 2013–2024 Andrey Kucherenko |

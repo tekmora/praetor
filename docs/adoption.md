@@ -726,7 +726,9 @@ These keys are repository-only: a catalog archetype or facet that sets one fails
   per omitted workflow with its path and contexts (`forge.QueueOmissions`,
   `TestQueueOmissions`, `TestSync_Remote_DeclaredMergeQueueGetsItsOwnRuleset`). Add
   `merge_group:` to the workflow to require it again. A workflow that requires no pull request
-  check is no finding.
+  check is no finding. A required check is a name: one that another workflow reports too stays
+  required and is no finding, where that workflow has the trigger and runs on every pull request
+  (`TestMergeQueueFindings_SameNameInAQueuedWorkflow`).
 - Praetor's locked `praetor-docs.yml` and `praetor-api.yml` declare `merge_group`
   (`ghworkflow.HostedGateOn`), so their `Documentation Governance` and `Go API Compatibility`
   contexts stay required. An unedited earlier copy refreshes without `--force` because its text is
@@ -738,8 +740,8 @@ These keys are repository-only: a catalog archetype or facet that sets one fails
   `code_scanning` rule for CodeQL instead (`TestMergeQueueRendersCodeScanningForDefaultSetup`).
   A CodeQL workflow of your own that triggers on `merge_group` is an ordinary required check.
 
-The audit fails a stored ruleset that requires a context whose workflow lacks `merge_group` while
-the policy declares a queue, and a live branch that has an active `merge_queue` rule and requires a check no
+The audit fails a stored ruleset that requires a context only workflows without `merge_group` report
+while the policy declares a queue, and a live branch that has an active `merge_queue` rule and requires a check no
 merge group reports (`TestAuditBranchProtection_MergeQueue_Negative`,
 `TestAuditLiveBranchProtection_MergeQueueWiring`). The failure names the check, and the workflow path where one
 lacks the trigger. Without a queue the rendering is the previous ruleset
@@ -1076,14 +1078,16 @@ The groups with behavior of their own:
 11. **REUSE gate**: when the repository root carries `REUSE.toml` or `.reuse/dep5`, the two files
     [REUSE Specification 3.3](https://reuse.software/spec-3.3/) reads for the whole tree (a
     `LICENSES/` directory alone declares nothing: it may hold third-party notices, #1244),
-    adoption writes `.github/workflows/reuse.yml`, whose **REUSE lint** job runs
-    `fsfe/reuse-action@v6` within a 10-minute timeout in the shared hosted gate shape (`internal/ghworkflow/hostedgate.go`:
+    adoption writes `.github/workflows/reuse.yml`, whose **REUSE lint** job runs `reuse lint` from
+    a [digest-pinned image](guides/licensing-gates.md#the-pinned-image) within a 10-minute timeout
+    in the shared hosted gate shape (`internal/ghworkflow/hostedgate.go`:
     pull request activity and a push to the default branch the branch ruleset protects, a first
     step that fails a draft run by design, and a not-draft condition on every later step). That
     branch is `repository.default_branch`, else the origin HEAD, else `main`, and adds a `reuse-lint` pre-commit job to `lefthook.yml` that runs
     `reuse lint` with reuse 6.x, skips where reuse is not installed, and fails on another major.
-    The action tag is the one pin both read (`supplychain.ReuseActionVersion` in
-    `internal/supplychain/reuse_lint.go`, also the tag `praetorctl bump` expects). A root with
+    Both pins stand in `internal/supplychain/reuse_lint.go`, and the image is of the major the hook
+    requires. An earlier release wrote the lock `.config/reuse/requirements.txt` beside the gate;
+    adoption [removes an unedited copy](guides/licensing-gates.md#the-pinned-image). A root with
     neither file gets neither; one whose `LICENSES/` and file headers label it the REUSE way
     without either file gets a warning, from adoption and from every audit, that names
     `REUSE.toml` (`supplychain.ReuseHeadersOnlyNotice`). When the root loses its declaration,

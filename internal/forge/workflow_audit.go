@@ -165,6 +165,15 @@ func (u *UnreadCalls) probe() *UnreadCalls {
 	return &UnreadCalls{committed: u.committed, audit: u}
 }
 
+// aside is for a walk whose checks are only compared with other checks, never with the ruleset: a call not read reports the checks
+// required under its job's name, as everywhere offline, and what that walk takes is recorded nowhere.
+func (u *UnreadCalls) aside() *UnreadCalls {
+	if u == nil {
+		return nil
+	}
+	return &UnreadCalls{committed: u.committed}
+}
+
 // order returns contexts in the order the ruleset lists them, followed by those it lacks. With a call not read the place of its checks in the list
 // cannot be told, so the order of the file stands; the forge attaches no meaning to it. A check taken from the file is listed once, however many
 // calls claim it. Any other repeated check stays repeated, and rendering refuses it as before.

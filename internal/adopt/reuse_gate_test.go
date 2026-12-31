@@ -62,8 +62,11 @@ func TestLefthookReuseJob_RenderingPerLanguageSet(t *testing.T) {
 		if run := decodedJob(t, decoded, "pre-commit", reuseLintJob)["run"]; run != reuseLintCommand() {
 			t.Errorf("languages=%v: the reuse-lint job runs %v", languages, run)
 		}
-		if !strings.Contains(rendering, "# reuse lint at the release line "+supplychain.ReuseActionRef()) {
-			t.Errorf("languages=%v: the header does not name the pin", languages)
+		// The note and the refusal name the gate that is there: the hosted workflow, which runs an image and no action.
+		if !strings.Contains(rendering, "# reuse lint at release "+supplychain.ReuseMajor()+".x, like the gate in "+reuseWorkflowFile+".") ||
+			!strings.Contains(reuseLintCommand(), "release line of the gate in "+reuseWorkflowFile) ||
+			strings.Contains(rendering, supplychain.ReuseAction) {
+			t.Errorf("languages=%v: the rendering does not name the hosted gate:\n%s", languages, rendering)
 		}
 		for i, line := range strings.Split(rendering, "\n") {
 			if len(line) > yamlLineLimit {
@@ -335,44 +338,6 @@ func TestPriorReuseWorkflowDigests_Boundary_CurrentRenderingRecorded(t *testing.
 	}
 }
 
-func TestReuseRequirementsSPDXHeader(t *testing.T) {
-	for _, want := range []string{"# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>", "# SPDX-License-Identifier: EUPL-1.2"} {
-		if !strings.Contains(strings.SplitN(reuseRequirementsTxt, "attrs==", 2)[0], want) {
-			t.Errorf("rendered requirements lack %q", want)
-		}
-	}
-}
-
-func TestAdoptReuseRequirementsRefreshesHeaderlessRendering(t *testing.T) {
-	for _, tc := range []struct {
-		name, text string
-		refresh    bool
-	}{
-		{"prior LF", reuseRequirementsBody, true},
-		{"prior CRLF", crlfText(reuseRequirementsBody), true},
-		{"current", reuseRequirementsTxt, false},
-		{"edited", reuseRequirementsBody + "# adopter edit\n", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			repo := newTestRepo(t, "reuse-requirements")
-			mustWrite(t, filepath.Join(repo, supplychain.ReuseFile), "version = 1\n")
-			path := filepath.Join(repo, filepath.FromSlash(reuseRequirementsFile))
-			mustWrite(t, path, tc.text)
-			adoptWithSource(t, repo, newAdoptLockSource(t), false)
-			want := tc.text
-			if tc.refresh {
-				want = reuseRequirementsTxt
-				if strings.Contains(tc.text, "\r\n") {
-					want = crlfText(want)
-				}
-			}
-			if got := mustRead(t, path); got != want {
-				t.Fatal("requirements refresh changed unexpected bytes")
-			}
-		})
-	}
-}
-
 // Positive: a workflow whose steps run no command of their own is named by the actions they use.
 // Negative: a workflow running commands is named by them alone. Boundary: one with neither runs
 // no command, as before.
@@ -626,11 +591,8 @@ func assertUsesPins(t *testing.T, rendering string) {
 	if uses[0].Pin.Action != "actions/checkout" || uses[0].Ref != wantCheckout {
 		t.Errorf("checkout action = %q, want %q", uses[0].Ref, wantCheckout)
 	}
-	if !strings.Contains(rendering, "--require-hashes -r .config/reuse/requirements.txt") {
-		t.Error("rendering does not install .config/reuse/requirements.txt with --require-hashes")
-	}
-	if !strings.Contains(rendering, "bin/reuse\" lint") {
-		t.Error("rendering does not run reuse lint")
+	if strings.Contains(rendering, reuseRequirementsFile) || strings.Contains(rendering, "pip install") {
+		t.Error("rendering installs a tool instead of running the pinned image")
 	}
 }
 
@@ -855,33 +817,8 @@ func TestAdopt_MixedLineEndingsReuseWorkflow_PreservedUnverified(t *testing.T) {
 	}
 }
 
-// Positive: the embedded reuseRequirementsTxt matches the committed
-// .config/reuse/requirements.txt byte-for-byte.
-func TestReuseRequirementsLockMatchesCommitted(t *testing.T) {
-	committed, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(reuseRequirementsFile)))
-	if err != nil {
-		t.Fatalf("read committed %s: %v", reuseRequirementsFile, err)
-	}
-	if string(committed) != reuseRequirementsTxt {
-		t.Errorf("embedded reuseRequirementsTxt does not match committed %s", reuseRequirementsFile)
-	}
-}
-
-// Boundary: the committed lock checks out with LF on every platform, so the byte comparison
-// above holds on a Windows CRLF checkout too (.gitattributes pins it; a CRLF checkout failed
-// it in CI run 39116010306). Skipped, with the reason, where git cannot answer.
-func TestReuseRequirementsLockCheckoutIsLF(t *testing.T) {
-	res, err := util.RunGitProbe(t.Context(), filepath.Join("..", ".."), 4096, "check-attr", "eol", "--", reuseRequirementsFile)
-	if err != nil {
-		t.Skipf("git check-attr cannot run here: %v", err)
-	}
-	if got := strings.TrimSpace(string(res.Stdout)); !strings.HasSuffix(got, ": eol: lf") {
-		t.Fatalf("%s checks out as %q; .gitattributes pins it to LF", reuseRequirementsFile, got)
-	}
-}
-
 // Boundary: an adopter holding main's prior digest-pinned reuse.yml (reuse-action-v6-digest-pins.yml)
-// is refreshed to the containerless hash-pinned rendering on a plain adopt.
+// is refreshed to the current rendering on a plain adopt, which writes no lock.
 func TestAdopt_RefreshesMainsPriorDigestPinnedReuseWorkflow(t *testing.T) {
 	repoPath := newTestRepo(t, "refresh-main-prior-reuse-gate")
 	mustWrite(t, filepath.Join(repoPath, supplychain.LicensesDir, "MIT.txt"), "MIT License\n")
@@ -902,40 +839,8 @@ func TestAdopt_RefreshesMainsPriorDigestPinnedReuseWorkflow(t *testing.T) {
 	if !strings.Contains(reuseGateDetails(rep), "Refreshed") {
 		t.Errorf("report details do not mention Refreshed: %s", reuseGateDetails(rep))
 	}
-	reqPath := filepath.Join(repoPath, filepath.FromSlash(reuseRequirementsFile))
-	if !fileExists(reqPath) {
-		t.Errorf("expected %s to be scaffolded beside refreshed workflow", reuseRequirementsFile)
-	}
-}
-
-// Positive (#1327): when the adopter already declares its own REUSE lint job in another workflow,
-// adopt does not emit a second job (reuse.yml) and the branch ruleset does not collide.
-func TestAdopt_AdopterWithExistingReuseJob_NoSecondJobEmitted(t *testing.T) {
-	repoPath := newTestRepo(t, "adopter-existing-reuse-job")
-	mustWrite(t, filepath.Join(repoPath, supplychain.LicensesDir, "MIT.txt"), "MIT License\n")
-	mustWrite(t, filepath.Join(repoPath, supplychain.ReuseFile), "version = 1\n")
-	ciWorkflow := "name: CI\non: [push, pull_request]\njobs:\n  compliance:\n    name: REUSE lint\n" +
-		"    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - run: reuse lint\n"
-	ciPath := filepath.Join(repoPath, ".github", "workflows", "ci.yml")
-	mustWrite(t, ciPath, ciWorkflow)
-
-	rep, err := Adopt(t.Context(), AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repoPath})
-	if err != nil {
-		t.Fatalf("Adopt: %v", err)
-	}
-	reusePath := filepath.Join(repoPath, filepath.FromSlash(reuseWorkflowFile))
-	if fileExists(reusePath) {
-		t.Errorf("expected %s not to be emitted when repo declares existing REUSE job", reuseWorkflowFile)
-	}
-	for i := 0; i < len(rep.ActionDetails) && i < 1000; i++ {
-		detail := rep.ActionDetails[i]
-		if detail.Path == reuseWorkflowFile && detail.Action != actionRemove {
-			t.Errorf("unexpected action on %s: %+v", reuseWorkflowFile, detail)
-		}
-	}
-	_, _, err = forge.RenderRulesetForRepository(t.Context(), repoPath, config.BranchProtectionPolicy{}, nil)
-	if err != nil {
-		t.Errorf("RenderRulesetForRepository failed with duplicate or invalid checks: %v", err)
+	if fileExists(filepath.Join(repoPath, filepath.FromSlash(reuseRequirementsFile))) {
+		t.Errorf("adoption wrote %s beside the refreshed workflow", reuseRequirementsFile)
 	}
 }
 

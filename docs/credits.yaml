@@ -1817,14 +1817,12 @@ entries:
     relation: "used by CI"
     license: "Apache-2.0 AND CC0-1.0 AND CC-BY-SA-4.0 AND GPL-3.0-or-later"
     notice: "the license expression of the PyPI release"
-    use: "License compliance check (reuse lint), installed from a hash-pinned lock in CI and in the emitted REUSE workflow"
+    use: "License compliance check (reuse lint), run from the project's image, pinned by digest, in CI and in the emitted REUSE workflow"
     paths:
-      - "REUSE.toml"
-      - ".config/reuse/requirements.in"
-      - ".config/reuse/requirements.txt"
+      - "internal/supplychain/reuse_lint.go"
       - ".github/workflows/compliance.yml"
     packages:
-      - "pypi:reuse"
+      - "image:docker.io/fsfe/reuse"
   - name: "Chromium"
     url: "https://www.chromium.org"
     section: "tooling"

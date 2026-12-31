@@ -25,8 +25,9 @@ import (
 
 // The REUSE gate adoption emits into a repository that declares its licensing the REUSE way
 // (supplychain.ReuseDeclared: REUSE.toml or .reuse/dep5 at the root): the reuse-lint pre-commit job
-// of lefthook.yml (reuseLintCommand) and the hosted workflow below, both at the one REUSE pin,
-// supplychain.ReuseActionVersion. A repository with neither gets neither: reuse lint fails every
+// of lefthook.yml (reuseLintCommand), on the reuse of PATH at the major of
+// supplychain.ReuseActionVersion, and the hosted workflow below, on the pinned image
+// (supplychain.ReuseImageRef). A repository with neither gets neither: reuse lint fails every
 // tree that declares no licensing its way, so the gate would only block; a root that stops
 // declaring REUSE loses both (migrateReuseSwitch, removeReuseGate), and so does one whose manifest
 // declines reuse-gate (reuseGateApplies, #1244).
@@ -63,7 +64,8 @@ var priorReuseWorkflowDigests = map[string]string{
 	"b2af66a81dfc0edcab9f50f201b037b44307f8df15fefc838e69e002ad5a5a49": "reuse-action v6 and checkout pinned by Renovate from tag pins, hosted gate shape, default branch main, 10-minute timeout",
 	"b5460afc9787f9149405b991d77d11664518d38baae5657e4cdb3b643630285e": "reuse-action v6 and checkout pinned by Renovate from tag pins, hosted gate shape with the draft step on bash, default branch main, 10-minute timeout",
 	"b094b6973f76e0b817ce24b2b9dd8e92f5e2fa03617309287a6ae840853b3f7b": "reuse-action v6 and checkout pinned by commit digest, hosted gate shape with merge_group before its concurrency group",
-	"ac2c554d38e0ba1a9eb01b983026779f191ccc69483b76d8f5d8529d660f2a9a": "reuse-action v6, checkout v7, hosted gate shape, review runs share the pull request's concurrency group, default branch main, 10-minute timeout",
+	"ac2c554d38e0ba1a9eb01b983026779f191ccc69483b76d8f5d8529d660f2a9a": "reuse 6.x hash-pinned requirements.txt in venv, checkout v7, review runs share the pull request's concurrency group, default branch main",
+	"a59e66da62465d89af9374ccd13414ca9723b216753efcd1c758a72a97cc2f9a": "reuse 6.3.0 image pinned by digest, no network, checkout v7, review runs share the pull request's concurrency group, default branch main",
 }
 
 // scanCheckoutPinnedRef extracts the pinned actions/checkout reference from workflow.
@@ -103,8 +105,8 @@ func renderReuseWorkflowWithRef(ref, branch string) string {
 		ghworkflow.HostedGatePushBranchesPrefix+branch+"']", 1)
 	return "---\n" +
 		"# REUSE licensing gate, written by praetorctl adopt because the repository\n" +
-		"# carries REUSE.toml or LICENSES/. It runs reuse lint at the release line the\n" +
-		"# reuse-lint pre-commit job of lefthook.yml requires.\n" +
+		"# carries REUSE.toml or LICENSES/. It runs reuse lint from the image the\n" +
+		"# REUSE project publishes, named by digest; the engine moves the digest.\n" +
 		"name: REUSE\n" +
 		"\n" +
 		on +
@@ -115,7 +117,7 @@ func renderReuseWorkflowWithRef(ref, branch string) string {
 		"\n" +
 		"jobs:\n" +
 		"  reuse:\n" +
-		"    name: REUSE lint\n" +
+		"    name: " + forge.HostedReuseCheck + "\n" +
 		"    runs-on: ubuntu-26.04\n" +
 		"    timeout-minutes: 10\n" +
 		"    steps:\n" +
@@ -125,12 +127,7 @@ func renderReuseWorkflowWithRef(ref, branch string) string {
 		"        uses: " + ref + "\n" +
 		"        with:\n" +
 		"          persist-credentials: false\n" +
-		"      - name: reuse lint" + ghworkflow.HostedGateStepIf + "\n" +
-		"        run: |\n" +
-		"          python3 -m venv \"$RUNNER_TEMP/praetor-reuse\"\n" +
-		"          \"$RUNNER_TEMP/praetor-reuse/bin/python\" -m pip install \\\n" +
-		"            --require-hashes -r .config/reuse/requirements.txt\n" +
-		"          \"$RUNNER_TEMP/praetor-reuse/bin/reuse\" lint\n"
+		reuseLintStep()
 }
 
 // reuseWorkflow renders the hosted REUSE gate for the repository's default branch, the branch
@@ -138,8 +135,8 @@ func renderReuseWorkflowWithRef(ref, branch string) string {
 // timeout, in the hosted gate shape every hosted gate shares (ghworkflow.HostedGateOn: pull
 // request activity and a push to the default branch only; ghworkflow.HostedGateDraftStep first,
 // so a draft run fails by design; ghworkflow.HostedGateStepIf on every later step). It checks the
-// commit out without keeping the token and runs supplychain.ReuseActionPinnedRef, both pinned by
-// full commit SHA with their version comment (HISS-11).
+// commit out without keeping the token, by an action pinned by full commit SHA with its version
+// comment, and lints it with reuseLintStep (HISS-11).
 func reuseWorkflow(branch string) (string, error) {
 	ref, err := reuseCheckoutRef()
 	if err != nil {
@@ -213,33 +210,49 @@ func normalisePluranoCaller(workflow string) (string, bool, error) {
 
 // reuseRenderingBranch returns the default branch data is the hosted REUSE gate rendered for
 // (reuseWorkflow or renderPluranoLicenceWorkflow), in one consistent line-ending style, and whether
-// data is such a rendering: Praetor's unedited output, for the current default branch or another one,
-// such as before the branch was renamed.
+// data is such a rendering: Praetor's unedited output, current or earlier
+// (earlierReuseRendering), for the current default branch or another one, such as before the branch
+// was renamed.
 func reuseRenderingBranch(data []byte) (string, bool, error) {
 	_, rest, found := strings.Cut(string(data), ghworkflow.HostedGatePushBranchesPrefix)
 	branch, _, closed := strings.Cut(rest, "']")
 	if !found || !closed || !config.ValidBranchName(branch) {
 		return "", false, nil
 	}
-	normalised, isCaller, err := normalisePluranoCaller(string(data))
+	current, err := currentReuseRendering(data, branch)
 	if err != nil {
 		return "", false, err
 	}
-	if isCaller {
-		expected := renderPluranoLicenceWorkflow(branch, pluranoHoristesLicenceWorkflowSHA)
-		if equal, err := util.CanonicalTextEquivalent([]byte(normalised), []byte(expected)); err == nil && equal {
-			return branch, true, nil
-		}
-		return "", false, nil
-	}
-	expected, err := reuseWorkflow(branch)
-	if err != nil {
-		return "", false, err
-	}
-	if equal, err := util.CanonicalTextEquivalent(data, []byte(expected)); err == nil && equal {
+	if current || earlierReuseRendering(data, branch) {
 		return branch, true, nil
 	}
 	return "", false, nil
+}
+
+// currentReuseRendering reports whether data is the gate this release renders for branch: the
+// copied gate, or the plurano caller at whichever full commit it names.
+func currentReuseRendering(data []byte, branch string) (bool, error) {
+	normalised, isCaller, err := normalisePluranoCaller(string(data))
+	if err != nil {
+		return false, err
+	}
+	expected := renderPluranoLicenceWorkflow(branch, pluranoHoristesLicenceWorkflowSHA)
+	if !isCaller {
+		normalised = string(data)
+		if expected, err = reuseWorkflow(branch); err != nil {
+			return false, err
+		}
+	}
+	equal, err := util.CanonicalTextEquivalent([]byte(normalised), []byte(expected))
+	return err == nil && equal, nil
+}
+
+// earlierReuseRendering reports whether data is an earlier rendering for branch: with its push
+// branch written as the recorded renderings carry it, it is one of priorReuseWorkflowDigests.
+func earlierReuseRendering(data []byte, branch string) bool {
+	recorded := strings.Replace(string(data), ghworkflow.HostedGatePushBranchesPrefix+branch+"']",
+		ghworkflow.HostedGatePushBranchesPrefix+ghworkflow.HostedGateDefaultBranch+"']", 1)
+	return isPriorRendering([]byte(recorded), priorReuseWorkflowDigests)
 }
 
 // isReuseRendering reports whether data is a hosted REUSE gate adoption wrote and nobody edited:
@@ -262,24 +275,15 @@ func reuseDefaultBranch(ctx context.Context, repoPath string) (string, error) {
 	return branch, nil
 }
 
-// reconcileReuseGate writes the hosted REUSE gate (reuseWorkflow) into a repository that declares
-// REUSE, rendered for its default branch, and removes Praetor's rendering from one that does not
-// (removeReuseGate). An existing gate holding an earlier Praetor rendering, or the current one for
-// another default branch, is refreshed; any other file there is the repository's and is kept,
-// --force included, with a warning.
-// decideReuseRemoval resolves the reason the hosted REUSE gate is removed.
-func (s *adoptSession) decideReuseRemoval(ctx context.Context) (reuseRemoval, error) {
-	if declined, err := ArtifactDeclined(s.declined, reuseGateStep); err != nil {
-		return reuseNotDeclared, fmt.Errorf("check declined artifacts: %w", err)
-	} else if declined {
-		return reuseGateDeclined, nil
-	}
-	declared, err := supplychain.ReuseDeclared(ctx, s.repoPath)
+// decideReuseRemoval is why a gate that does not apply goes: the manifest declines it, or else the
+// root declares no REUSE.
+func (s *adoptSession) decideReuseRemoval() (reuseRemoval, error) {
+	declined, err := ArtifactDeclined(s.declined, reuseGateStep)
 	if err != nil {
-		return reuseNotDeclared, fmt.Errorf("check REUSE declared: %w", err)
+		return reuseNotDeclared, fmt.Errorf("check declined artifacts: %w", err)
 	}
-	if declared {
-		return reuseJobDeclared, nil
+	if declined {
+		return reuseGateDeclined, nil
 	}
 	return reuseNotDeclared, nil
 }
@@ -292,14 +296,14 @@ func (s *adoptSession) reconcileInactiveReuseGate(ctx context.Context) error {
 	if notice != "" {
 		s.report.addWarning("%s", notice)
 	}
-	reason, err := s.decideReuseRemoval(ctx)
+	reason, err := s.decideReuseRemoval()
 	if err != nil {
 		return err
 	}
 	if err := s.removeReuseGate(ctx, reason); err != nil {
 		return err
 	}
-	return s.removeReuseRequirements(ctx)
+	return s.retireReuseLock(ctx)
 }
 
 func (s *adoptSession) repoOwner() string {
@@ -380,39 +384,14 @@ func (s *adoptSession) scaffoldActiveReuseGate(ctx context.Context, branch strin
 		prior:     prior,
 		refreshed: "Refreshed an unedited earlier Praetor REUSE gate to the current rendering for " + branch,
 	})
-	if err != nil {
-		return err
-	}
-	requirementDigests, err := reuseRequirementsDigests()
-	if err != nil {
-		return err
-	}
-	_, err = s.scaffoldFile(ctx, scaffold{
-		rel:       reuseRequirementsFile,
-		perm:      filePerm,
-		content:   []byte(reuseRequirementsTxt),
-		prior:     requirementDigests,
-		created:   "Scaffolded the REUSE requirements lock: reuse==6.2.0 hash-pinned",
-		verified:  "Existing REUSE requirements lock verified present",
-		refreshed: "Refreshed the REUSE requirements lock",
-	})
 	return err
 }
 
-// reuseRequirementsDigests computes pins from both reproducible renderings, preserving the
-// headerless lock as earlier output without maintaining hand-written hashes.
-func reuseRequirementsDigests() (map[string]string, error) {
-	digests := make(map[string]string, 2)
-	for _, text := range []string{reuseRequirementsBody, reuseRequirementsTxt} {
-		digest, _, err := util.CanonicalTextDigest([]byte(text))
-		if err != nil {
-			return nil, fmt.Errorf("digest REUSE requirements: %w", err)
-		}
-		digests[digest] = "hash-pinned REUSE requirements"
-	}
-	return digests, nil
-}
-
+// reconcileReuseGate writes the hosted REUSE gate (reuseWorkflow) into a repository that declares
+// REUSE, rendered for its default branch, and removes Praetor's rendering from one that does not
+// (removeReuseGate). An existing gate holding an earlier Praetor rendering, or the current one for
+// another default branch, is refreshed; any other file there is the repository's and is kept,
+// --force included, with a warning.
 func reconcileReuseGate(ctx context.Context, s *adoptSession) error {
 	applies, err := s.reuseGateApplies(ctx)
 	if err != nil {
@@ -425,7 +404,14 @@ func reconcileReuseGate(ctx context.Context, s *adoptSession) error {
 	if err != nil {
 		return err
 	}
-	return s.scaffoldActiveReuseGate(ctx, branch)
+	if err := s.scaffoldActiveReuseGate(ctx, branch); err != nil {
+		return err
+	}
+	if err := s.warnOwnReuseFiles(ctx); err != nil {
+		return err
+	}
+	// After the gate: a refreshed one no longer installs from the lock.
+	return s.retireReuseLock(ctx)
 }
 
 // reusePriorDigests is the earlier-text set of the hosted REUSE gate scaffold (scaffold.prior):
@@ -447,7 +433,7 @@ func (s *adoptSession) reusePriorDigests(ctx context.Context) (map[string]string
 			if err != nil {
 				return nil, fmt.Errorf("digest %s: %w", reuseWorkflowFile, err)
 			}
-			prior[digest] = "the current rendering for default branch " + branch
+			prior[digest] = "a rendering for default branch " + branch
 		}
 	}
 	if isPluranoOwner(s.repoOwner()) {
@@ -482,15 +468,13 @@ const (
 	reuseNotDeclared reuseRemoval = iota
 	// reuseGateDeclined: adoption.decline names reuseGateStep.
 	reuseGateDeclined
-	// reuseJobDeclared: the repository already declares its own REUSE lint job (#1327).
-	reuseJobDeclared
 )
 
 // reuseGateApplies reports whether this run emits the REUSE gate, the hosted workflow and the
 // reuse-lint job of lefthook.yml alike: the root declares REUSE (supplychain.ReuseDeclared) and
 // adoption.decline does not name reuseGateStep. A declined step takes both with it (#1244), so a
 // repository whose LICENSES/ holds third-party texts can opt out of a gate that cannot pass there
-// without declining every hook.
+// without declining every hook. A workflow of the repository decides nothing here (reuse_detect.go).
 func (s *adoptSession) reuseGateApplies(ctx context.Context) (bool, error) {
 	declined, err := ArtifactDeclined(s.declined, reuseGateStep)
 	if err != nil {
@@ -503,22 +487,18 @@ func (s *adoptSession) reuseGateApplies(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("decide the REUSE gate: %w", err)
 	}
-	if !declared {
-		return false, nil
-	}
-	existing, err := adopterDeclaresReuseJob(ctx, s.repoPath)
-	if err != nil {
-		return false, fmt.Errorf("check existing REUSE jobs: %w", err)
-	}
-	return !existing, nil
+	return declared, nil
 }
 
 // removeDeclinedReuseGate is what a declined reuse-gate step does (declinedRemovals): it removes
 // Praetor's unedited hosted REUSE gate an earlier adoption wrote, as removeReuseGate does for a
-// root that stopped declaring REUSE; the git-hooks step drops the reuse-lint job
-// (reuseGateApplies).
+// root that stopped declaring REUSE, and the lock of that gate (retireReuseLock); the git-hooks
+// step drops the reuse-lint job (reuseGateApplies).
 func removeDeclinedReuseGate(ctx context.Context, s *adoptSession) error {
-	return s.removeReuseGate(ctx, reuseGateDeclined)
+	if err := s.removeReuseGate(ctx, reuseGateDeclined); err != nil {
+		return err
+	}
+	return s.retireReuseLock(ctx)
 }
 
 // removeReuseGate removes the hosted REUSE gate when the file is Praetor's unedited rendering
@@ -532,8 +512,6 @@ func (s *adoptSession) warnKeptUnrenderedReuseGate(reason reuseRemoval) {
 	case reuseGateDeclined:
 		s.report.addWarning("%s kept: adoption.decline names %s, but the file is edited, so adoption does not remove it: "+
 			"remove it yourself, or drop %s from adoption.decline", reuseWorkflowFile, reuseGateStep, reuseGateStep)
-	case reuseJobDeclared:
-		// Repo declares its own job; edited reuse.yml kept without warning.
 	case reuseNotDeclared:
 		s.report.addWarning("%s kept: the root carries no %s, so its REUSE lint job fails every run and, while the "+
 			"branch ruleset requires it, every pull request; it is edited, so adoption does not remove it: remove it, or add %s",
@@ -545,8 +523,6 @@ func reuseRemovalDetail(reason reuseRemoval) string {
 	switch reason {
 	case reuseGateDeclined:
 		return "Removed the hosted REUSE gate: adoption.decline names " + reuseGateStep
-	case reuseJobDeclared:
-		return "Removed the hosted REUSE gate: the repository already declares its own REUSE lint job"
 	default:
 		return "Removed the hosted REUSE gate: the root carries no " + supplychain.ReuseDeclarationFiles() +
 			", so reuse lint would fail every pull request"
@@ -589,34 +565,6 @@ func (s *adoptSession) removeReuseGate(ctx context.Context, reason reuseRemoval)
 	return nil
 }
 
-// removeReuseRequirements removes an unedited current or earlier managed lock when the gate
-// does not apply, retaining the same ownership decision as adoption and Renovate management.
-func (s *adoptSession) removeReuseRequirements(ctx context.Context) error {
-	full, err := repoFile(s.repoPath, reuseRequirementsFile)
-	if err != nil {
-		return err
-	}
-	actual, exists, err := contextopt.ObserveSnapshot(ctx, full)
-	if err != nil || !exists {
-		return err
-	}
-	digests, err := reuseRequirementsDigests()
-	if err != nil {
-		return err
-	}
-	if !isPriorRendering(actual, digests) {
-		return nil
-	}
-	if !s.opts.DryRun {
-		if err := contextopt.RemoveSnapshot(ctx, full, actual); err != nil {
-			return fmt.Errorf("remove %s: %w", reuseRequirementsFile, err)
-		}
-	}
-	s.planDryRunRemoval(reuseRequirementsFile)
-	s.report.recordReconciledAs(reuseRequirementsFile, actionRemove, "Removed the REUSE requirements lock: REUSE gate is not active")
-	return nil
-}
-
 func reuseRenderingAllowed(ctx context.Context, repoPath string) (bool, error) {
 	existing, exists, err := contextopt.ObserveSnapshotIn(ctx, repoPath, reuseWorkflowFile)
 	if err != nil {
@@ -642,11 +590,8 @@ func (s *adoptSession) plannedReuseWorkflow(ctx context.Context) ([]flavor.Plann
 		return nil, err
 	}
 	allowed, err := reuseRenderingAllowed(ctx, s.repoPath)
-	if err != nil {
+	if err != nil || !allowed {
 		return nil, err
-	}
-	if !allowed {
-		return nil, nil
 	}
 	workflow, err := s.reuseWorkflow(branch)
 	if err != nil {
@@ -655,53 +600,48 @@ func (s *adoptSession) plannedReuseWorkflow(ctx context.Context) ([]flavor.Plann
 	return []flavor.PlannedTemplate{{Path: reuseWorkflowFile, Content: workflow}}, nil
 }
 
-// reuseManagedPaths returns the hosted REUSE gate path when the repository declares REUSE,
+// reuseManagedPaths returns the files of the REUSE gate the update bot leaves alone, for the Renovate packageRules entry that
+// disables updates on Praetor-managed files: the hosted gate (managedReuseGate), and an unedited lock of an earlier release that
+// stays in the repository (reuseLockStays).
+func reuseManagedPaths(ctx context.Context, s *adoptSession) ([]string, error) {
+	managed, err := managedReuseGate(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	stays, err := s.reuseLockStays(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if stays {
+		managed = append(managed, reuseRequirementsFile)
+	}
+	return managed, nil
+}
+
+// managedReuseGate returns the hosted REUSE gate path when the repository declares REUSE,
 // the reuse-gate step is not declined, and the file is absent or a Praetor rendering, so
 // adoption includes it in the Renovate packageRules entry that disables updates on
 // Praetor-managed files. --force does not count: it regenerates only audit-locked scaffolds,
 // and the REUSE gate is not one, so an edited or adopter-owned copy is kept and stays
 // under the adopter's Renovate. For plurano-owned repositories, the caller is not managed so
 // Renovate's github-actions manager updates its commit pin.
-func reuseManagedPaths(ctx context.Context, s *adoptSession) ([]string, error) {
+func managedReuseGate(ctx context.Context, s *adoptSession) ([]string, error) {
 	applies, err := s.reuseGateApplies(ctx)
-	if err != nil || !applies {
+	if err != nil || !applies || isPluranoOwner(s.repoOwner()) {
 		return nil, err
 	}
-	var managed []string
-	if !isPluranoOwner(s.repoOwner()) {
-		data, exists, err := observeAdoptionInput(ctx, s, reuseWorkflowFile)
-		if err != nil {
-			_, err = uninspectableReason(ctx, err)
-			return nil, err
-		}
-		if exists {
-			rendering, err := isReuseRendering(data)
-			if err != nil {
-				return nil, err
-			}
-			if !rendering {
-				return nil, nil
-			}
-		}
-		managed = append(managed, reuseWorkflowFile)
-	}
-	return reuseManagedRequirements(ctx, s, managed)
-}
-
-func reuseManagedRequirements(ctx context.Context, s *adoptSession, managed []string) ([]string, error) {
-	reqData, reqExists, err := observeAdoptionInput(ctx, s, reuseRequirementsFile)
+	data, exists, err := observeAdoptionInput(ctx, s, reuseWorkflowFile)
 	if err != nil {
 		_, err = uninspectableReason(ctx, err)
 		return nil, err
 	}
-	digests, err := reuseRequirementsDigests()
-	if err != nil {
-		return nil, err
+	if exists {
+		rendering, err := isReuseRendering(data)
+		if err != nil || !rendering {
+			return nil, err
+		}
 	}
-	if !reqExists || isPriorRendering(reqData, digests) {
-		managed = append(managed, reuseRequirementsFile)
-	}
-	return managed, nil
+	return []string{reuseWorkflowFile}, nil
 }
 
 // migrateReuseSwitch writes target's rendering over existing when existing is the current

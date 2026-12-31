@@ -255,17 +255,17 @@ func lefthookPrePushJobs(shape lefthookShape) string {
 }
 
 // reuseLintCommand renders the run line of the reuse-lint job: reuse lint at the release line
-// praetor pins for REUSE (supplychain.ReuseActionVersion), the one the step of the emitted
-// workflow runs (reuseWorkflow). It runs only where the root still carries REUSE.toml or
+// praetor pins for REUSE (supplychain.ReuseActionVersion), the one the image of the emitted
+// workflow holds (reuseWorkflow). It runs only where the root still carries REUSE.toml or
 // LICENSES/ (rootGuardCommand), is skipped with the reason where reuse is not installed, as every
-// third-party tool is (optionalToolGuard), and fails, naming the pin, on another reuse major. The
+// third-party tool is (optionalToolGuard), and fails on another reuse major, naming the major and the hosted gate. The
 // line holds no quote (lefthookPythonCommand) and no ": ": the version reads as its digits and
 // dots alone, so the comparison needs neither.
 func reuseLintCommand() string {
 	major := supplychain.ReuseMajor()
 	pinned := "if [ x$(reuse --version | head -n 1 | tr -dc 0-9. | cut -d . -f 1) = x" + major +
-		" ]; then reuse lint; else echo reuse " + major + ".x is required, the release line " +
-		supplychain.ReuseActionRef() + " runs in CI >&2; exit 1; fi"
+		" ]; then reuse lint; else echo reuse " + major + ".x is required, the release line of the gate in " +
+		reuseWorkflowFile + " >&2; exit 1; fi"
 	return rootGuardCommand("[ -f "+supplychain.ReuseFile+" ] || [ -d "+supplychain.LicensesDir+" ]",
 		supplychain.ReuseFile+" or "+supplychain.LicensesDir+"/", "reuse lint", optionalToolGuard("reuse", pinned))
 }
@@ -287,7 +287,7 @@ func lefthookReuseNote(shape lefthookShape) string {
 		return ""
 	}
 	return "# REUSE.toml or LICENSES/ was present at adoption: the reuse-lint job runs\n" +
-		"# reuse lint at the release line " + supplychain.ReuseActionRef() + " runs in CI.\n" +
+		"# reuse lint at release " + supplychain.ReuseMajor() + ".x, like the gate in " + reuseWorkflowFile + ".\n" +
 		"# It skips where reuse is not installed and fails on another reuse major.\n"
 }
 

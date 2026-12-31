@@ -1,6 +1,0 @@
-# REUSE licensing gate toolchain, pinned exactly. requirements.txt is the lock
-# compiled from this file: every package the gate installs, pinned with hashes. Change a
-# pin here, then regenerate the lock from this directory with the command recorded in the
-# requirements.txt header (Renovate runs the same command). Keep '=' between each option
-# and its argument: Renovate skips a lock whose header separates them with a space.
-reuse==6.2.0

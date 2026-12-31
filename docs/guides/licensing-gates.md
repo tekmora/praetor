@@ -27,35 +27,20 @@ so the checks follow the files, whatever the profile.
 
 A newer push to a pull request cancels its older `reuse.yml` run, and the workflow's checkout drops the job token after cloning ([concurrency and checkout credentials](workflow-triggers.md#workflows-praetor-writes-and-runs)).
 
-The `reuse.yml` workflow also triggers on `merge_group`, so its check reports for a merge group when the repository declares a merge queue ([Merge queue](../adoption.md#merge-queue)). An unedited copy of the earlier text without the trigger refreshes without `--force` for a repository whose default branch is `main`; for another default branch it needs `--force`.
-
-The rendered `.config/reuse/requirements.txt` carries an SPDX copyright and
-`EUPL-1.2` licence header so the REUSE gate can audit the lock itself; a lock
-without licensing information fails `reuse lint`. Adoption recognizes the earlier
-headerless rendering and refreshes an unedited copy without `--force`, while
-preserving local edits (`internal/adopt/reuse_requirements.go`,
-`reuseRequirementsDigests` in `internal/adopt/reuse_gate.go`, and
-`TestAdoptReuseRequirementsRefreshesHeaderlessRendering` in
-`internal/adopt/reuse_gate_test.go`).
+The `reuse.yml` workflow also triggers on `merge_group`, so its check reports for a merge group when the repository declares a merge queue ([Merge queue](../adoption.md#merge-queue)). An unedited copy of an earlier text without the trigger refreshes without `--force`.
 
 Adoption writes two jobs:
 
-- `.github/workflows/reuse.yml`, whose **REUSE lint** job installs reuse from the hash-pinned
-  lock `.config/reuse/requirements.txt` (compiled from `.config/reuse/requirements.in`, reuse
-  6.2.0, kept current by the same Renovate pip-compile rule as the hook-lint lock) with
-  `pip install --require-hashes` into a virtual environment and runs `reuse lint`, within
-  `timeout-minutes: 10`. No container action runs and no image is pulled from Docker Hub, whose
-  pull failures once failed an adopter's required check (#1128); `TestEmittedWorkflows_RefuseContainerActions`
-  refuses a container action in any emitted workflow, and `TestReuseRequirementsLockMatchesCommitted`
-  keeps the emitted lock equal to the engine's. The job becomes a required status check of the
-  branch ruleset adoption renders. `actions/checkout` is pinned by full commit SHA with a version
-  comment (the checkout pin from `tools/markdownlint/assets.go`, HISS-11).
-  Where another workflow of the repository already runs a REUSE lint job (a job named `reuse` or
-  `REUSE lint`, a step running `reuse lint`, or `fsfe/reuse-action`), adoption writes no
-  `reuse.yml`, so no required check runs twice (#1327,
-  `TestAdopt_AdopterWithExistingReuseJob_NoSecondJobEmitted`). The previous rendering, which ran
-  `fsfe/reuse-action`, is recorded, so an adopter that holds it unedited is refreshed on a plain
-  adoption (`TestAdopt_RefreshesMainsPriorDigestPinnedReuseWorkflow`).
+- `.github/workflows/reuse.yml`, whose **REUSE lint** job runs `reuse lint` from the image the
+  REUSE project publishes, named by digest, within `timeout-minutes: 10`. The job becomes a
+  required status check of the branch ruleset adoption renders. `actions/checkout` is pinned by
+  full commit SHA with a version comment (the checkout pin from `tools/markdownlint/assets.go`,
+  HISS-11). The repository holds no list of versions: see [The pinned image](#the-pinned-image).
+  Adoption writes and refreshes it in every repository that declares REUSE, whatever the
+  repository's own workflows run ([A licence check of your own](#a-licence-check-of-your-own)).
+  Every earlier rendering is
+  recorded, so an adopter that holds one unedited, for any default branch, is refreshed on a plain
+  adoption (`TestAdopt_RefreshesEarlierReuseGatesAndRemovesTheLock`).
   It has the hosted gate shape every emitted gate shares
   (`internal/ghworkflow/hostedgate.go`): it runs on pull request activity and on a push to the
   default branch that ruleset protects, its first step fails a draft run by design (on `bash`,
@@ -65,7 +50,7 @@ Adoption writes two jobs:
   else `main` (`forge.RepositoryDefaultBranch`), written as `branches: ['master']`.
   For a repository owned by the `plurano` organisation, adoption renders `.github/workflows/reuse.yml`
   as a reusable workflow caller invoking `plurano/horistes/.github/workflows/licence.yml` pinned by full
-  40-hex commit SHA rather than copying the steps and requirements lock into the repository. The byte-lock
+  40-hex commit SHA rather than copying the steps into the repository. The byte-lock
   audit accepts any 40-hex SHA pin (enabling Renovate's `github-actions` manager to update it without failing
   drift verification) and refuses unpinned refs or tags. The comment behind the pin names the branch `main`,
   which Renovate can look up. Earlier releases wrote a date there, which it could not. In a caller that is
@@ -75,8 +60,93 @@ Adoption writes two jobs:
   workflow is refreshed to the caller on adoption (`TestAdopt_PluranoRefreshesCopiedReuseWorkflow`);
 
 - a `reuse-lint` pre-commit job in `lefthook.yml` that runs `reuse lint` where reuse 6.x is
-  installed, skips with the reason where reuse is not installed, and fails, naming the pin, on
-  another reuse major.
+  installed, skips with the reason where reuse is not installed, and fails on another reuse
+  major, naming the major it needs and the hosted workflow.
+
+### A licence check of your own
+
+A workflow of yours at `.github/workflows/reuse.yml`, or a copy of the gate you edited, stays as it is, also with
+`--force`, and the hosted gate is not written there. To get the gate, move your file to another name and run
+`praetorctl adopt` again. A check in any other file is judged as follows.
+
+Adoption does not try to recognise one: a wrong guess would take the licence check away. The
+hosted gate and the `reuse-lint` hook stay, and nothing in your workflows removes or blocks them.
+Only two things change what adoption writes: `reuse-gate` in `adoption.decline` of
+`.standards.yaml`, which takes the gate, the hook job and the unedited lock out, and, for a
+`plurano` repository, the reusable-workflow caller in place of the steps.
+
+Where a workflow, a composite action or a script holds the word `reuse`, one warning names the
+file: two licence gates may run. To keep yours only, add `reuse-gate` to `adoption.decline`; to
+keep the Praetor one only, remove yours. The search is plain text, in any case, over
+`.github/workflows`, `.github/actions`, shell and PowerShell scripts, `scripts/` and `ci/`
+folders, `Makefile`, `*.mk`, `justfile` and `package.json`; files adoption writes do not count
+(`internal/adopt/reuse_detect.go`, `TestAdopt_NothingOfTheRepositoryRemovesTheGate`,
+`TestAdopt_WarnsOnlyWhereAGateCouldBe`).
+
+A job of yours that reports the check `REUSE lint` reports it under the same name as the hosted
+job. The branch ruleset requires that name once (`TestAdopt_OneRequiredCheckForTwoJobsOfTheName`);
+rename your job to tell the two apart. Behind a merge queue your job needs no `merge_group`
+trigger for that name, since the hosted job reports it for the group
+(`TestAdopt_QueueRequiresTheSharedCheckName`).
+
+### The pinned image
+
+The hosted job and the engine's own Compliance workflow run one image:
+`docker.io/fsfe/reuse`, by the digest of its `linux/amd64` and `linux/arm64` manifest list.
+`ReuseImageVersion` and `ReuseImageDigest` in `internal/supplychain/reuse_lint.go` are the only
+place the release is written. The engine's Renovate moves them, an engine release ships them, and
+a repository gets them by running `praetorctl adopt`.
+
+The branch in which the bot moves the pin fails until the new gate is recorded beside the outgoing
+ones, which is what lets a repository holding one refresh without `--force`: write the rendering to
+`internal/adopt/testdata/reuse-workflow/reuse-image-<first 12 digits of the digest>.yml`, add its
+digest to `priorReuseWorkflowDigests`, regenerate the emitted fixture, and change no earlier file
+or entry (`TestReuseImageGate_IsRecordedUnderItsDigest` names these steps).
+
+The script of the step (`internal/adopt/reuse_image.go`) pulls the image and then runs it:
+
+| Point | What the job does |
+| :--- | :--- |
+| Registry does not answer | three pulls, then the job fails with an error saying the check did not run; no run skips it (`TestReuseGateScript_PullFailureIsRed`) |
+| Network, token, Docker socket | the container gets none (`--network none`, no capability, no variable of the job), so a pull request from a fork gets its files read and nothing else |
+| Files | the checkout is mounted read-only, and the tool runs as its owner |
+| Files Git ignores | Git's ignore rules apply. Where Git refuses the checkout the tool would read every file without saying so, so the job asks Git first and fails |
+| Submodules | the checkout does not fetch them, and `reuse lint` leaves them out unless asked |
+| Git LFS | the checkout does not fetch LFS objects, so the tool reads the pointer file: license an LFS file in `REUSE.toml` or a `.license` sidecar, not in a header |
+| File modes, symbolic links | every file of the checkout is readable to its owner; `reuse lint` does not follow symbolic links |
+
+A failed Docker Hub pull once failed an adopter's required check (#1128), which is why the gate
+had installed the tool from a lock of PyPI hashes. That lock put a list of versions into every
+adopter. No release writes `.config/reuse/requirements.txt` now, and adoption takes it back out
+(`internal/adopt/reuse_lock.go`):
+
+- an unedited copy, any text a release wrote, is removed;
+- an edited copy is kept, with a warning;
+- an unedited copy is kept while another file of the repository names `.config/reuse`, written
+  with `/` or `\`, such as a workflow, a `package.json` script, a `Makefile`, a script or a
+  document, and the warning names that file (`TestAdopt_KeepsTheLockAnyFileStillNames`,
+  `TestAdopt_KeepsTheLockAHardToSearchFileNames`). A tracked link to the lock or to a directory
+  above it, and another file of its directory, keep it too (`TestAdopt_KeepsTheLockBehindALink`);
+- an unedited copy is kept while Git cannot read a file it searches, and the warning names that file
+  (`TestAdopt_KeepsTheLockWhereAFileCannotBeRead`);
+- a `REUSE.toml` annotation, a Renovate rule or an exception entry does not keep it; each is named
+  for you to drop. What adoption itself wrote does not count.
+
+An unedited copy that is kept stays in the Renovate rule that disables updates on Praetor-managed
+files, so the bot does not change its versions (`TestAdopt_TheKeptLockStaysOnTheDisableList`). An
+edited copy is yours, and so are its updates.
+
+The lock search covers every checked-out tracked file, whether or not an ignore rule matches it,
+and the untracked files Git does not ignore. A file Git takes for binary, by its content or by a
+`-diff` or `binary` attribute, is searched too. Submodules, files a sparse checkout leaves out and
+untracked files Git ignores are not searched. A path joined in code, reached by two `cd` steps or
+stored as UTF-16 text is not found. Such a reader then fails naming the missing file; `git revert`
+of the adoption brings the lock back.
+
+`praetorctl audit` fails on an unedited earlier gate that installs from the lock, and warns about
+an unedited lock left behind; `praetorctl adopt` clears both (`TestAuditRetiredReuseLock_3D`). A
+lock that cannot be read safely, such as a symbolic link, is kept by adoption and passed by audit
+with a warning (`TestAuditRetiredReuseLock_AgreesWithAdoptOnALink`).
 
 For a plurano-owned repository with `.github/workflows/reuse.yml`, `praetorctl audit` requires its
 sole job to call `plurano/horistes/.github/workflows/licence.yml` at a full commit SHA. It reports
@@ -153,9 +223,9 @@ A new or renamed required job needs a matching entry in
 `.github/rulesets/main.json`. Changes to steps alone need no ruleset edit
 (`TestAuditHoristes` in `cmd/standardsctl/audit_horistes_test.go`).
 
-Praetor's own Compliance workflow installs the same lock the same way. The `reuse-lint` hook job
-names the reuse release line by `supplychain.ReuseActionVersion`, and `praetorctl bump` expects
-the same tag (`TestReuseActionPinMatchesRegistryAndEngine` in `internal/bump/release_pins_test.go`).
+The `reuse-lint` hook job requires the reuse major of `supplychain.ReuseActionVersion`, and
+`praetorctl bump` expects the same tag
+(`TestReuseActionPinMatchesRegistryAndEngine` in `internal/bump/release_pins_test.go`).
 
 The workflow follows the root on every adoption. Praetor's unedited rendering, for the current
 default branch or another one, is refreshed to the current default branch without `--force`.

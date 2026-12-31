@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Stop reporting a required check as missing behind a merge queue where another workflow with the `merge_group` trigger reports the same name on every pull request"

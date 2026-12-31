@@ -33,6 +33,21 @@ func reusableContexts(t *testing.T, files map[string]string) ([]string, error) {
 	return selectContexts(list, newCalledWorkflows(list), "", contextOptions{})
 }
 
+// Positive: the check of the hosted REUSE gate is required once where a job of the repository's own
+// reports it too. Boundary: another name two jobs share stays twice, which the ruleset refuses.
+func TestSelectContexts_HostedReuseCheckOnce(t *testing.T) {
+	job := func(name string) string {
+		return "name: w\non: [pull_request]\njobs:\n  one:\n    name: " + name + "\n    runs-on: ubuntu-26.04\n" +
+			"    steps:\n      - run: 'true'\n"
+	}
+	contexts, err := reusableContexts(t, map[string]string{
+		"a.yml": job(HostedReuseCheck), "b.yml": job("build"), "c.yml": job(HostedReuseCheck), "d.yml": job("build"),
+	})
+	if err != nil || !slices.Equal(contexts, []string{HostedReuseCheck, "build", "build"}) {
+		t.Errorf("contexts = %q, %v", contexts, err)
+	}
+}
+
 // Positive (#1212): a job that calls a local reusable workflow requires "<caller> / <called
 // job>", never the caller's own name; a caller without a name reports under its id; a called
 // workflow that also runs on pull requests keeps its own context beside the composed one.

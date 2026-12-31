@@ -17,12 +17,14 @@ import (
 	"github.com/cordanaLLM/praetor/internal/hiss"
 )
 
-// The REUSE lint gate runs one reuse release line everywhere: praetor's own Compliance workflow
-// (.github/workflows/compliance.yml), the workflow and the pre-commit job adoption emits into a
-// repository that declares its licensing the REUSE way (internal/adopt, reuse_gate.go and
-// hooks.go), and the release bump compares workflows against (internal/bump, knownActionLatest).
-// The pin is ReuseActionVersion alone: fsfe/reuse-action at that tag builds FROM
-// fsfe/reuse:<major>, so its major is the reuse major the emitted hook requires locally.
+// The REUSE lint gate runs one reuse release line everywhere. In CI it is one image, named by
+// digest (ReuseImageRef): praetor's own Compliance workflow reads the digest from this file, and
+// the workflow adoption emits into a repository that declares its licensing the REUSE way is
+// rendered with it (internal/adopt, reuse_image.go), so no repository holds a list of versions of
+// its own. The pre-commit job adoption emits (hooks.go) runs the reuse on PATH and requires the
+// major of ReuseActionVersion, the tag the release bump also compares workflows against
+// (internal/bump, knownActionLatest): fsfe/reuse-action at that tag builds FROM
+// fsfe/reuse:<major>. The image is of that major (TestReuseImagePin).
 
 const (
 	// ReuseAction is the action that runs reuse lint in a workflow.
@@ -31,6 +33,14 @@ const (
 	ReuseActionVersion = "v6"
 	// ReuseActionCommit is the full commit SHA corresponding to ReuseActionVersion.
 	ReuseActionCommit = "676e2d560c9a403aa252096d99fcab3e1132b0f5"
+	// ReuseImageName is the image the REUSE tool's project publishes, whose entry point is reuse.
+	ReuseImageName = "docker.io/fsfe/reuse"
+	// ReuseImageVersion is the reuse release ReuseImageDigest holds.
+	ReuseImageVersion = "6.3.0"
+	// ReuseImageDigest is the digest of the multi-architecture manifest (linux/amd64 and
+	// linux/arm64) tag ReuseImageVersion named when the engine pinned it. Renovate moves it and
+	// ReuseImageVersion together (renovate.json).
+	ReuseImageDigest = "sha256:2748d04c2adeb747c9a44831bc99a9cbfd7bf7ff6fc371a4b63204944e3e47b6"
 	// LicensesDir holds the full text of every license REUSE names, one <id>.txt each.
 	LicensesDir = "LICENSES"
 	// ReuseDep5File is the deprecated machine-readable declaration REUSE still reads beside
@@ -47,7 +57,7 @@ const (
 	maxReuseHeaderFiles = 20000
 )
 
-// ReuseActionRef is ReuseAction pinned at ReuseActionVersion, the form the hook job output uses.
+// ReuseActionRef is ReuseAction pinned at ReuseActionVersion, the tag form of a workflow step.
 func ReuseActionRef() string {
 	return ReuseAction + "@" + ReuseActionVersion
 }
@@ -56,6 +66,11 @@ func ReuseActionRef() string {
 // trailing comment, the digest-pinned form a workflow step uses (HISS-11).
 func ReuseActionPinnedRef() string {
 	return ReuseAction + "@" + ReuseActionCommit + "  # " + ReuseActionVersion
+}
+
+// ReuseImageRef is ReuseImageName pinned at ReuseImageDigest, the one reference a workflow runs.
+func ReuseImageRef() string {
+	return ReuseImageName + "@" + ReuseImageDigest
 }
 
 // ReuseMajor is the reuse release major ReuseActionVersion runs: its tag without the "v".

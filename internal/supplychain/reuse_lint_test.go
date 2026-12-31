@@ -255,6 +255,63 @@ func TestRenovateRegexMatchesReuseActionPin(t *testing.T) {
 	}
 }
 
+// Positive: the image is named by the digest of a release of the major the reuse-lint hook
+// requires. Negative: a tag alone is no pin. Boundary: the digest is 64 lowercase hex digits.
+func TestReuseImagePin(t *testing.T) {
+	if got := ReuseImageRef(); got != ReuseImageName+"@"+ReuseImageDigest || strings.Contains(got, ":"+ReuseImageVersion) {
+		t.Errorf("ReuseImageRef = %q", got)
+	}
+	if !regexp.MustCompile(`^sha256:[0-9a-f]{64}$`).MatchString(ReuseImageDigest) {
+		t.Errorf("ReuseImageDigest = %q is no sha256 digest", ReuseImageDigest)
+	}
+	if major, _, _ := strings.Cut(ReuseImageVersion, "."); major != ReuseMajor() {
+		t.Errorf("image release %s is not of major %s, which the hook requires", ReuseImageVersion, ReuseMajor())
+	}
+}
+
+// reuseImageManager is the one custom manager of renovate.json for the REUSE image.
+func reuseImageManager(t *testing.T, config renovateConfig) renovateCustomManager {
+	t.Helper()
+	index := slices.IndexFunc(config.CustomManagers, func(manager renovateCustomManager) bool {
+		return manager.DepNameTemplate == ReuseImageName
+	})
+	if index < 0 || config.CustomManagers[index].DatasourceTemplate != "docker" ||
+		len(config.CustomManagers[index].MatchStrings) != 1 {
+		t.Fatalf("no docker custom manager of %s", ReuseImageName)
+	}
+	return config.CustomManagers[index]
+}
+
+// Positive: renovate.json carries a custom manager that reads the image's release and digest from
+// this package's source and looks them up on Docker Hub, in the group of the action pin.
+// Negative: a source without the digest matches nothing.
+func TestRenovateRegexMatchesReuseImagePin(t *testing.T) {
+	config := readRenovateTestConfig(t)
+	manager := reuseImageManager(t, config)
+	if !regexp.MustCompile(strings.Trim(manager.ManagerFilePatterns[0], "/")).MatchString("internal/supplychain/reuse_lint.go") {
+		t.Errorf("managerFilePatterns %v miss reuse_lint.go", manager.ManagerFilePatterns)
+	}
+	re := regexp.MustCompile(manager.MatchStrings[0])
+	src, err := os.ReadFile("reuse_lint.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := re.FindSubmatch(src)
+	if match == nil || string(match[re.SubexpIndex("currentValue")]) != ReuseImageVersion ||
+		string(match[re.SubexpIndex("currentDigest")]) != ReuseImageDigest {
+		t.Fatalf("regex reads %q, want %s and %s", match, ReuseImageVersion, ReuseImageDigest)
+	}
+	if re.MatchString(strings.Replace(string(src), ReuseImageDigest, "", 1)) {
+		t.Error("regex matched a source without the digest")
+	}
+	grouped := slices.ContainsFunc(config.PackageRules, func(rule renovatePackageRule) bool {
+		return rule.GroupName == "REUSE gate actions" && slices.Equal(rule.MatchPackageNames, []string{ReuseImageName})
+	})
+	if !grouped {
+		t.Errorf("no packageRule groups %s with the action pin", ReuseImageName)
+	}
+}
+
 // Positive: the REUSE gate packageRule in renovate.json narrows matching to fsfe/reuse-action
 // and restricts allowedVersions to major-only tags (/^v\d+$/).
 func TestRenovatePackageRule_NarrowsToReuseAction(t *testing.T) {
