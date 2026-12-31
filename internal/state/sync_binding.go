@@ -60,7 +60,7 @@ func scaledSyncProbeTimeout(ctx context.Context, indexEntries int) time.Duration
 
 var syncMarker = regexp.MustCompile(`\n<!-- praetor-state:v1 sha256:([a-f0-9]{64}) -->\n$`)
 
-// VerifyStateSync checks the latest STATE entry against current local inputs.
+// VerifyStateSync checks shared history and ledgers plus the caller’s latest Git state.
 // It never initializes, repairs or writes a ledger. Historical entries without
 // a binding must be superseded by an explicit successful SyncState call.
 func VerifyStateSync(ctx context.Context, rootPath string) error {
@@ -71,13 +71,8 @@ func VerifyStateSync(ctx context.Context, rootPath string) error {
 	return verifyStateContent(ctx, rootPath, content)
 }
 
-// verifyStateContent checks the last sync marker of one STATE.md snapshot, so a
-// caller that rewrites the file verifies exactly the bytes it read.
-func verifyStateContent(ctx context.Context, rootPath string, content []byte) error {
-	match := syncMarker.FindSubmatchIndex(content)
-	if match == nil {
-		return fmt.Errorf("state synchronization missing; run `praetorctl state sync .`")
-	}
+// verifyLegacyState checks a terminal v1 marker with the original combined binding.
+func verifyLegacyState(ctx context.Context, rootPath string, content []byte, match []int) error {
 	snap, err := InspectState(ctx, rootPath)
 	if err != nil {
 		return err
@@ -92,25 +87,6 @@ func verifyStateContent(ctx context.Context, rootPath string, content []byte) er
 	return nil
 }
 
-// stateBinding derives the value the ledger entry is bound to. The repository path is one of
-// its inputs, canonicalised rather than merely made absolute.
-//
-// Two callers reaching one repository must derive one binding, and the path they hold is not
-// spelled the same way. On Windows the harness runs praetorctl from a Python temporary
-// directory, whose name is the 8.3 short form C:\Users\RUNNER~1\AppData\Local\Temp that Go
-// reports verbatim, while the hook first moves to the top level git reports, and git resolves
-// its working directory through GetFinalPathNameByHandleW, which always answers with the long
-// C:\Users\runneradmin\... Under filepath.Abs alone those are two bindings for one repository,
-// so the verification that follows every commit and push refused them all as stale (#135).
-//
-// util.ResolveExistingPath is the one helper for this (HISS-19), and the Go counterpart of
-// common.resolved_relative_to on the hook side. filepath.EvalSymlinks re-reads every component
-// through FindFirstFile on Windows, which is what turns the short name into the long one; on
-// POSIX it collapses an aliased ancestor such as macOS's /var to /private/var.
-//
-// The praetor-state:v1 marker is deliberately unchanged: existing ledgers report stale once
-// and are reconciled by one sync. Bumping it would make them report missing instead, which is
-// a worse message for the same situation.
 // bindWorkingDirLedgers reads and hashes the primary working directory ledgers.
 func bindWorkingDirLedgers(ctx context.Context, root string) ([]string, error) {
 	var parts []string
@@ -137,6 +113,7 @@ func bindWorkingDirSidecars(ctx context.Context, root string) ([]string, error) 
 	return parts, nil
 }
 
+// stateBinding preserves the exact v1 inputs and ordering for existing ledgers.
 func stateBinding(ctx context.Context, rootPath string, snap *StateSnapshot) (string, error) {
 	root, err := util.ResolveExistingPath(ctx, rootPath)
 	if err != nil {

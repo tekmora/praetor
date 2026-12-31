@@ -17,16 +17,16 @@ import (
 
 const archiveTaskCommand = "praetorctl state task archive"
 
-// syncStateBinding reports the advisory once per sync, before the bound write.
-func syncStateBinding(ctx context.Context, root string, snap *StateSnapshot) (string, error) {
+// warnOpenLedgerSize reports the advisory once per sync, before the bound write.
+func warnOpenLedgerSize(ctx context.Context, root string) error {
 	warning, err := OpenLedgerSizeWarning(ctx, root)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if warning != "" {
 		slog.Warn(warning)
 	}
-	return stateBinding(ctx, root, snap)
+	return nil
 }
 
 // OpenLedgerSizeWarning checks the bounded OPEN.md snapshot without writing it.

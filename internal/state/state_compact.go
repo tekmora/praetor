@@ -30,7 +30,8 @@ var (
 	legacyActivity     = regexp.MustCompile(`^- \*\*Activity\*\*: (.*)$`)
 	legacyCounts       = regexp.MustCompile(`^- (?:\*\*Tasks\*\*: (\d+) open, (\d+) completed \| )?\*\*Open Bugs\*\*: (\d+) \| \*\*Pending Questions\*\*: (\d+)$`)
 	legacyGit          = regexp.MustCompile(`^- \*\*Git State\*\*: (\S+) \| \*\*Clean\*\*: (true|false) \| \*\*Dirty Paths\*\*: (\d+)$`)
-	stateMarkerLine    = regexp.MustCompile(`^<!-- praetor-state:v1 sha256:[a-f0-9]{64} -->$`)
+	compactSummary     = regexp.MustCompile(`(?m)^- compact [0-9]+ entries, [0-9]+ markers dropped \| tasks `)
+	legacyMarkerLine   = regexp.MustCompile(`^<!-- praetor-state:v1 sha256:[a-f0-9]{64} -->$`)
 )
 
 // CompactState rewrites legacy STATE.md entries into the compact template once,
@@ -50,7 +51,7 @@ func CompactState(ctx context.Context, rootPath string) (*CompactReport, error) 
 	if err := verifyStateContent(ctx, rootPath, content); err != nil {
 		return nil, fmt.Errorf("state compact refuses an unverified ledger: %w", err)
 	}
-	body := supersededBase(content)
+	body := withoutLegacyMarker(content)
 	compacted, report, err := compactStateBody(body)
 	if err != nil {
 		return nil, err
@@ -75,15 +76,23 @@ func certifyStateRewrite(ctx context.Context, rootPath string, expected []byte, 
 		return 0, err
 	}
 	lRoot := ledgerRoot(ctx, rootPath)
-	snap.StateHash, err = stateBinding(ctx, lRoot, snap)
+	binding, err := bindStateV2(ctx, lRoot, snap)
 	if err != nil {
 		return 0, err
 	}
 	stateFile := filepath.Join(lRoot, WorkingDirName, "STATE.md")
-	return writeStateEntry(ctx, stateFile, expected, base, snap, summary)
+	// The new entry replaces the caller's marker, even when another worktree
+	// wrote the last entry. Keep every other retained marker in its own block.
+	for _, fields := range worktreeMarker.FindAllStringSubmatch(base, maxScannedLines) {
+		if fields[markerAt] == binding.at {
+			base = strings.Replace(base, "\n"+fields[0]+"\n", "", 1)
+			break
+		}
+	}
+	return binding.writeStateEntry(ctx, stateFile, expected, base, snap, summary)
 }
 
-// compactStateBody rewrites the log before the last sync marker. Output is
+// compactStateBody rewrites the log while retaining recent v2 markers. Output is
 // canonical: the preamble, then entries separated by one blank line, every line
 // newline-terminated. Canonical output is a fixed point, which makes a second
 // compaction a no-op.
@@ -92,11 +101,18 @@ func compactStateBody(body string) (string, CompactReport, error) {
 	if body == "" {
 		return "", report, nil
 	}
-	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
-	if len(lines) > maxScannedLines {
-		return "", report, fmt.Errorf("STATE.md exceeds %d lines", maxScannedLines)
+	starts, err := entryOffsets(body)
+	if err != nil {
+		return "", report, err
 	}
-	preamble, blocks := stateBlocks(lines, &report)
+	// A second compact sees the certification appended by the first one.
+	// Keep the same input window until another entry follows that certificate.
+	window := stateKeepEntries
+	if len(starts) > window && compactSummary.MatchString(body[starts[len(starts)-1]:]) {
+		window++
+	}
+	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	preamble, blocks := stateBlocks(lines, recentWorktrees(body, starts, window), &report)
 	parts := make([]string, 0, len(blocks)+1)
 	if kept := trimBlankTail(preamble); len(kept) > 0 {
 		parts = append(parts, strings.Join(kept, "\n")+"\n")
@@ -109,10 +125,10 @@ func compactStateBody(body string) (string, CompactReport, error) {
 
 // stateBlocks splits log lines into the preamble and one block per `### [`
 // heading, dropping superseded sync markers wherever they stand.
-func stateBlocks(lines []string, report *CompactReport) (preamble []string, blocks [][]string) {
+func stateBlocks(lines []string, keep map[int]bool, report *CompactReport) (preamble []string, blocks [][]string) {
 	for _, line := range lines {
 		switch {
-		case stateMarkerLine.MatchString(line):
+		case legacyMarkerLine.MatchString(line) || !keep[len(blocks)-1] && worktreeMarker.MatchString(line):
 			report.MarkersDropped++
 		case isEntryHeading(line):
 			blocks = append(blocks, []string{line})

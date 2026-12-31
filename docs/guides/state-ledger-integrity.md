@@ -381,7 +381,7 @@ commit and branch, then one line with the activity and the counts.
 ### [2026-09-18 06:21:57 UTC] `a7c646ac044d9d382dd51fc13862884c7ab937fa` on `main`
 - sync | tasks 130 open 42 done | bugs 569 open | qs 4 pending | git available dirty 1
 
-<!-- praetor-state:v1 sha256:… -->
+<!-- praetor-state:v2 log:… ledger:… tree:… at:… -->
 ```
 
 The activity is the `--log` text collapsed to one line, so it cannot forge a heading
@@ -393,16 +393,16 @@ post-commit hook's text becomes `post-commit sync`. One rendered entry is bounde
 
 `state sync` keeps `STATE.md` bounded without a manual step
 (`internal/state/state_rotate.go`). While the log holds at most 200 entries and at most
-256 KiB, sync only appends. Once either trigger is crossed, the same sync moves the
-oldest entries into a new file beside the ledger, `.workingdir/STATE.history-<UTC
-timestamp>.md`, and keeps the newest 100 entries (at most 128 KiB of them), then appends
-its own entry. That entry names the archive, for example
-`- sync; archived 101 entries to STATE.history-20260926T101500.123456789Z.md | …`, and
-`praetorctl state sync` prints the same.
+256 KiB, sync only appends. Once either trigger is crossed, sync moves older entries
+into a new file beside the ledger, `.workingdir/STATE.history-<UTC timestamp>.md`.
+The new entry and the command output both name the archive.
 
-- Only whole entries move, oldest first, as one contiguous run copied byte for byte;
-  the preamble before the first entry stays. An entry larger than the 128 KiB keep bound
-  is archived whole, so a rotation always ends under the bounds.
+- Rotation looks at the newest 100 entries before the append. It keeps the latest
+  entry for each worktree in that window, then fills the remaining 128 KiB budget
+  from newest to oldest. If the required entries alone exceed 128 KiB, they take
+  priority. The 1 MiB snapshot limit still applies.
+- The preamble stays in place. Both files keep whole entries in their original
+  order. The archive can have gaps where a recent worktree's entry stayed active.
 - Archive files are never replaced or deleted. Each name is claimed exclusively; an
   existing name fails the sync with `STATE.md` untouched.
 - The archive is written before `STATE.md` is replaced. If the replacement fails, the
@@ -414,20 +414,39 @@ The behaviour is covered by `internal/state/state_rotate_test.go`.
 
 ### What the sync marker binds
 
-The marker binds the Git state, the repository's own path, and the other ledgers
-(`OPEN.md`, `BACKLOG.md`, `BUGS.md`, `QUESTIONS.md`, and `bugs.meta.json` and
-`questions.meta.json` once each exists), so editing any of them stales it. Sync removes the previous marker before it
-appends its own.
+`praetorctl state sync --verify .` checks the final marker for shared history and
+ledger changes, then finds the newest marker for the calling worktree. A sync in a
+linked checkout leaves every other unchanged checkout current (#2289). A commit
+makes only that checkout stale. An edit to a shared ledger makes every checkout
+stale until one of them syncs the edit.
 
-The binding is the SHA-256 of one JSON array that `stateBinding` in
-`internal/state/sync_binding.go` builds in a fixed order:
+Each v2 marker has four fields (`internal/state/sync_marker.go`).
 
-1. the label `praetor-state:v1`, the canonical root, the Git state, branch and HEAD;
-2. each ledger name with the SHA-256 of its bytes, then each sidecar that exists;
-3. the output of six Git probes (`stateGitProbes`): HEAD, the index listing
-   (`ls-files -v --stage -z`), status, the staged and unstaged diffs with full blob IDs, and the
-   untracked listing (`ls-files --others --exclude-standard -z`);
-4. one record per untracked path, in the order git lists them.
+| Field | Input |
+| :--- | :--- |
+| `log` | SHA-256 of every byte before the marker line, including earlier markers and the final newline, then the other fields of the line from `ledger:` on |
+| `ledger` | SHA-256 of the canonical ledger root and named ledger digests |
+| `tree` | SHA-256 of the canonical worktree root, Git state, branch, HEAD and Git observations |
+| `at` | First 16 hexadecimal digits of the SHA-256 of the canonical worktree root |
+
+The `ledger` and `tree` inputs are JSON arrays beginning with `praetor-state:v2`
+and the respective root. The ledger array then pairs each filename with the
+SHA-256 of its bytes in order, starting with `OPEN.md`, `BACKLOG.md`, `BUGS.md` and
+`QUESTIONS.md`, followed by `bugs.meta.json` and `questions.meta.json` when present.
+For a Git checkout, the tree array follows Git state, branch and HEAD with the
+six outputs in `stateGitProbes` (HEAD, index listing, status, staged diff,
+unstaged diff and untracked listing), then one record per untracked path in Git order.
+
+The last marker alone holds `log` and `ledger`. A new entry takes both from the marker
+in front of it, which keeps `tree` and `at` for its worktree.
+
+A stale result names the part that differs; one of a former marker names none. Editing an
+earlier entry, moving entries, cutting off the last ones, changing the last marker or adding
+text after it fails the log check. Verification never searches
+archived history. If the worktree has no retained marker, run
+`praetorctl state sync .` in that worktree. Two writers starting from the same
+snapshot cannot both replace it. Retry a refused write against the updated log.
+See `internal/state/sync_binding_worktree_test.go` for these cases.
 
 Git reports both full object IDs for a binary change. The binding therefore detects
 a same-size replacement without buffering a binary patch. If a binary change was
@@ -436,9 +455,7 @@ A diff of more than 8 MiB is hashed while git writes it, so its size does not st
 sync and a change of any byte of it still stales the marker
 (`TestStateSyncLargeDiff_3D` in `internal/state/sync_bounds_test.go`).
 
-The marker is the SHA-256 of that binding, a NUL byte and the `STATE.md` bytes before the
-marker (`stateLogHash`). The same inputs always give the same marker. Each untracked
-path's record is one of two kinds:
+Each untracked path contributes one record.
 
 | Untracked path | Record |
 | :--- | :--- |
@@ -511,20 +528,14 @@ count, since status lists it without cleaning it. The Windows default block is r
 `TestStateInspectionSelectedFilterDriver_3D` and by the `TestRefuseGitStatusFilters_*` cases in
 `internal/util/git_filters_test.go`.
 
-The path is canonicalised before it is bound, so one repository reached under two
-spellings of its directory binds to one state. Two callers rarely hold the same
-spelling: on Windows a tool started from a short-name temporary directory reports that
-name verbatim while git resolves the same directory to its long form, and on macOS a
-path through `/var` names the directory `/private/var` holds. Binding the spelling
-rather than the directory made a hook refuse its own repository's ledger as stale, and
-that refusal blocked every commit and push (#135). A ledger written before this change
-reports stale once; one `praetorctl state sync .` reconciles it. The `praetor-state:v1`
-marker is unchanged on purpose, so such a ledger reports *stale* — which names the
-action — rather than *missing*.
-`state sync --verify` and every hook check only the last marker, whose hash covers
-the whole file before it, so older markers were never read. Earlier versions wrote four labelled bullets
-per entry and kept every marker; those entries still verify and are rewritten only
-by `state compact`.
+Both roots are canonicalised before hashing. Windows short and long names and
+macOS paths through `/var` and `/private/var` must resolve to the same directory
+(#135, `internal/state/sync_binding_alias_test.go`).
+
+A final `praetor-state:v1` marker still uses the original combined hash
+(`stateBinding` and `stateLogHash` in `internal/state/sync_binding.go`). The next
+sync writes v2. Earlier v1 entries can stay in the log. Each worktree needs its
+own v2 sync to verify independently.
 
 One path is outside the Git binding besides `.workingdir`: the gate's Exit-0 receipt
 `.standards-receipt.json` at the ledger root. `praetorctl gate run` writes it after the turn's
@@ -541,9 +552,8 @@ beside the receipt still stales the ledger. The cases are replayed in
 
 ## One-time ledger compaction
 
-Two commands shrink an existing ledger once. Both refuse a ledger whose last sync
-marker no longer verifies, because they finish with a fresh sync and must not
-certify changes nobody synchronized. Run `praetorctl state sync .` first if a hook
+Both commands verify the shared log, the ledgers and the calling worktree before
+writing. They finish a rewrite with a fresh sync. Run `praetorctl state sync .` first if a hook
 reports the ledger as stale. Both are idempotent: a second run prints
 `no change` and writes nothing.
 
@@ -560,8 +570,9 @@ order, down to time offsets and nanoseconds. Any difference refuses the migratio
 with both files unchanged. On success it resynchronizes.
 
 `state compact` rewrites every engine-written legacy entry into the compact form and
-drops every superseded marker, then appends a certifying entry and the new marker in
-the same atomic write. An entry it does not recognise, including hand-written notes
+keeps the newest v2 marker for each worktree in the same 100-entry window as
+rotation. It drops superseded markers and appends a certifying entry for the
+caller in the same atomic write. An entry it does not recognise, including hand-written notes
 under a `### [` heading, is kept line for line; only trailing blank lines are
 normalized. Values are carried over unchanged.
 

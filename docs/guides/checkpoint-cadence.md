@@ -109,7 +109,9 @@ worktrees owned by the stopping session are judged. A gate scratch worktree at
 `<linked checkout>/.standards/worktrees/gate-<pid>-<time>` is skipped only while
 the command line of that PID, read from `/proc/<pid>/cmdline` or from Windows itself,
 identifies a live `praetorctl gate` or `standardsctl gate` process that started before
-`<time>`, when the worktree was made. This applies
+`<time>`, when the worktree was made. Linux reckons the start of a process from the time of boot,
+which moves when the clock is set, so there a start up to two seconds after `<time>` passes too;
+Windows has no tolerance (`GATE_START_SLACK_NS` in `checkpoint_tree.py`). This applies
 beneath every linked checkout of the same repository. A dead, reused, or unreadable
 PID keeps the scratch worktree due with a named owner-PID reason, even outside the
 session record. A system with neither source, such as macOS, retains those worktrees.

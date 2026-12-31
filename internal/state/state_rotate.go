@@ -10,16 +10,19 @@ import (
 	"github.com/cordanaLLM/praetor/internal/contextopt"
 )
 
-// STATE.md history rotation bounds (HISS-02). Sync rewrites the log only once it crosses a
-// trigger, and then keeps the newest entries within the keep bounds, so the rewrite happens
-// once every stateRotateEntries-stateKeepEntries syncs rather than on every sync.
+// STATE.md history rotation bounds (HISS-02). Separate trigger and retention
+// thresholds leave room for subsequent appends between rotations.
 const (
 	// stateRotateEntries and stateRotateBytes trigger a rotation when either is exceeded.
 	stateRotateEntries = 200
 	stateRotateBytes   = 256 << 10
-	// stateKeepEntries and stateKeepBytes bound the entries a rotation keeps in STATE.md.
+	// stateKeepEntries and stateKeepBytes limit the window and target size of retained history.
+	// Recent worktree markers take priority over the byte target within the snapshot cap.
 	stateKeepEntries = 100
 	stateKeepBytes   = 128 << 10
+	// stateKeepMarkedBytes bounds the entries kept for their worktree marker alone. Half the
+	// snapshot cap leaves room for the next entries.
+	stateKeepMarkedBytes = contextopt.MaxSourceBytes / 2
 	// maxStateEntryBytes bounds one rendered entry, so a single --log text can never
 	// exceed the bound rotation keeps the log under.
 	maxStateEntryBytes = 16 << 10
@@ -34,34 +37,85 @@ const (
 type stateRotation struct {
 	// body is STATE.md before the new entry: the preamble and the kept entries.
 	body string
-	// archived is the verbatim run of the oldest entries moved out; empty when the log is
+	// archived holds the verbatim entries moved out in order; empty when the log is
 	// within both triggers.
 	archived string
 	// entries counts the archived entries.
 	entries int
 }
 
-// planStateRotation splits body, STATE.md without its trailing sync marker, into what stays
-// and what moves to the archive. Below both triggers it returns body unchanged. Only whole
-// entries move, oldest first, as one contiguous run copied byte for byte; the preamble
-// before the first entry always stays.
+// planStateRotation keeps whole entries in order. Reserve the newest entry
+// for each recent worktree first, then fill the byte budget from newest to oldest.
 func planStateRotation(body string) (stateRotation, error) {
 	starts, err := entryOffsets(body)
 	if err != nil {
 		return stateRotation{}, err
 	}
-	if len(starts) <= stateRotateEntries && len(body) <= stateRotateBytes {
+	if len(starts) <= stateRotateEntries && len(body) <= stateRotateBytes || len(starts) == 0 {
 		return stateRotation{body: body}, nil
 	}
-	first := firstKeptEntry(len(body), starts)
-	if first == 0 {
-		return stateRotation{body: body}, nil
+	keep := entriesToKeep(body, starts)
+	var kept, archived strings.Builder
+	kept.WriteString(body[:starts[0]])
+	for i := range starts {
+		entry := logEntry(body, starts, i)
+		if keep[i] {
+			kept.WriteString(entry)
+		} else {
+			archived.WriteString(entry)
+		}
 	}
+	return stateRotation{body: kept.String(), archived: archived.String(), entries: len(starts) - len(keep)}, nil
+}
+
+// entriesToKeep are the entries that a rotation leaves in STATE.md, by index.
+func entriesToKeep(body string, starts []int) map[int]bool {
+	keep := recentWorktrees(body, starts, stateKeepEntries)
+	remaining := stateKeepBytes
+	for i := range keep {
+		remaining -= len(logEntry(body, starts, i))
+	}
+	for i := len(starts) - 1; i >= 0 && len(starts)-i <= stateKeepEntries; i-- {
+		if keep[i] {
+			continue
+		}
+		remaining -= len(logEntry(body, starts, i))
+		if remaining < 0 {
+			break
+		}
+		keep[i] = true
+	}
+	return keep
+}
+
+// logEntry is entry i of body, from its heading to the next one.
+func logEntry(body string, starts []int, i int) string {
 	end := len(body)
-	if first < len(starts) {
-		end = starts[first]
+	if i+1 < len(starts) {
+		end = starts[i+1]
 	}
-	return stateRotation{body: body[:starts[0]] + body[end:], archived: body[starts[0]:end], entries: first}, nil
+	return body[starts[i]:end]
+}
+
+// recentWorktrees marks the newest entry per worktree in the given window, as far as
+// stateKeepMarkedBytes reaches. Entries without a marker also count toward the window.
+func recentWorktrees(body string, starts []int, window int) map[int]bool {
+	keep := make(map[int]bool)
+	seen := make(map[string]bool)
+	remaining := stateKeepMarkedBytes
+	for i := len(starts) - 1; i >= 0 && len(starts)-i <= window; i-- {
+		entry := logEntry(body, starts, i)
+		fields := worktreeMarker.FindStringSubmatch(entry)
+		if fields == nil || seen[fields[markerAt]] {
+			continue
+		}
+		if remaining -= len(entry); remaining < 0 {
+			break
+		}
+		seen[fields[markerAt]] = true
+		keep[i] = true
+	}
+	return keep
 }
 
 // entryOffsets returns the byte offset of every entry heading line in body.
@@ -84,21 +138,6 @@ func entryOffsets(body string) ([]int, error) {
 	return offsets, nil
 }
 
-// firstKeptEntry returns the index of the oldest entry a rotation keeps: the newest entries,
-// at most stateKeepEntries of them, whose bytes up to the end of the log stay within
-// stateKeepBytes. An entry larger than that bound on its own is archived rather than kept,
-// so a rotation always brings the log back under its bounds.
-func firstKeptEntry(size int, starts []int) int {
-	first := len(starts)
-	for i := len(starts) - 1; i >= 0 && len(starts)-i <= stateKeepEntries; i-- {
-		if size-starts[i] > stateKeepBytes {
-			break
-		}
-		first = i
-	}
-	return first
-}
-
 // archiveStateHistory publishes the rotated entries under a fresh name in the working
 // directory and returns that name. The name is claimed exclusively: an existing file is
 // never replaced, so archived history is only ever added, never overwritten or deleted.
@@ -119,7 +158,7 @@ func archiveStateHistory(ctx context.Context, rootPath, archived string, now tim
 	return name, nil
 }
 
-// rotateStateHistory archives the oldest entries once the log crosses a trigger and
+// rotateStateHistory archives older entries once the log crosses a trigger and
 // returns the body the new entry is appended to. The archive is written before STATE.md is
 // replaced: a failed replacement leaves the rotated entries in both files, never in
 // neither. It records the rotation on snap and in the activity text of the new entry.
