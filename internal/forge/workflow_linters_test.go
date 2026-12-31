@@ -6,6 +6,10 @@ package forge
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -186,6 +190,34 @@ func TestCommandRunsTool_GoRunners(t *testing.T) {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
 		})
+	}
+}
+
+// TestParseTargetLineDelimiter checks which rule supplies the ui-gates prerequisite.
+func TestParseTargetLineDelimiter(t *testing.T) {
+	for _, tc := range [...]struct {
+		line string
+		want bool
+	}{
+		{`aux\:tag verify-all: ui-gates`, true},
+		{"verify-all:: ui-gates", true},
+		{"NAME := aux\n$(NAME) verify-all: ui-gates", true},
+		{"$(NAME) verify-all: ui-gates\nNAME := aux", false},
+		{"verify-all ::= ui-gates", false},
+		{"$(UNKNOWN) verify-all: ui-gates", false},
+		{"$(SRCS:.c=.o) verify-all: ui-gates", false},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "Makefile"), []byte(tc.line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		targets := readRootMakefile(t.Context(), dir)
+		def, found := targets["verify-all"]
+		if found != tc.want {
+			t.Errorf("%q: found verify-all = %v, want %v", tc.line, found, tc.want)
+		} else if found && !slices.Equal(def.prerequisites, []string{"ui-gates"}) {
+			t.Errorf("%q: verify-all prerequisites = %q", tc.line, def.prerequisites)
+		}
 	}
 }
 
@@ -445,6 +477,33 @@ func TestCommandRunsTool_WrapperPrograms(t *testing.T) {
 				t.Fatalf("commandRunsTool(%q, %q) = %v; want %v", tc.line, tc.tool, got, tc.wantMatch)
 			}
 		})
+	}
+}
+
+// A target stays reachable when the prerequisite and the rule head name it by the same variable.
+func TestMeasureWorkflowLinters_VariablePrerequisite(t *testing.T) {
+	for _, tc := range []struct {
+		name, makefile string
+		want           bool
+	}{
+		{"whole name", "LINT := lint-go\nci: $(LINT)\n$(LINT):\n\ttrivy config .\n", true},
+		{"part of a path", "STAMPS := build/stamps\nci: $(STAMPS)/lint\n$(STAMPS)/lint:\n\ttrivy config .\n", true},
+		{"literal rule", "LINT := lint-go\nci: test ${LINT}\nlint-go:\n\ttrivy config .\n", true},
+		{"two names in one variable", "ALL := test lint-go\nci: $(ALL)\nlint-go:\n\ttrivy config .\n", true},
+		{"fixed after the rule", "ci: $(LINT)\nLINT := lint-go\nlint-go:\n\ttrivy config .\n", false},
+		{"name taken out by a function", "SKIP := lint-go\nALL := test lint-go\nci: $(filter-out $(SKIP) docs,$(ALL))\ntest:\n\ttrue\nlint-go:\n\ttrivy config .\n", false},
+		{"condition that is empty", "LINT := lint-go\nci: $(if $(EMPTY), $(LINT) )\n$(LINT):\n\ttrivy config .\n", false},
+		{"list over the bound of a line", "LONG := " + strings.Repeat("x", 4000) + "\nLINT := lint-go\nci: $(LINT)" + strings.Repeat(" $(LONG)", 3) +
+			"\nlint-go:\n\ttrivy config .\n", false},
+		{"another target", "LINT := lint-go\nci: $(OTHER)\n$(LINT):\n\ttrivy config .\n", false},
+	} {
+		root := t.TempDir()
+		writeTestPackageJSON(t, root, "Makefile", tc.makefile)
+		writeTestPackageJSON(t, root, ".github/workflows/ci.yml", "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make ci\n")
+		got, err := MeasureWorkflowLinters(t.Context(), root, []config.DeclaredLinter{{Name: "trivy"}})
+		if err != nil || got.Present["trivy"] != tc.want {
+			t.Errorf("%s: %+v, %v, want %t", tc.name, got, err, tc.want)
+		}
 	}
 }
 

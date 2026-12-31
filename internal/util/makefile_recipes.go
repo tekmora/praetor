@@ -796,7 +796,11 @@ func (s *makefileRecipeReader) readRecipeConditional(trimmed string, start int) 
 
 // ruleRecipeText records a rule and extracts its inline recipe, if present.
 func (s *makefileRecipeReader) ruleRecipeText(parts []string, syntax, trimmed string, start int) (MakefileRecipe, bool) {
-	names, prerequisites := makefileRule(syntax)
+	var names []string
+	head, prerequisites, declares := MakefileRuleParts(syntax)
+	if declares {
+		names = strings.Fields(head) // a computed name stays as it is written, for the graph to judge
+	}
 	s.graph.read(trimmed, names, prerequisites, start)
 	if names == nil {
 		if s.recipe == makefileRecipeClosed {
