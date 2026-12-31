@@ -11,6 +11,7 @@ from pathlib import Path
 
 from common_gitenv import clean_env
 from common_process import run_bounded
+from common_tools import HookError
 
 # One `git rev-parse` per checkout identity: two absolute paths, answered from local metadata.
 # Both calls run inside a native hook's budget (see HookBudget), so each is capped low and
@@ -162,6 +163,8 @@ def _extract_strings(data):
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
+    if stack:
+        raise HookError("tool input exceeds the path discovery node limit")
     return result
 
 
@@ -191,7 +194,7 @@ def _path_matches(resolved_path_str, text):
         try:
             resolved_relative_to(candidate, resolved_path_str)
             return True
-        except (OSError, RuntimeError, ValueError):
+        except ValueError:
             continue
     return False
 
@@ -257,11 +260,23 @@ def _marks_of(record_file):
     return record_file.with_suffix(".d")
 
 
+def _bound_name(path, info):
+    """Keep distinct checkouts at one path from overwriting each other's retry evidence."""
+    data = json.dumps([path, info.st_dev, info.st_ino]).encode()
+    return "bound-" + hashlib.sha256(data).hexdigest()
+
+
 def _marked_path(marker):
     """The worktree one marker names. OSError or ValueError when it cannot be read."""
     with marker.open("rb") as stream:
         raw = stream.read(MAX_RECORD_BYTES + 1)
     path = json.loads(raw) if len(raw) <= MAX_RECORD_BYTES else None
+    if marker.name.startswith("bound-"):
+        if not isinstance(path, list) or len(path) != 1 or not isinstance(path[0], str):
+            raise ValueError("invalid retry evidence")
+        path = path[0]
+        if marker.name != _bound_name(path, Path(path).stat()):
+            raise ValueError("retried worktree identity changed")
     if not isinstance(path, str):
         raise ValueError(f"{marker.name}: the marker names no worktree")
     return path
@@ -340,19 +355,29 @@ def _touched_paths(payload, root, budget):
     tool_name, tool_input = _extract_tool_info(payload)
     strings = _extract_strings(tool_input)
     worktrees = listed_worktrees(root, budget)
-    touched = set()
+    touched = {}
     # The limit bounds what a stop judges, not what a call records. The listing is complete up
-    # to its byte bound, and a call that gave up at the limit left a gap no later call can close.
+    # to its byte bound, and a call that gave up at the limit left a gap in its observation.
     for entry in (*worktrees, *worktrees.unread):
         budget.timeout(SESSION_GIT_TIMEOUT)
-        try:
-            resolved = Path(entry["path"]).resolve(strict=True)
-        except (OSError, RuntimeError):
+        # Only Git can establish that a listed path has no checkout to judge.
+        # A local resolution failure must never certify a partial match set.
+        if entry.get("bare"):
             continue
+        if entry.get("prunable"):
+            candidate = Path(entry["path"]).resolve()
+            if _is_worktree_touched(candidate, tool_name, tool_input, strings):
+                raise HookError("cannot establish ownership of a prunable worktree")
+            continue
+        resolved = Path(entry["path"]).resolve(strict=True)
         if resolved == root:
             continue
-        if _is_worktree_touched(resolved, tool_name, tool_input, strings):
-            touched.add(str(resolved))
+        before = resolved.stat()
+        matched = _is_worktree_touched(resolved, tool_name, tool_input, strings)
+        if not os.path.samestat(before, resolved.stat()):
+            raise OSError("worktree identity changed while matching paths")
+        if matched:
+            touched[str(resolved)] = before
     budget.timeout(SESSION_GIT_TIMEOUT)
     return touched
 
@@ -385,6 +410,99 @@ def _list_marked_worktrees(sessions_dir, record_file, touched):
             time.sleep(LIST_PAUSE)
 
 
+def _retry_marker(marks, payload, root, touched=None):
+    """Fingerprint a single absolute path. Never persist tool text, nor retry an opaque command."""
+    name, data = _extract_tool_info(payload)
+    if not isinstance(data, dict) or len(data) != 1 or name == "EnterWorktree":
+        return None
+    target = data.get("path", data.get("file_path"))
+    if not isinstance(target, str) or not Path(target).is_absolute():
+        return None
+    try:
+        # A retry cannot prove the identity of a deleted or retargeted path.
+        resolved = Path(target).resolve(strict=True)
+        # A file can be hard-linked into another checkout at the old location.
+        # Discovery may have failed before finding its owning directory.
+        identity = []
+        for path in (resolved, *resolved.parents):
+            info = path.stat()
+            identity.append((info.st_dev, info.st_ino))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    # A tool string can also name an unrelated prefix before a space.
+    if touched is not None and not any(
+        resolved.is_relative_to(tree) for tree in touched
+    ):
+        return None
+    proof = [str(root), name, data, str(resolved), identity, SESSION_INPUT_LIMIT]
+    digest = hashlib.sha256(json.dumps(proof).encode()).hexdigest()
+    return marks / f"{PENDING_PREFIX}retry-{digest}"
+
+
+def _failed_mark_set(marks, touched, budget, *, refresh=False):
+    """Bind the marker to the exact worktree instances discovered by this writer."""
+    # Once discovery succeeded, a complete replay of the same ownership set is enough,
+    # even if the command itself was opaque. Do not retain the command or its output.
+    identities = []
+    for path in sorted(touched):
+        if refresh:
+            budget.timeout(SESSION_GIT_TIMEOUT)
+        info = Path(path).stat() if refresh else touched[path]
+        identities.append((path, info.st_dev, info.st_ino))
+    digest = hashlib.sha256(json.dumps(identities).encode()).hexdigest()
+    return marks / f"{PENDING_PREFIX}marks-{digest}"
+
+
+def _acknowledge_retry(marker, touched, budget):
+    """Persist the checked identities before retiring an actual failed observation."""
+    try:
+        marker.stat()
+    except FileNotFoundError:
+        return
+    for path, info in touched.items():
+        budget.timeout(SESSION_GIT_TIMEOUT)
+        bound = marker.parent / _bound_name(path, info)
+        # Older Python readers refuse non-string marks. The Go adapter withholds
+        # list-only handoffs on non-JSON filenames. Neither can verify the identity.
+        _write_session_json(marker.parent.parent, bound, [path])
+    marker.unlink(missing_ok=True)
+
+
+def _record_markers(record_file, pending, payload, root, budget):
+    """Only a recorder that has stopped writing can yield its pending marker to an exact retry."""
+    retry = _retry_marker(pending.parent, payload, root)
+    try:
+        touched = _touched_paths(payload, root, budget)
+        failed = _failed_mark_set(pending.parent, touched, budget)
+    except (HookError, OSError, RuntimeError, KeyboardInterrupt):
+        if retry is not None and retry == _retry_marker(pending.parent, payload, root):
+            # Leave the original marker on an I/O failure. Each writer owns a unique live
+            # marker; two failures for the same immutable input can share one retry marker.
+            with contextlib.suppress(OSError):
+                pending.replace(retry)
+        raise
+    try:
+        budget.timeout(SESSION_GIT_TIMEOUT)
+        _mark_worktrees(record_file.parent, record_file, touched)
+        if _failed_mark_set(pending.parent, touched, budget, refresh=True) != failed:
+            raise OSError("worktree identity changed while recording markers")
+        _acknowledge_retry(failed, touched, budget)
+        if retry is not None and retry == _retry_marker(
+            pending.parent, payload, root, touched
+        ):
+            _acknowledge_retry(retry, touched, budget)
+        try:
+            _list_marked_worktrees(record_file.parent, record_file, set(touched))
+        finally:
+            pending.unlink()
+    except (HookError, OSError, RuntimeError, KeyboardInterrupt):
+        # A writer that has stopped after discovery can always be replayed by set.
+        # This includes a transient failure to remove a completed marker.
+        with contextlib.suppress(OSError):
+            pending.replace(failed)
+        raise
+
+
 def record_tool_worktrees(payload, root, budget):
     """Record touched paths. An observation that does not end leaves the history unknown."""
     session_id = extract_session_id(payload)
@@ -397,18 +515,17 @@ def record_tool_worktrees(payload, root, budget):
     marks = _marks_of(record_file)
     marks.mkdir(parents=True, exist_ok=True)
     # A killed recorder cannot run an exception handler. Each one names itself before listing,
-    # and removes only its own name, once every worktree it found has its marker and it writes no
+    # and removes its own live name once every worktree it found has its marker and it writes no
     # list any more. Two recorders can overwrite each other's list, so a stop takes the list for
     # complete only while nobody writes it. A list that could not be written leaves no gap: it is
     # a copy of the markers.
     handle, pending = tempfile.mkstemp(prefix=PENDING_PREFIX, dir=marks)
     os.close(handle)
-    touched = _touched_paths(payload, root, budget)
-    _mark_worktrees(sessions_dir, record_file, touched)
     try:
-        _list_marked_worktrees(sessions_dir, record_file, touched)
-    finally:
-        Path(pending).unlink()
+        _record_markers(record_file, Path(pending), payload, root, budget)
+    except RuntimeError as error:
+        # Python before 3.13 reports symlink loops as RuntimeError, not OSError.
+        raise HookError("checkpoint could not resolve tool paths") from error
 
 
 def list_for_other_checkout(root, session_hash, budget):

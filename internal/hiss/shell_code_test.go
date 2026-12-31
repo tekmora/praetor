@@ -536,3 +536,16 @@ func TestShellArguments_DataIsMarked(t *testing.T) {
 		}
 	}
 }
+
+// Only a physical blank line terminates a quoted empty delimiter.
+func TestShellArgumentsEmptyDelimiter(t *testing.T) {
+	for _, body := range []string{"", "body\n"} {
+		open := "cat <<''\n" + body
+		if _, ok := ShellArguments(open, 6, 2); ok {
+			t.Errorf("accepted missing empty terminator in %q", open)
+		}
+		if _, ok := ShellArguments(open+"\n", 6, 2); !ok {
+			t.Errorf("lost real empty terminator after %q", open)
+		}
+	}
+}

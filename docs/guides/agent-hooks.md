@@ -1252,7 +1252,11 @@ The parser reads text as data in these forms:
 
 - a here-document whose delimiter is one bare word of letters, digits, `.`, `_` and `-`, the
   same word behind a backslash, or one quoted word without `$`, backquotes, quotes and
-  backslashes, with a closing line that is the same for every shell. Behind a bare delimiter a
+  backslashes. An empty quoted delimiter ends at the first blank line. The interceptor
+  accepts that form only on an initial standalone `cat` declaration. Use named delimiters
+  for other readers, including the GitHub CLI, so that a partially updated interceptor
+  never grants new access to submitted text before the native policy runs. The closing line must
+  be the same for every shell. Behind a bare delimiter a
   line that ends in a backslash is joined with the next one before it is compared, as Bash does,
   and a command behind that closing line is read as a command;
 - `$(...)`, `<(...)` and backquotes, but no here-document inside backquotes;
@@ -1379,6 +1383,10 @@ whole substitution is one operand of:
 - `-m`, also bundled as in `-am` or attached as in `-m"$(...)"`, `--message`, `--body`,
   `--notes` or `--title` of `git` or `gh`, with `$(...)` in double quotes;
 - `-F` of `git` or `gh`, with `<(...)`.
+
+Use regular files with `gh --body-file` and `gh --notes-file`. A process substitution
+for either long option receives the normal shell checks even if the native forge-text
+handler has yet to be installed. The native handler must be able to read the submitted text.
 
 Everywhere else the text is read as commands: a variable, `+=`, `export`, `declare`, `set --`,
 `printf -v`, an array, an argument of another program, `eval`. What a later command does with
@@ -1532,9 +1540,10 @@ Matcher equivalence follows each client's own matcher reading (`HookFile.ExactLi
 | Codex | ASCII letters, digits, `_`, `\|` only: exact names; anything else: unanchored `regex::Regex` (`codex-rs/hooks/src/events/common.rs`, `matches_matcher`, `rust-v0.145.0`) | same tool |
 | Gemini CLI | every matcher: `new RegExp(matcher).test(toolName)`, unanchored (`packages/core/src/hooks/hookPlanner.ts`, `matchesToolName`, `v0.61.0`) | different: `run_shell_command` also selects any tool whose name contains it |
 
-So for Claude Code and Codex an adopter's `Bash` group that runs `block_evasion.py` serves
-the `^Bash$` row, and a `Bash` group without an evaluator takes the engine call instead of a
-second group. NAME must be a nonempty run of ASCII letters, digits and `_`: `Ba.h` and
+For Claude Code and Codex, adoption adds the native engine call to an existing `Bash`
+group when it lacks a full evaluator. It preserves any `block_evasion.py` handler there.
+That interceptor checks shell commands. The native policy also inspects text submitted
+to the forge. Running adoption again keeps one native handler in the same group. NAME must be a nonempty run of ASCII letters, digits and `_`: `Ba.h` and
 `^Ba.h$` stay apart, as do `^$` and the absent matcher
 (`TestPlanHooks_Positive_LiteralAndAnchoredNameAreOneSelection`,
 `TestPlanHooks_Negative_OnlyTheAnchoredLiteralIsEquivalent`,

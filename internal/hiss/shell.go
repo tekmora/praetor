@@ -100,6 +100,9 @@ func scanShellLines(rel string, lines []string, interp shellInterp, rep *ScanRep
 	s.strict.observe(interp.args)
 	var trail shellTrail
 	for idx, line := range lines {
+		if len(s.lex.bodies) != 0 && syntheticShellEOF(line, idx, len(lines)) {
+			break
+		}
 		s.observe(idx+1, line)
 		trail.note(s, idx+1)
 	}

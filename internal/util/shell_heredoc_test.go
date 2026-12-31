@@ -27,6 +27,8 @@ func TestShellHereDocDelimiter_Positive(t *testing.T) {
 		{"EOF)", "EOF", false, 3},
 		{"END_OF_TEXT|sh", "END_OF_TEXT", false, 11},
 		{"'EOF'", "EOF", true, 5},
+		{"''", "", true, 2},
+		{"\"\" >", "", true, 2},
 		{`"EOF" | tee`, "EOF", true, 5},
 		{`\EOF`, "EOF", true, 4},
 		// An escaped file name behind a redirection is a word of its own, also with no blank in front of the sign.
@@ -48,7 +50,7 @@ func TestShellHereDocDelimiter_Positive(t *testing.T) {
 // Negative: a missing, partly quoted, unterminated or expanding word is refused rather than
 // guessed, since a wrong delimiter reads the rest of the file as the body.
 func TestShellHereDocDelimiter_Negative(t *testing.T) {
-	for _, text := range []string{"", " EOF", ";", `E"O"F`, `'EOF`, `'EOF'x`, "$END", "EO`x`", `EO\F`, `''`, "EOF<(x)", "'EOF'>(x)", `\EOF<(x)`, "EOF(x)", "EOF<\\\n(x)", "EOF>\\", "EOF<\\", "EOF>\\\r", "EOF>\\\n(x)", "EOF<\\\r\n(x)"} {
+	for _, text := range []string{"", " EOF", ";", `E"O"F`, `'EOF`, `'EOF'x`, "$END", "EO`x`", `EO\F`, `\`, "EOF<(x)", "'EOF'>(x)", `\EOF<(x)`, "EOF(x)", "EOF<\\\n(x)", "EOF>\\", "EOF<\\", "EOF>\\\r", "EOF>\\\n(x)", "EOF<\\\r\n(x)"} {
 		if got, _, _, err := util.ShellHereDocDelimiter(text); err == nil {
 			t.Errorf("%q: want a refusal, got %q", text, got)
 		}

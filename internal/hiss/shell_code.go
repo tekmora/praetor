@@ -84,6 +84,12 @@ func (r *shellCodeReader) readable() bool {
 	return !r.lex.misread && !r.lex.open()
 }
 
+// syntheticShellEOF identifies the empty slot Split keeps for line numbers after a final
+// newline. Only a physical blank line can close a here-document with an empty delimiter.
+func syntheticShellEOF(line string, index, slots int) bool {
+	return line == "" && index+1 == slots
+}
+
 // read steps through the physical lines once. Each scan advances to the last physical line
 // actually read, which can be before the candidate join ends if a comment terminates it.
 func (r *shellCodeReader) read(emit func(int, string)) {
@@ -91,6 +97,10 @@ func (r *shellCodeReader) read(emit func(int, string)) {
 		start := r.physical
 		if len(r.lex.bodies) > 0 {
 			line := r.lines[start]
+			// Split retains an EOF slot for line numbering. It is not a blank line.
+			if syntheticShellEOF(line.raw, start, len(r.lines)) {
+				break
+			}
 			r.lex.bodyLine(line.raw, line.spliced)
 			r.finishLine()
 		} else {

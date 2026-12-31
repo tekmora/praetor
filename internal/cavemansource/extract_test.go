@@ -1589,3 +1589,88 @@ func TestExtractInputsWithDocumentsByteBoundary(t *testing.T) {
 		t.Fatalf("%d-byte document accepted: %v", contextopt.MaxSourceBytes+1, err)
 	}
 }
+
+// Empty documents emit no message. A following output and genuine blank lines remain visible.
+func TestExtractShellEmptyDelimiter(t *testing.T) {
+	for _, body := range []string{"", "body\n"} {
+		open := "cat <<''\n" + body
+		if _, err := extractShell(discoveredInput{}, open); err == nil {
+			t.Errorf("accepted missing empty terminator in %q", open)
+		}
+	}
+	for _, tc := range []struct{ script, want string }{
+		{"cat <<EOF\nEOF\n", ""},
+		{"cat <<''\n\n", ""},
+		{"cat <<EOF\n\nEOF\n", "\n"},
+		{"cat <<-''\n\tword\n\t\n", "word\n"},
+		{"cat <<-EOF\n\tword\n\tEOF\n", "word\n"},
+		{"cat <<EOF\n\tword\nEOF\n", "\tword\n"},
+	} {
+		root := t.TempDir()
+		writeSourceFile(t, root, "hooks/check.sh", tc.script+"echo 'hello'\n")
+		result, err := ExtractInputs(context.Background(), root, []config.RegisterSourceInput{
+			sourceInput("hooks/check.sh", config.SourceFormatShell, ""),
+		})
+		if err != nil {
+			t.Errorf("%q: %v", tc.script, err)
+			continue
+		}
+		got := result.Sources
+		if tc.want != "" {
+			if len(got) != 2 || got[0].Text != tc.want {
+				t.Errorf("%q: want %q, got %+v", tc.script, tc.want, got)
+				continue
+			}
+			got = got[1:]
+		}
+		if len(got) != 1 || got[0].Text != "hello\n" {
+			t.Errorf("%q: lost following output: %+v", tc.script, got)
+		}
+	}
+}
+
+// A spaced hyphen is part of the word. Compound commands cannot silently drop output.
+func TestExtractShellDeclarationBounds(t *testing.T) {
+	for _, script := range []string{
+		": x" + "\\" + "\n#y" + "\\" + "\ncat <<''\nmessage\n\n",
+		": " + "\\" + "\ncat <<''\nmessage\n\n",
+		"cat << -''\n\n-\n",
+		"cat <<''; echo 'first'\n\necho 'second'\n",
+		"echo 'first'; cat <<''\n\necho 'second'\n",
+		"cat 0<<''\u00a0\nfirst\n\nsecond\n\u00a0\n",
+		"\u00a0cat 0<<''\nfirst\n\n",
+		"cat 0<<''\v\nfirst\n\n",
+		"cat0<<''\n\n",
+		"cat 0 <<''\n\n",
+		"cat 2<<''\n\n",
+		"cat 1>&20<<''\n\n",
+		"cat -- other 0<<''\n\n",
+		"cat <<'' >&2#suffix\n\n",
+		"cat <<'' >&2 ; echo other # diagnostic\n\n",
+		"cat <<'' | printf 'first'\n\n",
+		"cat <<'' <<EOF\n\nhello\nEOF\n",
+	} {
+		if _, err := extractShell(discoveredInput{}, script); err == nil {
+			t.Errorf("accepted unsupported declaration %q", script)
+		}
+	}
+	for _, script := range []string{
+		"# comment " + "\\" + "\ncat <<EOF\n\tword\nEOF\n",
+		": # inline " + "\\" + "\ncat <<''\n\tword\n\n",
+		"cat 0<<'EOF' >&2 # diagnostic\n\tword\nEOF\n",
+		"cat 1>&2 0<<EOF\n\tword\nEOF\n",
+		"cat\t00<<''\n\tword\n\n",
+		"cat - 0<<''\n\tword\n\n",
+		"cat -- <<''\n\tword\n\n",
+		"cat <<EOF >&2 # diagnostic\n\tword\nEOF\n",
+		"cat <<'' 1>&2\t# diagnostic\n\tword\n\n",
+		"cat\t>&2 <<'' # diagnostic\n\tword\n\n",
+		"cat << -END\n\tword\n-END\n",
+		"cat << '' # operator comment\n\tword\n\n",
+	} {
+		got, err := extractShell(discoveredInput{}, script)
+		if err != nil || len(got) != 1 || got[0].Text != "\tword\n" {
+			t.Errorf("%q: got %+v, %v", script, got, err)
+		}
+	}
+}

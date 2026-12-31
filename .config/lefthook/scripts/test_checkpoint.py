@@ -834,6 +834,434 @@ class CheckpointTests(unittest.TestCase):
                 place.mkdir()
         self.assertEqual(common.session_worktrees(record), set())
 
+    def test_retry_failed_observation(self):
+        """Recover only the failed input, preserving live and unrelated observations."""
+        owned, other = self.add_linked_worktree(), self.add_linked_worktree(
+            "checkpoint/retry"
+        )
+        record = self.session_record("retry")
+        for path in (owned, other):
+            with (
+                patched("common", "_touched_paths", side_effect=TimeoutError),
+                self.assertRaises(TimeoutError),
+            ):
+                self.record_tool("retry", path)
+        self.record_tool("retry", self.root)
+        self.assertIsNone(common.session_worktrees(record))
+        self.record_tool("retry", owned)
+        self.assert_recorder_did_not_end("retry")
+        self.record_tool("retry", other)
+        self.assertEqual(
+            common.session_worktrees(record),
+            {str(owned.resolve()), str(other.resolve())},
+        )
+
+    def test_retry_failed_cleanup(self):
+        """One failed unlink must not turn a finished writer into a permanent owner."""
+        tree = self.add_linked_worktree()
+        unlink = Path.unlink
+        for kind in ("marks", "retry", "live"):
+            with self.subTest(kind=kind):
+                session = "retry-cleanup-" + kind
+                failure = "_mark_worktrees" if kind == "marks" else "_touched_paths"
+                with (
+                    patched("common", failure, side_effect=TimeoutError),
+                    self.assertRaises(TimeoutError),
+                ):
+                    self.record_tool(session, tree)
+
+                def fail_once(path, *args, **kwargs):
+                    prefix = common_session.PENDING_PREFIX
+                    if path.name.startswith(prefix):
+                        suffix = path.name[len(prefix):]
+                        key = suffix.partition("-")[0]
+                        if kind == (key if key in ("marks", "retry") else "live"):
+                            raise PermissionError("marker cleanup")
+                    return unlink(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "unlink", fail_once), self.assertRaises(PermissionError):
+                    self.record_tool(session, tree)
+                self.assertIsNone(common.session_worktrees(self.session_record(session)))
+                self.record_tool(session, tree)
+                self.assertEqual(
+                    common.session_worktrees(self.session_record(session)),
+                    {str(tree.resolve())},
+                )
+
+    def test_retry_identity_collection(self):
+        """A transient identity read can be retried only for a proven single path."""
+        tree = self.add_linked_worktree()
+        for error in (TimeoutError, PermissionError):
+            session = error.__name__
+            with (
+                patched("common", "_failed_mark_set", side_effect=error),
+                self.assertRaises(error),
+            ):
+                self.record_tool(session, tree)
+            self.assert_recorder_did_not_end(session)
+            self.record_tool(session, tree)
+            self.assertEqual(
+                common.session_worktrees(self.session_record(session)),
+                {str(tree.resolve())},
+            )
+        payload = {"session_id": "opaque", "tool_input": {"files": [str(tree)]}}
+        with (
+            patched("common", "_failed_mark_set", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assert_recorder_did_not_end("opaque")
+
+    def test_retry_rejects_replaced_tree(self):
+        """A new worktree at the previous path cannot cover the one that moved."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.record_tool("moved", tree)
+        git(self.root, "worktree", "move", str(tree), str(moved))
+        git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+        self.record_tool("moved", tree)
+        self.assert_recorder_did_not_end("moved")
+
+    def test_retry_resolution_runtime_error(self):
+        """Python versions reporting a symlink loop as RuntimeError must still reach Stop."""
+        tree = self.add_linked_worktree()
+        payload = {"session_id": "loop", "tool_input": {"command": f"test -L {tree}/loop"}}
+        with (
+            patched("common", "resolved_relative_to", side_effect=RuntimeError("loop")),
+            self.assertRaises(common.HookError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assert_recorder_did_not_end("loop")
+
+    def test_retry_temporarily_prunable(self):
+        """A missing Git pointer is not proof that the checkout cannot return."""
+        tree = self.add_linked_worktree()
+        other = self.add_linked_worktree("checkpoint/prunable")
+        listing = common.listed_worktrees(self.root, common.HookBudget(5))
+        other_entry = next(item for item in listing if item["path"] == str(other.resolve()))
+        other_entry["prunable"] = True
+        payload = {"session_id": "prunable", "tool_input": {"files": [str(tree), str(other)]}}
+        with (
+            patched("common", "listed_worktrees", return_value=listing),
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises((common.HookError, OSError)),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("prunable", tree)
+        self.assert_recorder_did_not_end("prunable")
+
+    def test_retry_opaque_budget_after_discovery(self):
+        """The in-memory replay key must exist before a later budget check fails."""
+        tree = self.add_linked_worktree()
+        payload = {"session_id": "spent", "tool_input": {"files": [str(tree)]}}
+        budget = common.HookBudget(5)
+        discover = common_session._touched_paths
+
+        def spend_budget(*args):
+            """End the available time just after collecting a complete set."""
+            touched = discover(*args)
+            budget.timeout = mock.Mock(side_effect=TimeoutError)
+            return touched
+
+        with (
+            patched("common", "_touched_paths", side_effect=spend_budget),
+            self.assertRaises(TimeoutError),
+        ):
+            common.record_tool_worktrees(payload, self.root, budget)
+        self.assert_recorder_did_not_end("spent")
+        common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assertEqual(common.session_worktrees(self.session_record("spent")), {str(tree.resolve())})
+
+    def test_retry_unreadable_worktree(self):
+        """A missing resolution must not authorize recovery for a strict subset of the input."""
+        tree = self.add_linked_worktree()
+        other = self.add_linked_worktree("checkpoint/unreadable").resolve()
+        payload = {"session_id": "unreadable", "tool_input": {"files": [str(tree), str(other)]}}
+        resolve = Path.resolve
+
+        def transient(path, *args, **kwargs):
+            """Fail strict worktree discovery while keeping Git and non-strict probes intact."""
+            if kwargs.get("strict") and path == other:
+                raise PermissionError("transient worktree error")
+            return resolve(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "resolve", transient),
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("unreadable", tree)
+        self.assert_recorder_did_not_end("unreadable")
+
+    def test_retry_incomplete_discovery(self):
+        """One overlooked worktree must prevent a later partial observation from succeeding."""
+        tree = self.add_linked_worktree()
+        other = self.add_linked_worktree("checkpoint/overlooked")
+        inputs = [str(tree)] * (common.MAX_EXTRACT_NODES - 2)
+        payload = {"session_id": "overflow", "tool_input": {"files": [str(other), *inputs]}}
+        self.assertEqual(common_session._extract_strings({"files": inputs}), inputs)
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises((common.HookError, OSError)),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("overflow", tree)
+        self.assert_recorder_did_not_end("overflow")
+        with self.assertRaisesRegex(common.HookError, "node limit"):
+            common_session._extract_strings(payload["tool_input"])
+
+    def test_retry_replacement_at_publication(self):
+        """A moved checkout must remain visible after the last identity sample."""
+        self.check_retry_handoff("publication")
+
+    def test_retry_evidence_failure_keeps_ownership_unknown(self):
+        """A missing proof cannot retire the original pending observation."""
+        tree = self.add_linked_worktree()
+        record = self.session_record("proof")
+        with (
+            patched("common", "_touched_paths", side_effect=TimeoutError),
+            self.assertRaises(TimeoutError),
+        ):
+            self.record_tool("proof", tree)
+        original = next(record.with_suffix(".d").glob("pending-retry-*"))
+        write = common_session._write_session_json
+
+        def refuse_proof(folder, target, value):
+            """Allow the path marker and fail only the identity receipt."""
+            if target.name.startswith("bound-"):
+                raise PermissionError("identity receipt")
+            return write(folder, target, value)
+
+        with (
+            patched("common", "_write_session_json", side_effect=refuse_proof),
+            self.assertRaisesRegex(PermissionError, "identity receipt"),
+        ):
+            self.record_tool("proof", tree)
+        self.assertTrue(original.exists())
+        self.assertIsNone(common.session_worktrees(record))
+        self.record_tool("proof", tree)
+        self.assertEqual(common.session_worktrees(record), {str(tree.resolve())})
+        proof = next(record.with_suffix(".d").glob("bound-*"))
+        proof.write_text(json.dumps(str(tree.resolve())))
+        self.assertIsNone(common.session_worktrees(record))
+
+    def test_retry_replacement_before_consumption(self):
+        """An old path in the compatibility list does not prove a retry is still valid."""
+        self.check_retry_handoff("consumption")
+
+    def check_retry_handoff(self, stage):
+        """Swap the tree either while publishing or after publication, before the next stop."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        (tree / "unfinished").write_text("dirty")
+        with (
+            patched("common", "_mark_worktrees", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.record_tool(stage, tree)
+
+        def transfer():
+            git(self.root, "worktree", "move", str(tree), str(moved))
+            git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+
+        publish = common_session._list_marked_worktrees
+
+        def publish_after_transfer(*args):
+            transfer()
+            publish(*args)
+
+        record = self.session_record(stage)
+        if stage == "publication":
+            with patched("common", "_list_marked_worktrees", side_effect=publish_after_transfer):
+                self.record_tool(stage, tree)
+        else:
+            self.record_tool(stage, tree)
+            self.assertEqual(common.session_worktrees(record), {str(tree.resolve())})
+            transfer()
+        self.assertTrue((moved / "unfinished").is_file())
+        self.assertIsNone(common.session_worktrees(record))
+        self.assertFalse(common.list_for_other_checkout(
+            self.root, common.session_hash_for(stage), common.HookBudget(5)
+        ))
+        self.record_tool(stage, tree)
+        self.assertIsNone(common.session_worktrees(record))
+
+    def test_retry_replacement_during_matching(self):
+        """A newly installed tree must not supply the identity of the path just matched."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        match = common_session._is_worktree_touched
+
+        def match_and_replace(*args):
+            """Replace the worktree before returning a successful match."""
+            found = match(*args)
+            if found:
+                git(self.root, "worktree", "move", str(tree), str(moved))
+                git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+            return found
+
+        with (
+            patched("common", "_is_worktree_touched", side_effect=match_and_replace),
+            self.assertRaisesRegex(OSError, "worktree identity changed while matching paths"),
+        ):
+            self.record_tool("matching", tree)
+        self.record_tool("matching", tree)
+        self.assert_recorder_did_not_end("matching")
+
+    def test_retry_replacement_after_discovery(self):
+        """A changed path between discovery and the first mark keeps the old observation."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        discover = common_session._touched_paths
+
+        def discover_and_replace(*args):
+            """Move the listed tree before the recorder can start marking it."""
+            touched = discover(*args)
+            git(self.root, "worktree", "move", str(tree), str(moved))
+            git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+            return touched
+
+        with (
+            patched("common", "_touched_paths", side_effect=discover_and_replace),
+            self.assertRaisesRegex(OSError, "worktree identity changed while recording markers"),
+        ):
+            self.record_tool("after", tree)
+        self.record_tool("after", tree)
+        self.assert_recorder_did_not_end("after")
+
+    def test_retry_replacement_during_marking(self):
+        """A replacement after discovery cannot acknowledge a failed mark for the old tree."""
+        tree = self.add_linked_worktree()
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        mark = common_session._mark_worktrees
+
+        def replace_and_mark(*args):
+            git(self.root, "worktree", "move", str(tree), str(moved))
+            git(self.root, "worktree", "add", "--detach", str(tree), "HEAD")
+            return mark(*args)
+
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.record_tool("during", tree)
+        with (
+            patched("common", "_mark_worktrees", side_effect=replace_and_mark),
+            self.assertRaisesRegex(OSError, "worktree identity changed"),
+        ):
+            self.record_tool("during", tree)
+        self.assert_recorder_did_not_end("during")
+        self.record_tool("during", tree)
+        self.assert_recorder_did_not_end("during")
+
+    def test_retry_refuses_prefix_only_worktree(self):
+        """A sibling's name must not establish ownership through a prefix match."""
+        tree = self.add_linked_worktree()
+        sibling = tree.with_name(tree.name + " notes")
+        sibling.mkdir()
+        self.external_paths.append(sibling)
+        with (
+            patched("common", "_touched_paths", side_effect=TimeoutError),
+            self.assertRaises(TimeoutError),
+        ):
+            self.record_tool("sibling", sibling)
+        self.record_tool("sibling", sibling)
+        self.assert_recorder_did_not_end("sibling")
+
+    def test_retry_does_not_finish_live_observation(self):
+        """The same input can run concurrently in two recorders."""
+        record, listing = self.session_record("same"), common_session._touched_paths
+        seen = []
+
+        def overlap(payload, root, budget):
+            if not seen:
+                seen.append("started")
+                self.record_tool("same", self.root)
+                seen.append(common.session_worktrees(record))
+            return listing(payload, root, budget)
+
+        with patched("common", "_touched_paths", side_effect=overlap):
+            self.record_tool("same", self.root)
+        self.assertEqual(seen, ["started", None])
+        self.assertEqual(common.session_worktrees(record), set())
+
+    def test_retry_covers_only_the_failed_mark_set(self):
+        """A failure after discovery must preserve every path, even for an opaque tool."""
+        owned, other = self.add_linked_worktree(), self.add_linked_worktree(
+            "checkpoint/retry"
+        )
+        payload = {
+            "session_id": "retry-marks",
+            "tool_input": {"files": [str(owned), str(other)]},
+        }
+        record = self.session_record("retry-marks")
+        with (
+            patched("common", "_mark_worktrees", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.record_tool("retry-marks", owned)
+        self.assert_recorder_did_not_end("retry-marks")
+        common.record_tool_worktrees(payload, self.root, common.HookBudget(5))
+        self.assertEqual(
+            common.session_worktrees(record),
+            {str(owned.resolve()), str(other.resolve())},
+        )
+
+    def test_retry_rejects_replaced_owner_of_hardlink(self):
+        """A hard link in a replacement worktree keeps the file identity but changes ownership."""
+        tree = self.add_linked_worktree()
+        replacement = self.add_linked_worktree("checkpoint/replacement")
+        moved = tree.with_name(tree.name + "-moved")
+        self.external_paths.append(moved)
+        target = tree / "shared"
+        target.write_text("shared content")
+        try:
+            (replacement / target.name).hardlink_to(target)
+        except OSError as error:
+            self.skipTest(str(error))
+        with (
+            patched("common", "_touched_paths", side_effect=common.HookError),
+            self.assertRaises(common.HookError),
+        ):
+            self.record_tool("hardlink", target)
+        git(self.root, "worktree", "move", str(tree), str(moved))
+        git(self.root, "worktree", "move", str(replacement), str(tree))
+        self.assertTrue(target.samefile(moved / target.name))
+        self.record_tool("hardlink", target)
+        self.assert_recorder_did_not_end("hardlink")
+
+    def test_retry_refuses_retargeted_path(self):
+        """The same path string can point to another worktree after a failure."""
+        owned, other = self.add_linked_worktree(), self.add_linked_worktree(
+            "checkpoint/retry"
+        )
+        link = self.root / "current"
+        try:
+            link.symlink_to(owned, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(str(error))
+        with (
+            patched("common", "_touched_paths", side_effect=common.HookError),
+            self.assertRaises(common.HookError),
+        ):
+            self.record_tool("retry-link", link)
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)
+        self.record_tool("retry-link", link)
+        self.assert_recorder_did_not_end("retry-link")
+
     def test_interrupted_tool_leaves_unread_marker(self):
         """An interrupted recording cannot masquerade as an untouched session."""
         payload = {"session_id": "interrupted", "tool_input": {"path": str(self.root)}}

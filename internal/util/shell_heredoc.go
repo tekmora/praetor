@@ -43,7 +43,7 @@ func ShellHereDocDelimiter(text string) (delimiter string, quoted bool, width in
 		width = unquotedWordWidth(text)
 		delimiter = text[:width]
 	}
-	if delimiter == "" || strings.ContainsAny(delimiter, "$`'\"\\") || delimiterGoesOn(text[width:]) {
+	if delimiter == "" && width != 2 || strings.ContainsAny(delimiter, "$`'\"\\") || delimiterGoesOn(text[width:]) {
 		return "", false, 0, errors.New("unsupported heredoc delimiter")
 	}
 	return delimiter, quoted, width, nil

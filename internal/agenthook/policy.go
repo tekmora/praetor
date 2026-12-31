@@ -320,6 +320,7 @@ const shellNestingLimit, shellHereLineLimit = 16, 256
 var (
 	shellStatePattern        = regexp.MustCompile(ReadOnlyVeto[strings.Index(ReadOnlyVeto, "(?i:"):])
 	shellBoundaryVetoPattern = regexp.MustCompile(`--%|%[;&|]`)
+	shellEmptyHerePattern    = regexp.MustCompile(`<<-?[ \t]*(?:''|"")`)
 	shellHereOpenerPattern   = regexp.MustCompile(`^<<(-?)[ \t]*`)
 	// The forms below are the ones the span reader knows beside $(: a parameter with a plain operand, plain arithmetic, and a dollar
 	// sign alone. At another expansion or arithmetic the rule judges the text as it stands as well (shellSpans.raw).
@@ -549,7 +550,7 @@ func (s *shellSpans) documentStep() bool {
 
 // scanCommandSpans masks data operands and refuses unknown commit/am argument lists.
 func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
-	if !shellCommitPattern.MatchString(joinLineContinuations(command)) {
+	if !shellCommitPattern.MatchString(joinLineContinuations(command)) && !shellEmptyHerePattern.MatchString(command) {
 		return []shellSpan{{command, readOnlyVetoPattern.MatchString(command)}}, nil, nil
 	}
 	s := newShellSpans(command)
@@ -1115,13 +1116,19 @@ func (s *shellSpans) redirection() bool {
 	return true
 }
 
+// standaloneCat restricts new empty delimiters to a literal local cat declaration.
+// A partially refreshed interceptor cannot inspect forge submissions.
+func (s *shellSpans) standaloneCat(tail string) bool {
+	return strings.Trim(s.command[:s.position], " \t") == "cat" && strings.Trim(tail, " \t") == ""
+}
+
 // hereDocument queues a document and refuses a delimiter that is not one known word. The word is read as the lexer of the admission check
 // reads it (util.ShellHereDocDelimiter); a bare one holds shellHereWordChars alone.
 func (s *shellSpans) hereDocument(rest string) bool {
 	opener := shellHereOpenerPattern.FindStringSubmatch(rest)
 	line, _, _ := strings.Cut(rest[len(opener[0]):], "\n")
 	delimiter, quoted, width, err := util.ShellHereDocDelimiter(line)
-	if err != nil ||
+	if err != nil || delimiter == "" && !s.standaloneCat(line[width:]) ||
 		line[0] != '\'' && line[0] != '"' && strings.Trim(delimiter, shellHereWordChars) != "" {
 		s.err = fmt.Errorf("invalid shell command: unsupported here-document delimiter")
 		return false

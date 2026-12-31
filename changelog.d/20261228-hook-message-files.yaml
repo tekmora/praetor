@@ -1,0 +1,2 @@
+type: fixed
+title: 'Recognize quoted empty here-document delimiters and recover failed worktree observations on a matching retry.'

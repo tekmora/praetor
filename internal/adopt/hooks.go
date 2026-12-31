@@ -615,6 +615,9 @@ UNKNOWN_ARGUMENTS = (
 WAY_OUT = "; message naming such flag goes through file: git commit -F FILE, gh --body-file FILE"
 
 
+EMPTY_HERE = re.compile(r"<<-?[ \t]*(?:''|\"\")")
+
+
 def command_segments(command, short_pattern):
     """Scan executable message bodies iteratively, with no recursive parser calls."""
     queue, parts, seen = [(command, SHELL, 0)], [], set()
@@ -679,7 +682,7 @@ def scan_shell_input(source, short_pattern):
 
 def scan_command_spans(command, short_pattern):
     """Mask data operands while collecting executable message substitutions."""
-    if not commit_command(command, short_pattern):
+    if not commit_command(command, short_pattern) and not EMPTY_HERE.search(command):
         return [(command, bool(re.search(READ_ONLY_VETO, command)))], []
     spans = CommandSpans(command, short_pattern)
     for _ in range(len(command)):
@@ -1272,7 +1275,7 @@ class CommandSpans:
     # The whole delimiter word: bare, escaped at its start, or quoted as one. An opening parenthesis
     # or a process substitution behind it still belongs to the word.
     here_word = re.compile(
-        r"(\\?[-A-Za-z0-9_.]+|'[^\n$\x60'\"\\]+'|\"[^\n$\x60'\"\\]+\")"
+        r"(\\?[-A-Za-z0-9_.]+|'[^\n$\x60'\"\\]*'|\"[^\n$\x60'\"\\]*\")"
         r"(?=[ \t\n;&|)]|[<>](?!\(|\\\r?(?:\n|\Z))|$)"
     )
     # A substitution, a parameter with a plain operand, plain arithmetic, or a sign alone.
@@ -1725,16 +1728,16 @@ class CommandSpans:
                 "invalid shell command: pending here-document bound exceeded: 16"
             )
         delimiter = word[1].strip("\"'\\")
-        self.documents.append(
-            (
-                delimiter,
-                opener[1] == "-",
-                len(self.parts),
-                len(self.stack),
-                delimiter == word[1],
-                self.position,
-            )
-        )
+        # An interceptor can be refreshed before native forge inspection runs.
+        if not delimiter:
+            head = self.command[: self.position].strip(" \t")
+            end = word.end()
+            tail = self.command[end:].partition("\n")[0].strip(" \t")
+            if head != "cat" or tail:
+                raise ValueError("use a named here-document delimiter")
+        levels = len(self.parts), len(self.stack)
+        flags = delimiter == word[1], self.position
+        self.documents.append((delimiter, opener[1] == "-", *levels, *flags))
         self.position = word.end()
         return True
 
@@ -2182,6 +2185,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
+	"edf6f240f867488109b20f9322624ed26e617684bcb5cd5cf1e37599b843d3ac": "quoted blank delimiters",
 	"be2d36c9749f175e61c335a872397d86b42d7e63dc855f6155bd113c19ed2bf3": "bounded adjacent word pairs for adopter Ruff B905",
 	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
 	"6c6f93592ceb1781566f9862c45fc645c59bf8d232074797c1f27ffd3d67691c": "refuse commit/am argument lists with runtime splitting",

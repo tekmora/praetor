@@ -143,6 +143,13 @@ The report shows up to 20 unfinished records, with a count of the remainder.
 See `test_827_worktrees_and_named_overflow` and `test_slow_workers_keep_findings_and_stability`
 in `.config/lefthook/scripts/test_checkpoint.py`.
 
+A retry can finish an interrupted observation only after it marks the affected
+worktrees. For a failed lookup of a single absolute path, the same resolved file must
+belong to a marked worktree. A common path prefix is insufficient. A live recorder
+keeps its own pending marker until its write finishes. After discovery, a retry
+must match each directory by path, device and inode. Reusing the path for another
+worktree leaves the observation unresolved.
+
 For the ledger naming rules, see the
 [checkpoint cadence guide](checkpoint-cadence.md).
 

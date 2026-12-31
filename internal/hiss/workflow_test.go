@@ -366,3 +366,14 @@ func TestRunBlockKey(t *testing.T) {
 		}
 	}
 }
+
+// A keep-chomping block needs a physical blank line to end an empty here-document.
+func TestWorkflowScanner_EmptyDelimiter(t *testing.T) {
+	const open = "jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |+\n          cat <<''\n          body\n"
+	for input, want := range map[string]int{open: 1, open + "\n": 0} {
+		rep := scanWorkflows(t, map[string]string{"empty.yml": input})
+		if rep.Coverage.FilesRead != 1 || rep.Coverage.UnscannedRunBlocks["bash"] != want {
+			t.Errorf("workflow %q: want %d unscanned, got %+v", input, want, rep.Coverage)
+		}
+	}
+}

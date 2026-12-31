@@ -3,9 +3,11 @@ package cavemansource
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/hiss"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -15,10 +17,15 @@ type shellWord struct {
 }
 
 func extractShell(item discoveredInput, text string) ([]Source, error) {
-	lines := strings.Split(normalizeNewlines(text), "\n")
+	text = normalizeNewlines(text)
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	var code []string
+	if strings.Contains(text, "\\\n") {
+		code, _ = hiss.ShellCode(text, len(lines)+1)
+	}
 	sources := []Source{}
 	for index := 0; index < len(lines); index++ {
-		source, end, err := extractShellLine(item, lines, index)
+		source, end, err := extractShellLine(item, lines, code, index)
 		if err != nil {
 			return nil, err
 		}
@@ -31,15 +38,32 @@ func extractShell(item discoveredInput, text string) ([]Source, error) {
 	return sources, nil
 }
 
-func extractShellLine(item discoveredInput, lines []string, index int) (*Source, int, error) {
-	line := strings.TrimSpace(lines[index])
+// continuedDeclaration asks the shared lexer whether this line has its own command.
+// A backslash inside a comment never joins the following line. Fail closed if the
+// lexer could not read a potential splice.
+func continuedDeclaration(lines, code []string, index int) bool {
+	if index == 0 || !util.EndsWithUnescapedBackslash(lines[index-1]) {
+		return false
+	}
+	return index >= len(code) || strings.TrimSpace(code[index]) == ""
+}
+
+func extractShellLine(item discoveredInput, lines, code []string, index int) (*Source, int, error) {
+	line := strings.Trim(lines[index], " \t")
 	if line == "" || strings.HasPrefix(line, "#") {
 		return nil, index, nil
 	}
 	if marker := shellOperatorIndex(line, "<<"); marker >= 0 {
+		if continuedDeclaration(lines, code, index) {
+			return nil, index, fmt.Errorf("caveman source %s line %d: continued heredoc command is unsupported", item.path, index+1)
+		}
 		value, end, err := extractHereDoc(lines, index, line, marker)
 		if err != nil {
 			return nil, 0, fmt.Errorf("caveman source %s line %d: heredoc output unverified: %w", item.path, index+1, err)
+		}
+		// A zero-byte body emits no message. Preserve the source line of the next one.
+		if value == "" {
+			return nil, end, nil
 		}
 		source := sourceFrom(item, value, fmt.Sprintf("heredoc:%d", index+1), index+2)
 		return &source, end, nil
@@ -380,13 +404,29 @@ func finishQuotedShellWord(value string, end int, decoded string) (shellWord, in
 	return shellWord{value: decoded, quoted: true}, end + 1, nil
 }
 
+// Match only a literal cat reading standard input. A descriptor must start
+// a word and touch its redirect operator: "cat 0 <<" also reads a file named 0.
+// An output redirect may appear on either side of the here-document.
+var (
+	catInput  = regexp.MustCompile(`^cat(?:[ \t]+--)?(?:[ \t]+-)?(?:(?:[ \t]+0*1|[ \t]*)>&[ \t]*2)?(?:[ \t]+0+|[ \t]*)$`)
+	catSuffix = regexp.MustCompile(`^(?:[ \t]*(?:0*1)?>&[ \t]*2)?(?:[ \t]+#.*|[ \t]*)$`)
+)
+
+// plainHereDoc rejects additional inputs, pipelines and compound declarations.
+func plainHereDoc(before, after string) bool {
+	return catInput.MatchString(before) && catSuffix.MatchString(after)
+}
+
+// extractHereDoc reads one supported declaration through its physical closing line.
 func extractHereDoc(lines []string, start int, declaration string, marker int) (string, int, error) {
-	token := strings.TrimSpace(declaration[marker+2:])
-	stripTabs := strings.HasPrefix(token, "-")
-	token = strings.TrimSpace(strings.TrimPrefix(token, "-"))
-	delimiter, quoted, _, err := util.ShellHereDocDelimiter(token)
+	word, stripTabs := strings.CutPrefix(declaration[marker+2:], "-")
+	token := strings.TrimLeft(word, " \t")
+	delimiter, quoted, width, err := util.ShellHereDocDelimiter(token)
 	if err != nil {
 		return "", start, err
+	}
+	if !plainHereDoc(declaration[:marker], token[width:]) {
+		return "", start, errors.New("unsupported heredoc command or additional output")
 	}
 	body := []string{}
 	for index := start + 1; index < len(lines); index++ {
@@ -396,13 +436,16 @@ func extractHereDoc(lines []string, start int, declaration string, marker int) (
 			compare = strings.TrimLeft(compare, "\t")
 		}
 		if compare == delimiter {
-			text := strings.Join(body, "\n") + "\n"
+			text := strings.Join(body, "\n")
+			if len(body) != 0 {
+				text += "\n"
+			}
 			if !quoted && strings.ContainsAny(text, "$`\\") {
 				return "", start, errors.New("interpolated heredoc is unsupported")
 			}
 			return text, index, nil
 		}
-		body = append(body, line)
+		body = append(body, compare)
 	}
 	return "", start, errors.New("unterminated heredoc")
 }

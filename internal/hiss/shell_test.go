@@ -118,7 +118,12 @@ func TestShellScanner_TestExpressionsAreNotPipes(t *testing.T) {
 // closes, are declined and reported as unscanned shell; an extensionless file without a shell
 // interpreter line is not shell at all.
 func TestShellScanner_DeclinedFilesAreUnscanned(t *testing.T) {
+	const open = "#!/bin/sh\nset -eu\ncat <<''\nbody\n"
+	if rep := scanFixtureFile(t, "empty.sh", open+"\n"); rep.Coverage.FilesRead != 1 || len(rep.Unread) != 0 {
+		t.Errorf("declined a real empty terminator: %+v", rep)
+	}
 	for name, body := range map[string]string{
+		"empty.sh":   open,
 		"prompt.sh":  "#!/bin/zsh\neval \"$1\"\n",
 		"broken.sh":  "#!/bin/sh\nset -eu\necho \"unterminated\neval \"$1\"\n",
 		"heredoc.sh": "#!/bin/sh\nset -eu\ncat <<EOF\nnever closed\n",
