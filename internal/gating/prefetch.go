@@ -53,40 +53,66 @@ func PrefetchDependencies(ctx context.Context, repoDir string) (*PrefetchReport,
 // stage runs the go commands through the same seam as every other stage and a test can prove
 // which of them ran.
 //
-// A first attempt that ends in a transient kill (its deadline, SIGKILL or SIGTERM) runs once
-// more under a fresh DefaultPrefetchTimeout window; the report's Message names the retry. A
-// second failure, or any other failure, is returned as the module's error.
+// A first attempt that ends in a transient kill runs once more (retryPrefetch); the report's Message names the retry.
 func prefetchDependencies(ctx context.Context, repoDir string, run commandRunner) (*PrefetchReport, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("prefetch: context cannot be nil")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("prefetch cancelled: %w", err)
-	}
-
 	start := time.Now()
-	firstErr := prefetchModuleOnce(ctx, repoDir, run)
+	note, err := retryPrefetch(ctx, func() error { return prefetchModuleOnce(ctx, repoDir, run) })
+	if err != nil {
+		return nil, err
+	}
+	report := &PrefetchReport{VerifiedDependencies: true, Duration: time.Since(start)}
+	if note != "" {
+		report.Message = "passed" + note
+	}
+	return report, nil
+}
+
+// retryPrefetch runs attempt, the dependency download of one language, and runs it once more when the first run ended in a transient kill: its
+// bound, SIGKILL or SIGTERM. attempt opens a bound of its own each time. A slow host fails a download that way without a fault of the
+// repository. The note says after a retry what ended the first run, and is empty without one. A second failure is returned with the first,
+// any other failure at once, and nothing runs again after the caller's context ended.
+func retryPrefetch(ctx context.Context, attempt func() error) (note string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("prefetch cancelled: %w", err)
+	}
+	firstErr := attempt()
 	if firstErr == nil {
-		return &PrefetchReport{
-			VerifiedDependencies: true,
-			Duration:             time.Since(start),
-		}, nil
+		return "", nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("prefetch cancelled: %w (%w)", firstErr, err)
+		return "", fmt.Errorf("prefetch cancelled: %w (%w)", firstErr, err)
 	}
 	reason, ok := transientPrefetchReason(firstErr)
 	if !ok {
-		return nil, firstErr
+		return "", firstErr
 	}
-	if secondErr := prefetchModuleOnce(ctx, repoDir, run); secondErr != nil {
-		return nil, fmt.Errorf("%w (second attempt after retry; first attempt: %w)", secondErr, firstErr)
+	if secondErr := attempt(); secondErr != nil {
+		return "", fmt.Errorf("%w (second attempt after retry; first attempt: %w)", secondErr, firstErr)
 	}
-	return &PrefetchReport{
-		VerifiedDependencies: true,
-		Duration:             time.Since(start),
-		Message:              fmt.Sprintf("passed after retry (first attempt: %s)", reason),
-	}, nil
+	return fmt.Sprintf(" after retry (first attempt: %s)", reason), nil
+}
+
+// boundCutError marks the error of a command that its own bound ended. The error of the command does not always say so: a killed process
+// exits with a plain status 1 on Windows.
+type boundCutError struct{ error }
+
+// Unwrap returns the marked error.
+func (e boundCutError) Unwrap() error { return e.error }
+
+// markBoundCut marks err when the bound of cmdCtx ended the command while its caller's ctx was still live.
+func markBoundCut(ctx, cmdCtx context.Context, err error) error {
+	if boundRanOut(ctx, cmdCtx) {
+		return boundCutError{err}
+	}
+	return err
+}
+
+// boundRanOut reports whether cmdCtx ended by its own bound, its caller's ctx being live.
+func boundRanOut(ctx, cmdCtx context.Context) bool {
+	return cmdCtx.Err() != nil && ctx.Err() == nil
 }
 
 // prefetchModuleOnce runs go mod verify and go mod download for repoDir under
@@ -96,10 +122,10 @@ func prefetchModuleOnce(ctx context.Context, repoDir string, run commandRunner) 
 	defer cancel()
 
 	if out, err := run(pCtx, repoDir, "go", "mod", "verify"); err != nil {
-		return fmt.Errorf("dependency verification failed: %s (%w)", out, err)
+		return markBoundCut(ctx, pCtx, fmt.Errorf("dependency verification failed: %s (%w)", out, err))
 	}
 	if out, err := run(pCtx, repoDir, "go", "mod", "download"); err != nil {
-		return fmt.Errorf("dependency download failed: %s (%w)", out, err)
+		return markBoundCut(ctx, pCtx, fmt.Errorf("dependency download failed: %s (%w)", out, err))
 	}
 	return nil
 }
@@ -118,11 +144,18 @@ func isTransientPrefetchError(err error) bool {
 	return ok
 }
 
-// transientPrefetchReason inspects err for a deadline exceeded or kill signal,
-// returning the matched reason string and whether the failure was transient.
+// transientPrefetchReason inspects err for a fired bound, a deadline exceeded or a kill signal,
+// returning the matched reason string and whether the failure was transient. A worktree that
+// could not be removed is never transient: a passing second run would hide it.
 func transientPrefetchReason(err error) (string, bool) {
 	if err == nil {
 		return "", false
+	}
+	if _, left := errors.AsType[worktreeLeftError](err); left {
+		return "", false
+	}
+	if _, cut := errors.AsType[boundCutError](err); cut {
+		return fmt.Sprintf("its %s bound ran out", DefaultPrefetchTimeout), true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded.Error(), true

@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Run the Cargo and Node downloads of the prefetch stage once more after a transient kill, as the Go downloads already were, so a slow host no longer fails the gate at the first 60-second bound; the deadline of a run grows by one minute for a `Cargo.lock` and for a Node lockfile"

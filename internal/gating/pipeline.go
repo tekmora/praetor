@@ -920,11 +920,17 @@ func inStageWorktree(ctx context.Context, cfg *stageConfig, bound time.Duration,
 	}
 	defer func() {
 		if cleanErr := removeWorktree(ctx, wtMgr, taskID); cleanErr != nil {
-			err = errors.Join(err, cleanErr)
+			err = errors.Join(err, worktreeLeftError{cleanErr})
 		}
 	}()
 	return suite(tCtx, wt.Path)
 }
+
+// worktreeLeftError marks the error of a stage worktree that could not be removed, whole or in part.
+type worktreeLeftError struct{ error }
+
+// Unwrap returns the marked error.
+func (e worktreeLeftError) Unwrap() error { return e.error }
 
 // createStageWorktree creates the isolated test worktree under the stage context.
 //
@@ -938,10 +944,16 @@ func createStageWorktree(tCtx context.Context, wtMgr *worktree.Manager, taskID s
 	if err == nil {
 		return wt, nil
 	}
+	createErr := fmt.Errorf("isolated test worktree could not be created in %s: %w", repoDir, err)
 	if cutErr := cutError(tCtx, "creating the isolated test worktree", bound, origin, repoDir, err.Error()); cutErr != nil {
-		return nil, cutErr
+		createErr = cutErr
 	}
-	return nil, fmt.Errorf("isolated test worktree could not be created in %s: %w", repoDir, err)
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(tCtx), CleanupTimeout)
+	defer cancel()
+	if leftErr := wtMgr.DiscardPartial(cleanCtx, taskID); leftErr != nil {
+		return nil, errors.Join(createErr, worktreeLeftError{leftErr})
+	}
+	return nil, createErr
 }
 
 // stageBoundError reports the test stage cut off by its own deadline while doing what, in dir.
