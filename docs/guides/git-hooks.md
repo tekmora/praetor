@@ -910,7 +910,8 @@ pre-commit:
   judges with: `jobs` is a list of mappings, `commands` a mapping, `fail_on_changes` one of its
   eight values. A key without a value, a text in the `jobs` list beside a job, a text for `skip` or
   `only`, and one plain value in the place of another, such as a number as a tag, are forms that
-  lefthook reads as they stand, so they alone cost no hook its verified state. What a `skip` or
+  lefthook reads as they stand, so they alone cost no hook its verified state, a job left with
+  nothing to run apart. What a `skip` or
   `only` says still counts on the job, group or hook of a governance command: a condition such as
   `skip: merge` warns (`limits` in `internal/lefthookconfig/active.go`), `skip: true` and
   `only: false` switch the command off, and a key without a value changes nothing. A `timeout`
@@ -923,7 +924,7 @@ A command is missing where no `pre-commit` job names it, and only where all of t
 
 - every file is read, no file but the main one says anything under `pre-commit`, a main file in
   JSONC or TOML says nothing there either, and no file holds `remotes`, `rc`, `lefthook`, a `hooks`
-  mapping, which lefthook applies to its hooks once more, or a setting that lefthook's schema does
+  mapping, from which lefthook fills its own settings as well, or a setting that lefthook's schema does
   not know. Every other setting of lefthook 2.2.2, such as
   `$schema`, `output` or `source_dir`, and `skip_output` of lefthook 1, leaves jobs as they are;
 - every `pre-commit` job that may start is one command of `gofmt`, `goimports`, `golangci-lint`,
@@ -931,7 +932,8 @@ A command is missing where no `pre-commit` job names it, and only where all of t
   `black`, `mypy`, `pytest`, `cargo clippy`, `fmt` or `test`, `shellcheck`, `shfmt`, `yamllint`,
   `actionlint`, `markdownlint`, `codespell`, `gitleaks` or `typos` (`engineFreeTools`). The line
   holds no shell operator or variable, no option that hands the tool a program to start (`-exec`,
-  `-toolexec`, `-vettool`, `-shellcheck`, `-pyflakes`, `--config` of `cargo`), and names no
+  `-toolexec`, `-vettool`, `-extld`, `-shellcheck`, `-pyflakes`, `--python-executable`, `--config` of
+  `cargo`), and names no
   `templates` entry; lefthook's file placeholders and a closing `&& git add` are allowed;
 - nothing else in the hook runs: no group, script, `setup`, `files`, `root`, `env`, `args` or
   condition command, and no key or shape the audit does not read.
@@ -995,15 +997,19 @@ A configuration whose `pre-push` starts `pushed-checks.sh` with `runner: sh` and
 does, is verified when that script, `python.sh`, `hooks.py` and the modules it imports
 (`checks.py`, `common.py`, `common_gitenv.py`, `common_process.py`, `common_session.py`,
 `common_tools.py`, `privacy.py`, `toolchain.py`) hold the text of the running release, with LF or
-CRLF line endings, and no other file sets `pre-push`. The script starts the command guard first, so
-`.config/agent/hooks/block_evasion.py` has to be there, and `shell_words.py` beside it with the text
-of a Praetor release: without them every push ends there. Otherwise it is unverified and the line names
-the file, or what filters, conditions or hides the job. A `pre-push/pushed-checks.sh` of your own in
-another folder that lefthook reads (`source_dir`, `source_dir_local`, `.lefthook`, `.lefthook-local`,
-`.config/lefthook-local`) runs beside the canonical one. A folder of that name in one of these places
-leaves the policy unverified, because lefthook does not run the script then. The canonical policy is
-not the same gate as a `pre-commit` job: it runs at pre-push and follows the diff. `audit` runs when the push touches
-Go packages or governance files of a repository with `.standards.yaml`, and never for a
+CRLF line endings, no other file sets `pre-push`, and the command guard is in place. Otherwise it is
+unverified and the line names the file, or what filters, conditions or hides the job.
+
+The script starts the command guard first, `.config/agent/hooks/block_evasion.py`. Without that file
+every push ends there, and so it does without `shell_words.py` beside a guard that names this part. A
+part with a text that no Praetor release wrote may stop the push, and the audit does not judge what a
+guard of your own decides.
+
+A `pre-push/pushed-checks.sh` of your own in another folder that lefthook reads (`source_dir`,
+`source_dir_local`, `.lefthook`, `.lefthook-local`, `.config/lefthook-local`) runs beside the canonical
+one. A folder of that name in one of these places leaves the policy unverified, because lefthook does
+not run the script then. The canonical policy is not the same gate as a `pre-commit` job: it runs at
+pre-push and follows the diff. `audit` runs when the push touches Go packages or governance files of a repository with `.standards.yaml`, and never for a
 `checkpoint/` branch. `compile-context --verify` runs when the push touches agent context.
 
 An adopter whose vendored copy is older gets a warning that names the scripts that differ.

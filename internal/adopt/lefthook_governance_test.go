@@ -195,17 +195,17 @@ func TestAuditLefthook_Boundary_MoreThanTheCall(t *testing.T) {
 // cannot be read.
 func TestAuditLefthook_Boundary_HiddenConfiguration(t *testing.T) {
 	for reason, files := range map[string]map[string]string{
-		"remote configuration (remotes:) is not read": {lefthookFile: "remotes:\n  - git_url: https://example.com/h\n"},
-		"remote configuration (remotes:)":             {lefthookFile: "remotes:\n  git_url: https://example.com/h\n" + governanceJobs},
-		"extends names more than":                     {lefthookFile: "extends:\n" + strings.Repeat("  - absent.yml\n", 65) + governanceJobs},
-		"setting rc: can change what every job runs":  {lefthookFile: "rc: hook.rc\n" + governanceJobs},
-		"setting lefthook: can change":                {lefthookFile: "lefthook: 'true'\n" + governanceJobs},
-		"setting hooks: lefthook applies it":          {lefthookFile: "hooks: {pre-commit: {skip: true}}\n" + governanceJobs},
-		"setting Hooks: lefthook applies it":          {lefthookFile: "Hooks:\n  " + strings.ReplaceAll(strings.TrimSuffix(governanceJobs, "\n"), "\n", "\n  ") + "\n"},
-		"own.yml: setting hooks: lefthook":            {lefthookFile: "extends: [own.yml]\n" + governanceJobs, "own.yml": "hooks: {pre-commit: {skip: true}}\n"},
-		"extends ../up.yml lies outside":              {lefthookFile: "extends: [../up.yml]\n" + governanceJobs},
-		"unread file: the lefthook configuration":     {lefthookFile: "pre-commit: [unterminated\n"},
-		"more than once":                              {lefthookFile: "extends: [a.yml]\n", "a.yml": "extends: [a.yml]\n"},
+		"remote configuration (remotes:) is not read":    {lefthookFile: "remotes:\n  - git_url: https://example.com/h\n"},
+		"remote configuration (remotes:)":                {lefthookFile: "remotes:\n  git_url: https://example.com/h\n" + governanceJobs},
+		"extends names more than":                        {lefthookFile: "extends:\n" + strings.Repeat("  - absent.yml\n", 65) + governanceJobs},
+		"setting rc: can change what every job runs":     {lefthookFile: "rc: hook.rc\n" + governanceJobs},
+		"setting lefthook: can change":                   {lefthookFile: "lefthook: 'true'\n" + governanceJobs},
+		"setting hooks: lefthook fills its own settings": {lefthookFile: "hooks: {pre-commit: {skip: true}}\n" + governanceJobs},
+		"setting Hooks: lefthook fills its own settings": {lefthookFile: "Hooks:\n  " + strings.ReplaceAll(strings.TrimSuffix(governanceJobs, "\n"), "\n", "\n  ") + "\n"},
+		"own.yml: setting hooks: lefthook":               {lefthookFile: "extends: [own.yml]\n" + governanceJobs, "own.yml": "hooks: {pre-commit: {skip: true}}\n"},
+		"extends ../up.yml lies outside":                 {lefthookFile: "extends: [../up.yml]\n" + governanceJobs},
+		"unread file: the lefthook configuration":        {lefthookFile: "pre-commit: [unterminated\n"},
+		"more than once":                                 {lefthookFile: "extends: [a.yml]\n", "a.yml": "extends: [a.yml]\n"},
 		"lefthook-local.jsonc cannot be read": {lefthookFile: governanceJobs,
 			"lefthook-local.jsonc": "// mine\n{\"pre-commit\": {\n"},
 	} {
@@ -265,9 +265,16 @@ func TestAuditLefthook_Negative_CanonicalPolicyInDoubt(t *testing.T) {
 		delete(files, name)
 		mustWarn(t, lefthookRepo(t, files), push+"the command guard stops each push: "+name+" is missing")
 	}
+	const may = push + "the command guard may stop each push: "
 	damaged := canonicalPolicyBundle(t)
 	damaged[evasionWordsFile] = damaged[evasionWordsFile][:200]
-	mustWarn(t, lefthookRepo(t, damaged), push+"the command guard stops each push: "+evasionWordsFile+" holds no text")
+	mustWarn(t, lefthookRepo(t, damaged), may+evasionWordsFile+" holds no text")
+	for _, name := range []string{evasionHookFile, evasionWordsFile} {
+		files := canonicalPolicyBundle(t)
+		delete(files, name)
+		files[name+"/kept"] = "a folder in the place of the file"
+		mustWarn(t, lefthookRepo(t, files), may+name)
+	}
 	const job = "      use_stdin: true\n      runner: sh\n"
 	for reason, edit := range map[string][2]string{
 		"started other than with runner: sh": {job, "      use_stdin: true\n      runner: 'true'\n"},
@@ -294,6 +301,21 @@ func TestAuditLefthook_Negative_CanonicalPolicyInDoubt(t *testing.T) {
 	delete(files, "lefthook-local.yml")
 	files[canonicalLefthookPolicy] = strings.Replace(files[canonicalLefthookPolicy], "\npre-commit:\n", "\npre-commit:\n  jobs:\n    - name: nothing\n", 1)
 	mustWarn(t, lefthookRepo(t, files), push, "pre-commit/commands/nothing is not one run line, script or")
+}
+
+// Boundary: a guard that does not name shell_words.py lets a push through without it: the text of a release before that part, and one of the
+// repository's own.
+func TestAuditLefthook_Boundary_GuardWithoutPart(t *testing.T) {
+	earlier, err := os.ReadFile(filepath.Join("testdata", "evasion", "before-interpreter-documents.block_evasion.py.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, guard := range []string{string(earlier), "import sys\n\nsys.exit(0)\n"} {
+		files := canonicalPolicyBundle(t)
+		delete(files, evasionWordsFile)
+		files[evasionHookFile] = guard
+		mustVerify(t, lefthookRepo(t, files), "canonical Praetor hook policy")
+	}
 }
 
 // Negative: a folder in the place of the script, in any folder lefthook reads or may read, has it drop the whole job, also beside a setting

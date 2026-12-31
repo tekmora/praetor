@@ -34,8 +34,9 @@ var (
 	filePlaceholders = regexp.MustCompile(`\{(?:staged_files|push_files|all_files|files|[0-9])\}`)
 	// restage adds again what a formatter changed, the one second command a line may hold.
 	restage = regexp.MustCompile(`&& *git add(?: +[A-Za-z0-9_./*{}-]+)* *$`)
-	// programFlags hand go or actionlint a program of the caller's to run, cargoSettings cargo a setting that can name one.
-	programFlags  = regexp.MustCompile(`^--?(?:exec|toolexec|vettool|shellcheck|pyflakes)(?:=|$)`)
+	// programFlags hand go, actionlint or mypy a program of the caller's to run, cargoSettings cargo a setting that can name one. An empty value
+	// behind = switches a check of actionlint off.
+	programFlags  = regexp.MustCompile(`^--?(?:exec|toolexec|vettool|shellcheck|pyflakes|python-executable)(?:=.|$)|-extld(?:=|$)`)
 	cargoSettings = regexp.MustCompile(`^--config(?:=|$)`)
 	// quotes go before the words are looked at, as the shell takes them off.
 	quotes = strings.NewReplacer("'", "", `"`, "")
@@ -55,11 +56,19 @@ func engineFree(run string, templates []string) bool {
 	if len(words) == 0 || strings.ContainsAny(command, ";&|<>$`(){}\\") || slices.ContainsFunc(words, programFlags.MatchString) {
 		return false
 	}
-	if words[0] == "cargo" && slices.ContainsFunc(words, cargoSettings.MatchString) {
+	if words[0] == "cargo" && slices.ContainsFunc(cargoOwn(words), cargoSettings.MatchString) {
 		return false
 	}
 	subcommands, listed := engineFreeTools[words[0]]
 	return listed && (len(subcommands) == 0 || len(words) > 1 && slices.Contains(subcommands, words[1]))
+}
+
+// cargoOwn are the words cargo reads itself. The ones behind -- belong to the program it starts, such as rustfmt with a --config of its own.
+func cargoOwn(words []string) []string {
+	if end := slices.Index(words, "--"); end >= 0 {
+		return words[:end]
+	}
+	return words
 }
 
 // templateNames are the names under templates in the files read.

@@ -337,7 +337,7 @@ func hiddenSettings(name string, doc map[string]any) []string {
 		case key == "remotes":
 			why = Shown(name) + ": remote configuration (remotes:) is not read"
 		case mergedSetting(key):
-			why = Shown(name) + ": setting " + Shown(key) + ": lefthook applies it to its hooks or templates once more"
+			why = Shown(name) + ": setting " + Shown(key) + ": lefthook fills its own settings from it as well"
 		case section || plainSettings[key]:
 			continue
 		}

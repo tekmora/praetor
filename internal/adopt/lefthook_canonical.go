@@ -5,6 +5,7 @@
 package adopt
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,7 +17,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/contextopt"
 	"github.com/cordanaLLM/praetor/internal/lefthookconfig"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 // prePushHook is the hook the canonical policy runs governance from.
@@ -97,23 +100,48 @@ func canonicalDoubts(ctx context.Context, at checkout, read *lefthookconfig.Conf
 	return doubts, ctx.Err()
 }
 
-// commandGuardDoubt says why the command guard ends each push before governance runs, "" when it does not. pre_push of hooks.py starts it first
-// (guard), and it refuses everything without its part. The guard itself may be the repository's own text; what it does then is its own to say.
+// commandGuardDoubt says why the command guard ends each push before governance runs, or may do so, and "" where nothing says that. pre_push of
+// hooks.py starts it first (guard), and a missing guard file fails there. Guards since the one that reads shell_words.py refuse everything
+// without that part; earlier ones and a repository's own do not name it and need none. What the guard's own text decides is not judged.
 func commandGuardDoubt(ctx context.Context, rootDir string) string {
-	const stops = "the command guard stops each push: "
-	digests, err := checkoutDigests(ctx, rootDir, []string{evasionHookFile, evasionWordsFile})
-	if err != nil {
-		return stops + err.Error()
+	const stops, may = "the command guard stops each push: ", "the command guard may stop each push: "
+	guard, err := guardText(ctx, rootDir, evasionHookFile)
+	switch {
+	case err != nil:
+		return may + err.Error()
+	case guard == nil:
+		return stops + evasionHookFile + " is missing"
+	case !bytes.Contains(guard, []byte(path.Base(evasionWordsFile))):
+		return ""
 	}
-	for _, name := range []string{evasionHookFile, evasionWordsFile} {
-		if digests[name] == "" {
-			return stops + name + " is missing"
-		}
+	part, err := guardText(ctx, rootDir, evasionWordsFile)
+	switch {
+	case err != nil:
+		return may + err.Error()
+	case part == nil:
+		return stops + evasionWordsFile + " is missing"
 	}
-	if _, known := priorEvasionWordsDigests[digests[evasionWordsFile]]; !known {
-		return stops + evasionWordsFile + " holds no text a Praetor release wrote"
+	digest, _ := util.CheckoutTextDigest(part)
+	if _, known := priorEvasionWordsDigests[digest]; !known {
+		return may + evasionWordsFile + " holds no text a Praetor release wrote"
 	}
 	return ""
+}
+
+// guardText returns the text of the guard file rel, nil when there is none.
+func guardText(ctx context.Context, rootDir, rel string) ([]byte, error) {
+	full, err := repoFile(rootDir, rel)
+	if err != nil {
+		return nil, err
+	}
+	data, exists, err := contextopt.ObserveSnapshot(ctx, full)
+	if err != nil {
+		return nil, fmt.Errorf("%s cannot be read: %w", rel, err)
+	}
+	if !exists {
+		return nil, nil
+	}
+	return append([]byte{}, data...), nil
 }
 
 // irregularScripts names each place of the canonical script that is no regular file. lefthook runs the script of every folder it reads, one

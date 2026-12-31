@@ -44,8 +44,8 @@ func engineCall(run string) (program string, args []string, sole bool) {
 }
 
 // shellBlank reports what separates words for a shell. Any other space is part of a word, a no-break space and a carriage return included: the
-// parsers of a file with CRLF line ends give a run text without them, so one that is there was written, and the shell looks for a program of
-// that name.
+// shell looks for a program of that name. A YAML file with CRLF line ends gives a run text without them; a multi-line string of TOML keeps
+// them, and lefthook hands them on.
 func shellBlank(r rune) bool {
 	return r == ' ' || r == '\t' || r == '\n'
 }
