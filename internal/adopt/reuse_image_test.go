@@ -185,11 +185,11 @@ func TestReuseWorkflow_NamesOneReleaseAndInstallsNothing(t *testing.T) {
 }
 
 // Positive: praetor's Compliance workflow runs the emitted gate's script over the image its one
-// constant names. Negative: where the constant cannot be read the step fails and pulls nothing.
+// constant names.
 func TestComplianceRunsTheEmittedReuseGate(t *testing.T) {
 	root := filepath.Join("..", "..")
 	workflow := mustRead(t, filepath.Join(root, ".github", "workflows", "compliance.yml"))
-	step := reuseLintStepOf(t, strings.ReplaceAll(workflow, "\r\n", "\n"), "compliance", "REUSE Compliance Check")
+	step := complianceReuseStep(t, workflow)
 	if !strings.HasSuffix(step.Run, reuseGateScript) || step.Shell != "bash" {
 		t.Fatalf("the Compliance step does not run the emitted script under bash:\n%s", step.Run)
 	}
@@ -201,13 +201,56 @@ func TestComplianceRunsTheEmittedReuseGate(t *testing.T) {
 	if status != 0 || len(calls) != 3 || calls[0] != "pull --quiet "+supplychain.ReuseImageRef() {
 		t.Fatalf("status %d, calls %q\n%s", status, calls, output)
 	}
+}
 
+// complianceReuseStep is the REUSE step of the text of compliance.yml.
+func complianceReuseStep(t *testing.T, workflow string) ghworkflow.Step {
+	t.Helper()
+	return reuseLintStepOf(t, strings.ReplaceAll(workflow, "\r\n", "\n"), "compliance", "REUSE Compliance Check")
+}
+
+// Negative: where neither the checkout nor the default branch holds the constant the step fails and
+// pulls nothing. Boundary: a branch from before the constant takes the digest of the default branch.
+func TestComplianceReuseStep_WithoutTheConstant(t *testing.T) {
+	step := complianceReuseStep(t, mustRead(t, filepath.Join("..", "..", ".github", "workflows", "compliance.yml")))
 	empty := t.TempDir()
 	mustWrite(t, filepath.Join(empty, "internal", "supplychain", "reuse_lint.go"), "package supplychain\n")
-	status, output, calls = runGateScript(t, empty, step.Run)
+	status, output, calls := runGateScript(t, empty, step.Run, "DEFAULT_BRANCH=main")
 	if status == 0 || len(calls) != 0 || !strings.Contains(output, "no ReuseImageDigest") {
 		t.Errorf("without the constant: status %d, calls %q\n%s", status, calls, output)
 	}
+
+	for pin, want := range map[string]string{
+		"package supplychain\n": "planted",
+		"package supplychain\n\nconst (\n\tReuseImageDigest = \"sha256:own\"\n)\n": "own",
+	} {
+		status, output, calls = runGateScript(t, branchBeside(t, pin), step.Run, "DEFAULT_BRANCH=main")
+		if status != 0 || len(calls) != 3 || calls[0] != "pull --quiet docker.io/fsfe/reuse@sha256:"+want {
+			t.Errorf("want the digest %s: status %d, calls %q\n%s", want, status, calls, output)
+		}
+		if told := strings.Contains(output, "::notice title=REUSE image of main::"); told != (want == "planted") {
+			t.Errorf("digest %s: said that the image of main is used = %v\n%s", want, told, output)
+		}
+	}
+	env := map[string]string{}
+	if err := step.Env.Decode(&env); err != nil || env["DEFAULT_BRANCH"] != "${{ github.event.repository.default_branch }}" {
+		t.Errorf("the step does not learn the default branch: %v, %v", env, err)
+	}
+}
+
+// branchBeside is a checkout with own as its reuse_lint.go, while main on the remote holds the digest "planted".
+func branchBeside(t *testing.T, own string) string {
+	t.Helper()
+	dir := t.TempDir()
+	pin := filepath.Join(dir, "internal", "supplychain", "reuse_lint.go")
+	git := func(args ...string) { fixtureGit(t, dir, args...) }
+	git("init", "-q", "-b", "main")
+	mustWrite(t, pin, "package supplychain\n\nconst (\n\tReuseImageDigest = \"sha256:planted\"\n)\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "chore: pin")
+	git("update-ref", "refs/remotes/origin/main", "HEAD")
+	mustWrite(t, pin, own)
+	return dir
 }
 
 // Renovate moves the image pin alone. The gate it then renders has to be recorded beside the
