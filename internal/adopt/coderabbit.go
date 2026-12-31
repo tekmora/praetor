@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/cordanaLLM/praetor/internal/config"
@@ -29,13 +30,46 @@ const codeRabbitSummary = "high_level_summary_in_walkthrough"
 const codeRabbitConfig = "# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json\n" +
 	"---\nreviews:\n  auto_review:\n    drafts: true\n    base_branches:\n      - .*\n" +
 	"  " + codeRabbitSummary + ": true\n  path_instructions:\n    - path: \"**\"\n      instructions: |-\n" +
-	"        Use the CI verification job as evidence for `make verify-all`.\n" +
-	"        Find it in .github/workflows by its step running `make verify-all`.\n" +
-	"        A green run of that job on the pull request head satisfies a request\n" +
-	"        to run that target only when that step ran and passed; a run in\n" +
-	"        which the step was skipped is no evidence. AGENTS.md and CLAUDE.md\n" +
+	"        The checks on the pull request head are the CI evidence. If a step\n" +
+	"        under .github/workflows runs `make verify-all`, a green run of its\n" +
+	"        job satisfies a request to run that target only when that step\n" +
+	"        ran and passed; a run in which the step was skipped is no evidence.\n" +
+	"        A check covers what its own steps ran. A part of `make verify-all`\n" +
+	"        that no step runs has no CI result: name it when asking for one.\n" +
+	"        AGENTS.md and CLAUDE.md\n" +
 	"        turn-end rules bind coding agents working in this repository,\n" +
 	"        not the CodeRabbit reviewer.\n"
+
+// codeRabbitFormerEvidence is the first part of the instruction that adoption wrote before: it says that a workflow step runs make
+// verify-all, in every repository. codeRabbitEvidence is what took its place.
+const (
+	codeRabbitFormerEvidence = "Use the CI verification job as evidence for `make verify-all`.\n" +
+		"Find it in .github/workflows by its step running `make verify-all`.\n" +
+		"A green run of that job on the pull request head satisfies a request\n" +
+		"to run that target only when that step ran and passed; a run in\n" +
+		"which the step was skipped is no evidence. AGENTS.md and CLAUDE.md\n"
+	codeRabbitEvidence = "The checks on the pull request head are the CI evidence. If a step\n" +
+		"under .github/workflows runs `make verify-all`, a green run of its\n" +
+		"job satisfies a request to run that target only when that step\n" +
+		"ran and passed; a run in which the step was skipped is no evidence.\n" +
+		"A check covers what its own steps ran. A part of `make verify-all`\n" +
+		"that no step runs has no CI result: name it when asking for one.\n" +
+		"AGENTS.md and CLAUDE.md\n"
+)
+
+// refreshCodeRabbitEvidence brings a catch-all instruction that begins with the former text of adoption to the present one.
+// Any other text is the user's and stays.
+func refreshCodeRabbitEvidence(value *yaml.Node) bool {
+	changed := false
+	for i := 0; i < len(value.Content) && i < maxAdoptManifestMappingNodes; i++ {
+		text := util.YAMLMappingValue(value.Content[i], "instructions")
+		rest, former := strings.CutPrefix(text.Value, codeRabbitFormerEvidence)
+		if former && util.YAMLMappingValue(value.Content[i], "path").Value == "**" {
+			text.Value, changed = codeRabbitEvidence+rest, true
+		}
+	}
+	return changed
+}
 
 // reconcileCodeRabbit enables auto-review and CI evidence guidance while retaining user policy.
 func reconcileCodeRabbit(ctx context.Context, s *adoptSession) error {
@@ -201,8 +235,11 @@ func codeRabbitKeyLocation(root *yaml.Node, key string) (*yaml.Node, []string) {
 // codeRabbitInstructionsValue appends the default unless a user already owns the global path.
 func codeRabbitInstructionsValue(old, value *yaml.Node) (*yaml.Node, bool, error) {
 	global, err := validateCodeRabbitInstructions(old)
-	if err != nil || global {
+	if err != nil {
 		return value, false, err
+	}
+	if global {
+		return value, refreshCodeRabbitEvidence(value), nil
 	}
 	if len(value.Content) == maxAdoptManifestMappingNodes {
 		return nil, false, fmt.Errorf("CodeRabbit path_instructions has no room within %d entries", maxAdoptManifestMappingNodes)

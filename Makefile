@@ -522,7 +522,7 @@ hooks-test:
 # The canonical hook sources (checkpoint.py, common.py and their modules, which adoption copies, and the
 # vendorable praetor.yml) must pass black, flake8 and yamllint as an adopter's hooks run
 # them, and so must the renderings of the hook templates adoption writes (lefthook.yml,
-# block_evasion.py, committed under internal/adopt/testdata/emitted). Every managed asset
+# block_evasion.py and shell_words.py, committed under internal/adopt/testdata/emitted). Every managed asset
 # adoption writes is linted too (Python, YAML, Go, shell), enumerated from the registry by
 # internal/managedasset/export. The tools come from the hash-locked
 # .config/hook-lint/requirements.txt (black, flake8, yamllint, ruff) and tools/go/go.mod

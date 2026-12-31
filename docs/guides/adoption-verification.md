@@ -2734,7 +2734,7 @@ Malformed or oversized command metadata now fails before any adoption writes.
   `lefthook.yml` and re-run adopt.
 - A configuration that reaches `.config/lefthook/praetor.yml`, the vendorable canonical
   policy, through `extends` or through the `configs` of a `remotes` entry is kept the same
-  way, and so is `.config/agent/hooks/block_evasion.py` beside it, so the policy and its
+  way, and so are `.config/agent/hooks/block_evasion.py` and `shell_words.py` beside it, so the policy and its
   scripts stay one version. The skip names the policy; update it as
   [`.config/lefthook/README.md`](https://github.com/cordanaLLM/praetor/blob/main/.config/lefthook/README.md)
   describes.

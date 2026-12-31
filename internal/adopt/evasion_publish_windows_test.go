@@ -152,17 +152,36 @@ func TestRefreshInterceptor_Positive_WindowsAccessListKept(t *testing.T) {
 	requireOwnerOnlyAccess(t, full, true)
 }
 
-// A folder that takes no new file holds no lock file either: the interceptor is refreshed all the same, without one.
-func TestRefreshInterceptor_Boundary_WindowsDirectoryTakesNoNewFile(t *testing.T) {
-	repo, full := plantInterceptor(t)
-	hooks := filepath.Dir(full)
+// denyNewFiles closes hooks to new files until the test ends.
+func denyNewFiles(t *testing.T, hooks string) {
+	t.Helper()
 	icacls(t.Context(), t, hooks, "/deny", everyone+":(WD)")
-	// The test's context has ended when the cleanup runs, so the entry is removed without its cancellation.
+	// The context of the test has ended when the cleanup runs, so the entry is removed without its cancellation.
 	ctx := context.WithoutCancel(t.Context())
 	t.Cleanup(func() { icacls(ctx, t, hooks, "/remove:d", everyone) })
 	if err := os.WriteFile(filepath.Join(hooks, "probe"), nil, 0o600); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("the folder still takes a new file, so this test proves nothing: %v", err)
 	}
+}
+
+// A folder that takes no new file cannot get the part the interceptor loads: the refresh fails, and the earlier interceptor, which
+// needs no part, stays at work.
+func TestRefreshInterceptor_Negative_WindowsNoRoomForThePart(t *testing.T) {
+	repo, full := plantInterceptor(t)
+	denyNewFiles(t, filepath.Dir(full))
+	if _, err := refreshStep(repo); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("want a permission refusal, got %v", err)
+	}
+	if mustRead(t, full) != earlierInterceptor(t) {
+		t.Error("the interceptor was refreshed without its part")
+	}
+}
+
+// A folder that takes no new file holds no lock file either: the interceptor is refreshed all the same, without one.
+func TestRefreshInterceptor_Boundary_WindowsDirectoryTakesNoNewFile(t *testing.T) {
+	repo, full := plantInterceptor(t)
+	mustWrite(t, wordsBeside(full), evasionShellWords)
+	denyNewFiles(t, filepath.Dir(full))
 
 	s, err := refreshStep(repo)
 	if err != nil {

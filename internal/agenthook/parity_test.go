@@ -203,6 +203,19 @@ func TestParityRefusalTextSurvivesTheWindowsNewline(t *testing.T) {
 	}
 }
 
+// writeGuardCopy writes text as a copy of the guard, with the part it loads beside it.
+func writeGuardCopy(t *testing.T, script string, text []byte) {
+	t.Helper()
+	const part = "shell_words.py"
+	words, err := os.ReadFile(filepath.Join(filepath.Dir(pythonGuard), part))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.WriteFile(script, text, 0o600), os.WriteFile(filepath.Join(filepath.Dir(script), part), words, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestRefusalDriftFailsOnAChangedWord proves the comparison above can fail: a copy of the
 // guard with one word of its evasion refusal changed is reported, as is a guard that stays
 // silent where the engine refuses, while unreadable input only has to share the prefix.
@@ -217,9 +230,7 @@ func TestRefusalDriftFailsOnAChangedWord(t *testing.T) {
 		t.Fatal("the guard no longer carries the evasion refusal this test changes")
 	}
 	script := filepath.Join(t.TempDir(), "block_evasion.py")
-	if err := os.WriteFile(script, drifted, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeGuardCopy(t, script, drifted)
 	evasion := refusalCases()[0]
 	python := runGuardScript(t, interpreter, script, commandPayload(t, map[string]any{"tool_input": map[string]string{"command": evasion.command}}), nil, guardEnvironment())
 	if python.exit == 0 || refusalDrift(evasion.name, python.stderr, evasion.want) == "" {
@@ -844,9 +855,7 @@ func TestParityEvasionArgumentUncertaintyMutant(t *testing.T) {
 				t.Fatal("argument uncertainty mutation did not change the guard")
 			}
 			script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-			if err := os.WriteFile(script, []byte(mutant), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeGuardCopy(t, script, []byte(mutant))
 			payload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": tc.command}})
 			fixed := runGuardScript(t, interpreter, pythonGuard, payload, nil, guardEnvironment())
 			planted := runGuardScript(t, interpreter, script, payload, nil, guardEnvironment())
@@ -871,9 +880,7 @@ func TestParityEvasionUnknownArgumentsMutant(t *testing.T) {
 		t.Fatal("unknown argument refusal mutation did not change the guard")
 	}
 	script := filepath.Join(t.TempDir(), "mutant_block_evasion.py")
-	if err := os.WriteFile(script, []byte(mutant), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeGuardCopy(t, script, []byte(mutant))
 	for _, tc := range roundTenSegmentCases()[:2] {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := commandPayload(t, map[string]any{"tool_input": map[string]string{"command": tc.command}})

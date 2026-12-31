@@ -89,6 +89,7 @@ func emittedHookRenderings(t *testing.T) map[string]string {
 		lefthookFile:       buildLefthookYAMLFor(lefthookShape{languages: lefthookJobLanguages, reuse: true, toolGovuln: true}, true),
 		reuseWorkflowFile:  reuseWorkflowContent,
 		evasionHookFile:    buildBlockEvasionPY(),
+		evasionWordsFile:   evasionShellWords,
 		engineLauncherFile: engineLauncherScript,
 		// The script of the commit-msg job, which runs that launcher.
 		commitMessageScriptFile: commitMessageScript,

@@ -5,6 +5,7 @@
 package agenthook
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -12,7 +13,8 @@ import (
 
 // A here-document is data only when every program that can receive its text reads it as data. The
 // lists below name those programs. Any other name, a shell, a wrapper or a word that the reader
-// cannot tell, has the text read as commands. The Python guard holds the same lists
+// cannot tell, has the text read as commands. So has an interpreter: its program can start a shell,
+// as os.system does. The Python guard holds the same lists
 // (TestPythonGuardCarriesTheShellInputLists).
 
 // shellDataPrograms read their input and their words as data.
@@ -51,17 +53,38 @@ var (
 	shellRedirectors = strings.Fields("alias coproc exec function hash")
 	shellReaders     = []string{"grep"}
 	shellAppenders   = []string{"parallel", "xargs"}
-	// shellListed are the words whose presence has the commands listed although no document waits.
+	// shellListed are the words whose presence has the commands listed although no here-document waits.
 	shellListed = []string{"parallel", "xargs", "eval", "alias"}
+	// shellPlainEditors never run their input as commands, beside shellDataPrograms.
+	shellPlainEditors = strings.Fields("code emacs nano nvim vi vim")
+	// shellMessageSubcommands keep the editor closed where a message or a message file is given.
+	shellMessageSubcommands = []string{"commit", "merge", "notes", "tag"}
 	// shellTextPrograms print or search the words they get: "git commit" behind one of them runs nothing.
 	shellTextPrograms = strings.Fields("echo egrep fgrep grep printf rg")
+	// shellScriptPrograms run the text behind -c as commands.
+	shellScriptPrograms = strings.Fields("ash bash busybox dash fish flock ksh mksh runuser script sh su zsh")
 	// shellInputWrappers are the wrappers of admissionWrappers that hand their input to the program they start.
 	shellInputWrappers = strings.Fields("builtin chrt command env ionice nice nohup setsid stdbuf taskset time timeout")
 )
 
 var (
-	// shellInterpreterPattern names programs whose own language is no shell text, so their document stays data.
-	shellInterpreterPattern = regexp.MustCompile(`^(?:python[0-9.]*|node|perl|ruby)$`)
+	// shellInterpreterPattern names programs whose own language is no shell text: it is read a second time, with > and < as signs
+	// like others.
+	shellInterpreterPattern = regexp.MustCompile(`^(?:(?:python|perl|ruby)[0-9.]*|node(?:js)?|bun|deno)$`)
+	// shellStdinOption matches an option in front of the bare - that has an interpreter read its program from the input. Its
+	// blanks are written out: \s of RE2 holds ASCII alone and \s of Python's re every Unicode blank.
+	shellStdinOption = regexp.MustCompile(`^(?:--?[^ \t\n-][^ \t\n]*)$`)
+	// shellEditorSet matches a word that sets the editor of git, without its quotes: a git setting, or a variable whose name ends in
+	// EDITOR or VISUAL. shellEditorSetting is the name of such a setting where the next word is its value.
+	shellEditorSet = regexp.MustCompile(`^(?:--config-env=)?` +
+		`(?i:(?:[A-Za-z_][A-Za-z0-9_]*)?EDITOR|VISUAL|core\.editor|sequence\.editor)=((?s:.*))$`)
+	shellEditorSetting = regexp.MustCompile(`^(?i:(?:core|sequence)\.editor)$`)
+	// shellScriptName finds what can be the name of a file in the text of a script.
+	shellScriptName = regexp.MustCompile(`[^ \t\n;&|()<>\x60=\x22\x27\\]+`)
+	// shellMessageGiven matches the options that keep the editor of shellMessageSubcommands closed, shellEditorAsked the ones that
+	// open it all the same.
+	shellMessageGiven = regexp.MustCompile(`^(?:-[A-Za-z]*[mFC]|--(?:message|file|reuse-message|no-edit))`)
+	shellEditorAsked  = regexp.MustCompile(`^(?:-[A-Za-z]*[ec]|--(?:ed|reed))`)
 	// xargs -I and -i put the input where the mark stands and append nothing, unless -n, -L or -l take the place of that mode.
 	// -n1 keeps it.
 	shellXargsReplace = regexp.MustCompile(`^(?:-[0prtx]*[Ii]|--replace=?)(.*)`)
@@ -69,6 +92,9 @@ var (
 	shellScriptOption = regexp.MustCompile(`^(?:-[A-Za-z]*c[A-Za-z]*)$`)
 	// shellXargsTakes matches an option of xargs that takes the next word, which is then no program.
 	shellXargsTakes = regexp.MustCompile(`^(?:-[0prtox]*[adEILnPs]|--(?:arg-file|delimiter|max-args|max-procs|max-chars))$`)
+	// shellSortOutput matches the option of sort that names its output in the next word, shellSortAttached the one that holds it.
+	shellSortOutput   = regexp.MustCompile(`^(?:-[a-zA-Z]*o|--output)$`)
+	shellSortAttached = regexp.MustCompile(`^(?:-[a-zA-Z]*o|--output=)(.+)$`)
 	// shellTakesValue matches an option of git commit that takes the next word as its value.
 	shellTakesValue = regexp.MustCompile(`^(?:-[A-Za-z]*[mFCct]|--(?:message|file|reuse-message|reedit-message|author|date))$`)
 	// A document inside a substitution is data only where the substitution is one whole operand of such an option of git or gh.
@@ -90,6 +116,8 @@ var (
 	shellRedefinesGit = regexp.MustCompile(`\bgit[ \t]*\([ \t]*\)|\b(alias|function)([ \t]+-[-A-Za-z]*)*[ \t]+git\b` +
 		`|\balias[ \t][^\n;&|]*[ \t]git=|\bBASH_ALIASES\[git\]`)
 	shellQuoteSigns = strings.NewReplacer(`"`, "", "'", "")
+	// shellUnquoted takes quotes and escapes out of a word, as the shell does before a program gets it.
+	shellUnquoted = strings.NewReplacer(`"`, "", "'", "", `\`, "")
 )
 
 // shellTokenPattern reads one sign or a piece of a word of a skeleton. Its groups are the token kinds below, in their order.
@@ -118,7 +146,8 @@ const (
 
 // shellScanned is told of each counted step of the reader and its size. The size is one for a word asked whether it stands in front
 // of a command name ("front") and for a frame that closes ("close"). It is the bytes of the opening sign for a group or substitution
-// in the command list ("list"), and the bytes of the text for the other steps: "commit" is the text of a command searched for a git
+// in the command list ("list"), the names a copy is made from ("copy"), and the bytes of the text for the other steps: "script" is a
+// word of eval or behind the -c of a shell, "commit" is the text of a command searched for a git
 // call, "program" a word read for the name of its program. It does nothing: only the tests of the reader's work replace it.
 var shellScanned = func(string, int) {}
 
@@ -275,8 +304,201 @@ func shellReadsData(words []string) bool {
 		alias := slices.ContainsFunc(args, func(arg string) bool { return strings.Contains(arg, "alias.") })
 		return !alias && slices.Contains(subcommands, shellSubcommand(args))
 	}
-	return slices.Contains(shellDataPrograms, name) || shellInterpreterPattern.MatchString(name)
+	return slices.Contains(shellDataPrograms, name)
 }
+
+// shellInterprets tells whether the command starts an interpreter that can read its input. Behind a program that this reader does
+// not know, as in docker exec c python3 -u -, the name of one counts before a bare - with nothing but options between them, or behind
+// run. So a host, a search word or an operand of that name counts for nothing: ssh node -- bash -s, ps -C node -o pid.
+func shellInterprets(words []string) bool {
+	if shellReadsData(words) || shellLooksUp(words) {
+		return false
+	}
+	inner := shellUnwrapped(words)
+	// From the end, so that every word is read once: signed says that options and a bare - follow.
+	signed := false
+	for at := len(inner) - 1; at >= 0; at-- {
+		called := at == 0 || inner[at-1] == "run" || signed
+		if called && shellInterpreterPattern.MatchString(shellBare(inner[at])) {
+			return true
+		}
+		signed = inner[at] == "-" || signed && shellStdinOption.MatchString(inner[at])
+	}
+	return false
+}
+
+// shellLooksUp tells whether the command only asks where a program is, as command -v does.
+func shellLooksUp(words []string) bool {
+	return len(words) > 1 && words[0] == "command" && (words[1] == "-v" || words[1] == "-V")
+}
+
+// editorValues returns every value that a word, or two words of a command, set the editor of git to, without quotes.
+func (l *commandList) editorValues() []string {
+	var values []string
+	for _, word := range l.texts {
+		if found := shellEditorSet.FindStringSubmatch(shellUnquoted.Replace(word)); found != nil {
+			values = append(values, found[1])
+		}
+	}
+	for _, simple := range l.all {
+		for i := 1; i < len(simple.words); i++ {
+			if shellEditorSetting.MatchString(shellUnquoted.Replace(simple.words[i-1])) {
+				values = append(values, shellUnquoted.Replace(simple.words[i]))
+			}
+		}
+	}
+	return values
+}
+
+// shellRunningEditors returns the programs that the values of an editor setting start, without the plain editors.
+func shellRunningEditors(values []string) []string {
+	var running []string
+	for _, value := range values {
+		for _, part := range strings.FieldsFunc(value, func(r rune) bool { return strings.ContainsRune(";&|\n", r) }) {
+			fields := strings.Fields(part)
+			name := shellBare(shellProgramName(shellUnwrapped(fields)))
+			if name != "" && !slices.Contains(shellPlainEditors, name) && !slices.Contains(shellDataPrograms, name) {
+				running = append(running, name)
+			}
+		}
+	}
+	return running
+}
+
+// shellStartsEditor tells whether the command is a git call that can open an editor, which then gets its input.
+func shellStartsEditor(words []string) bool {
+	words = shellUnwrapped(words)
+	if shellBare(shellProgramName(words)) != "git" {
+		return false
+	}
+	name := shellSubcommand(words[1:])
+	if name == "" {
+		return false
+	}
+	rest := words[slices.Index(words[1:], name)+1:]
+	message := slices.Contains(shellMessageSubcommands, name)
+	quiet := message && slices.ContainsFunc(rest, shellMessageGiven.MatchString)
+	return !quiet || slices.ContainsFunc(rest, shellEditorAsked.MatchString)
+}
+
+// shellNamed is a file as two of its names compare: without quotes and a leading ./ folder.
+func shellNamed(word string) string {
+	return strings.TrimPrefix(shellQuoteSigns.Replace(word), "./")
+}
+
+// redirected returns the targets that the redirections of the command write: >&2 copies a descriptor and writes no file.
+func (s shellSimple) redirected() []string {
+	var files []string
+	for _, target := range s.into {
+		if strings.Contains(target.sign, ">") && (target.sign != ">&" || !allDigits(target.word)) {
+			files = append(files, target.word)
+		}
+	}
+	return files
+}
+
+// written returns the files that the command writes: targets of >, the words of tee and the of= of dd.
+func (s shellSimple) written() []string {
+	words := shellUnwrapped(s.words)
+	files := s.redirected()
+	name := shellBare(shellProgramName(words))
+	if name == "tee" {
+		files = append(files, words[1:]...)
+	}
+	if len(words) > 0 {
+		files = append(files, shellWrittenOperands(name, words[1:])...)
+	}
+	for _, word := range words {
+		if output, found := strings.CutPrefix(shellNamed(word), "of="); found {
+			files = append(files, output)
+		}
+	}
+	var names []string
+	for _, file := range files {
+		if name := shellNamed(file); !strings.HasPrefix(file, "-") && name != "/dev/null" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// shellWrittenOperands returns the files that a program writes by its operands: a copy, a sorted or a unique text.
+func shellWrittenOperands(name string, args []string) []string {
+	operands := slices.DeleteFunc(slices.Clone(args), func(arg string) bool { return strings.HasPrefix(arg, "-") && arg != "-" })
+	switch name {
+	case "cp", "install", "ln", "mv":
+		return append(operands[min(1, len(operands)):], shellInsideOperands(args, operands)...)
+	case "uniq":
+		return operands[min(1, len(operands)):]
+	case "sort":
+		var files []string
+		for i, arg := range args {
+			if shellSortOutput.MatchString(arg) && i+1 < len(args) {
+				files = append(files, args[i+1])
+			}
+			// -oinfo ends in an o as well: both readings count.
+			if found := shellSortAttached.FindStringSubmatch(arg); found != nil {
+				files = append(files, found[1])
+			}
+		}
+		return files
+	}
+	return nil
+}
+
+// shellInsideOperands returns the names that a copy gets inside a folder. Each operand can be the folder, as -t names it, so each
+// name is one inside each other.
+func shellInsideOperands(args, operands []string) []string {
+	folders := slices.Clone(operands[:min(8, len(operands))])
+	for _, arg := range args {
+		if folder, found := strings.CutPrefix(arg, "--target-directory="); found {
+			folders = append(folders, folder)
+		} else if strings.HasPrefix(arg, "-t") && len(arg) > 2 {
+			folders = append(folders, arg[2:])
+		}
+	}
+	var inside []string
+	for _, folder := range folders[:min(16, len(folders))] {
+		for _, operand := range operands[:min(8, len(operands))] {
+			inside = append(inside, strings.TrimRight(folder, "/")+"/"+shellBare(operand))
+		}
+	}
+	return inside
+}
+
+// mentions returns the words and inputs of the command, cut at blanks, as file names compare.
+func (s shellSimple) mentions() []string {
+	words := slices.Clone(s.words)
+	for _, target := range s.into {
+		if target.sign == "<" {
+			words = append(words, target.word)
+		}
+	}
+	fields := strings.FieldsFunc(strings.Join(words, " "), func(r rune) bool { return r == ' ' || r == '\t' || r == '\n' })
+	var names []string
+	for _, field := range fields {
+		names = append(names, shellNamed(field))
+		if _, value, found := strings.Cut(field, "="); found {
+			names = append(names, shellNamed(value))
+		}
+	}
+	return names
+}
+
+// shellQuoted matches a quoted word without a substitution, whose only expansions are plain names: one word whatever they hold.
+const shellQuoted = `(?:'[^']*'|\x22(?:[^\x22$\x60\\]|\\[^\n]|\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\})*\x22)`
+
+// shellPlainCommit matches a text that is one git commit and nothing else, which needs no scan: each option in front of -- is on the list
+// and holds what it takes, and what stands behind -- names paths. It alone may hold a glob there, or a here-string as the text of its
+// message. A brace list is out: the letters of {Z..a} hold a backslash and a backquote, which the shell reads again.
+var shellPlainCommit = regexp.MustCompile(`^git(?: +-C +(?:` + shellQuoted + `|[A-Za-z0-9_./][A-Za-z0-9_./-]*))? +commit(?: +(?:-[aioqsvS]+` +
+	`|--(?:all|allow-empty|amend|dry-run|gpg-sign|include|no-edit|only|quiet|signoff|verbose)` +
+	`|(?:-[aioqsv]*[mFC] +|--(?:message|file|reuse-message|author|date|trailer)(?:=| +))` +
+	`(?:` + shellQuoted + `|[A-Za-z0-9_./:,@%+=-]+` +
+	`|\x22\$\(cat <<< ?(?:'[^']*'|\x22[^\x22$\x60\\]*\x22)\)\x22)` +
+	`|-[aioqsv]*m(?:'[^']+'|\x22[^\x22$\x60\\]+\x22)|[A-Za-z0-9_./][A-Za-z0-9_./:,@%+=-]*))*` +
+	`(?: +--(?: +(?:[\[\]A-Za-z0-9_./:,@%+=*?-]|\$[A-Za-z_]|` + shellQuoted + `|\x22\$(?:@` +
+	`|\{[A-Za-z_][A-Za-z0-9_]*\[@\]\})\x22)+)*)?[ \n]*$`)
 
 // shellEndsOptions tells whether -- ends the options of git: behind a word that takes no value.
 func shellEndsOptions(words []string) bool {
@@ -419,9 +641,16 @@ func shellArithmeticWord(found string) string {
 	return ":" + strings.Repeat(" ", len(found)-1)
 }
 
+// shellTarget is a redirection sign with the word behind it. An assignment in front of a program counts as an input: it can
+// name a script.
+type shellTarget struct {
+	sign, word string
+}
+
 // shellSimple is one simple command: its words from the program on, its pipeline and the command around it.
 type shellSimple struct {
 	words        []string
+	into         []shellTarget
 	parent, pipe int
 	// keyword says that a reserved word can still follow: no assignment or redirection yet.
 	nested, keyword bool
@@ -451,14 +680,19 @@ type commandList struct {
 	all               []shellSimple
 	documents         map[int]int
 	frames            []shellFrame
+	// texts holds every word, with the assignments in front of the programs.
+	texts []string
 	// wordStart is -1 while no word is being read; tokens in front of skip belong to a test.
 	current, wordStart, wordEnd, depth, skip int
 	redirect                                 string
 	// places are the substitutions of the word that is being read.
 	places []*shellPlace
+	// made and read hold for each command the files that it writes and the names that it mentions.
+	made, read [][]string
 	// redefines says that the words of eval or alias give git another meaning, recalls that the text reads $_.
 	everywhere, joins, harmless, redefines, recalls bool
-	reading, nesting                                map[int]bool
+	// These hold pipelines: whether all of one reads data, whether a construct is in it, whether its text gets to an interpreter.
+	reading, nesting, interpreting map[int]bool
 }
 
 // newCommandList reads every command of the skeleton and notes which pipelines read data alone.
@@ -623,6 +857,8 @@ func (l *commandList) endWord() {
 			place.message = l.takesMessage(place)
 		}
 		l.keep(l.wordText())
+	} else {
+		l.all[l.current].into = append(l.all[l.current].into, shellTarget{l.redirect, l.wordText()})
 	}
 	l.wordStart, l.redirect, l.places = -1, "", nil
 }
@@ -675,6 +911,7 @@ func (l *commandList) wordText() string {
 // keep adds a word from the program on; reserved words in front of it open or close a construct.
 func (l *commandList) keep(text string) {
 	simple := &l.all[l.current]
+	l.texts = append(l.texts, text)
 	if len(simple.words) == 0 {
 		opens := slices.Contains(shellOpeners, text)
 		if opens || slices.Contains(shellClosers, text) {
@@ -687,6 +924,7 @@ func (l *commandList) keep(text string) {
 		}
 		if shellPrefixWord(text) {
 			simple.keyword = simple.keyword && !assignmentWord.MatchString(text)
+			simple.into = append(simple.into, shellTarget{"<", text})
 			return
 		}
 	}
@@ -711,23 +949,227 @@ func (l *commandList) separate(kind int, sign string) {
 
 // summarize notes for each pipeline whether all of it reads data, and whether a construct is in it.
 func (l *commandList) summarize() {
-	l.reading, l.nesting, l.harmless = map[int]bool{}, map[int]bool{}, true
+	l.reading, l.nesting, l.interpreting, l.harmless = map[int]bool{}, map[int]bool{}, map[int]bool{}, true
 	for i := range l.all {
-		simple := l.all[i]
-		data := shellReadsData(simple.words)
-		before, seen := l.reading[simple.pipe]
-		l.reading[simple.pipe] = data && (before || !seen)
-		if simple.nested {
-			l.nesting[simple.pipe] = true
-		}
-		l.noteNames(simple.words)
-		l.harmless = l.harmless && data
+		l.noteCommand(l.all[i])
 	}
-	// A substitution of a command reads what the command reads, as in cat <<E | echo "$(sh)". A child stands behind its parent in
-	// the list, so one walk from the end carries the answer up.
+	l.noteEditors(shellRunningEditors(l.editorValues()))
+	l.carryUp()
+	l.noteRuns()
+}
+
+// noteCommand notes what one command does to its pipeline and to the meaning of other commands. The text gets as far as the
+// first command of the pipeline that does not pass it on.
+func (l *commandList) noteCommand(simple shellSimple) {
+	before, seen := l.reading[simple.pipe]
+	open, data := before || !seen, shellReadsData(simple.words)
+	if open && shellInterprets(simple.words) {
+		l.interpreting[simple.pipe] = true
+	}
+	l.reading[simple.pipe] = data && open
+	l.harmless = l.harmless && data
+	if simple.nested {
+		l.nesting[simple.pipe] = true
+	}
+	l.noteNames(simple.words)
+}
+
+// noteEditors takes every pipeline in which an editor that can run its input reads what git is given out of the pipelines that
+// read data. It runs behind the walk along the pipelines, so that an interpreter further on still counts.
+func (l *commandList) noteEditors(editors []string) {
+	if len(editors) == 0 {
+		return
+	}
+	foreign := slices.ContainsFunc(editors, shellInterpreterPattern.MatchString)
+	for _, simple := range l.all {
+		if !shellStartsEditor(simple.words) {
+			continue
+		}
+		l.reading[simple.pipe], l.harmless = false, false
+		if foreign {
+			l.interpreting[simple.pipe] = true
+		}
+	}
+}
+
+// carryUp has a command read what its substitutions read, as in cat <<E | echo "$(sh)". A child stands behind its parent in the
+// list, so one walk from the end carries the answer up.
+func (l *commandList) carryUp() {
 	for i := len(l.all) - 1; i >= 0; i-- {
-		if parent := l.all[i].parent; parent >= 0 && !l.reading[l.all[i].pipe] {
+		parent, pipe := l.all[i].parent, l.all[i].pipe
+		if parent < 0 {
+			continue
+		}
+		if !l.reading[pipe] {
 			l.reading[l.all[parent].pipe] = false
+		}
+		if l.interpreting[pipe] {
+			l.interpreting[l.all[parent].pipe] = true
+		}
+	}
+}
+
+// noteRuns takes every pipeline that writes a file which a command can run out of the pipelines that read data.
+func (l *commandList) noteRuns() {
+	// Each file that can be run, and whether an interpreter can be what runs it.
+	ran := map[string]bool{}
+	// Once for each command, so that the work grows with the length of the text.
+	l.made, l.read = make([][]string, len(l.all)), make([][]string, len(l.all))
+	for i := range l.all {
+		l.made[i], l.read[i] = l.all[i].written(), l.all[i].mentions()
+	}
+	for i := range l.all {
+		l.noteRunnable(i, ran)
+	}
+	l.noteScriptTexts(ran)
+	l.followCopies(ran)
+	for i := range l.all {
+		l.noteWriter(i, ran)
+	}
+}
+
+// noteRunnable notes the files that a command can run: its program where that is a path and, where what it reads travels on,
+// every word and input of it.
+func (l *commandList) noteRunnable(index int, ran map[string]bool) {
+	simple := l.all[index]
+	first, _ := shellCommandWord(simple.words)
+	firstName := shellNamed(first)
+	var files []string
+	if strings.Contains(first, "/") {
+		files = append(files, firstName)
+	}
+	if l.passesOn(simple) && !l.pages(simple) {
+		files = append(files, l.read[index]...)
+	}
+	foreign := slices.ContainsFunc(simple.words, func(word string) bool { return shellInterpreterPattern.MatchString(shellBare(word)) })
+	for _, name := range files {
+		// A file that is the program itself can name any interpreter in its first line.
+		ran[name] = ran[name] || foreign || name == firstName
+	}
+}
+
+// noteScriptTexts notes the written files that the words of eval, or the text behind the -c of a shell, name.
+func (l *commandList) noteScriptTexts(ran map[string]bool) {
+	written := map[string]bool{}
+	for _, files := range l.made {
+		for _, file := range files {
+			written[file] = true
+		}
+	}
+	if len(written) == 0 {
+		return
+	}
+	for _, simple := range l.all {
+		for _, word := range shellScriptWords(simple.words) {
+			noteScriptNames(word, written, ran)
+		}
+	}
+}
+
+// noteScriptNames notes the written files that one word of a script names, by the name as it stands or without its folder.
+func noteScriptNames(word string, written, ran map[string]bool) {
+	shellScanned("script", len(word))
+	for _, name := range shellScriptName.FindAllString(word, -1) {
+		for _, file := range [...]string{shellNamed(name), shellBare(name)} {
+			if written[file] {
+				ran[file] = true
+			}
+		}
+	}
+}
+
+// shellScriptWords returns the words that eval, or a shell behind -c, reads as commands, and none of another command.
+func shellScriptWords(words []string) []string {
+	words = shellUnwrapped(words)
+	if shellBare(shellProgramName(words)) == "eval" {
+		return words
+	}
+	if shellReadsData(words) {
+		return nil
+	}
+	shell := false
+	for i, word := range words {
+		if shell && shellScriptOption.MatchString(word) {
+			return words[i+1:]
+		}
+		shell = shell || slices.Contains(shellScriptPrograms, shellBare(word))
+	}
+	return nil
+}
+
+// followCopies adds what a copy of a file that runs was made from, over as many copies as there are. Each command is read once for
+// a file that runs, and once more where an interpreter can be what runs it.
+func (l *commandList) followCopies(ran map[string]bool) {
+	makers := map[string][]int{}
+	for i, files := range l.made {
+		for _, file := range files {
+			makers[file] = append(makers[file], i)
+		}
+	}
+	names := slices.Collect(maps.Keys(ran))
+	seen := map[int]bool{}
+	for steps := 0; len(names) > 0 && steps <= 2*len(l.command); steps++ {
+		name := names[len(names)-1]
+		names = names[:len(names)-1]
+		for _, index := range makers[name] {
+			foreign, known := seen[index]
+			if known && (foreign || !ran[name]) {
+				continue
+			}
+			seen[index] = ran[name]
+			names = append(names, noteSources(l.read[index], ran[name], ran)...)
+		}
+	}
+}
+
+// noteSources notes the names that a copy was made from and returns those that are new or new for an interpreter.
+func noteSources(sources []string, foreign bool, ran map[string]bool) []string {
+	var added []string
+	shellScanned("copy", len(sources))
+	for _, of := range sources {
+		if by, known := ran[of]; !known || foreign && !by {
+			ran[of] = foreign
+			added = append(added, of)
+		}
+	}
+	return added
+}
+
+// pages tells whether the command shows the files it names and runs nothing: less, unless a setting names a program for it.
+func (l *commandList) pages(simple shellSimple) bool {
+	return shellBare(shellProgramName(simple.words)) == "less" && !strings.Contains(l.command, "LESS")
+}
+
+// passesOn tells whether what the command reads can travel on to a program that runs it.
+func (l *commandList) passesOn(simple shellSimple) bool {
+	return l.leavesPlace(simple) || simple.nested && !l.harmless || !l.reading[simple.pipe]
+}
+
+// leavesPlace tells whether the text of the substitution around a command can become a command. A count holds none, and what echo and
+// test show is none either; $_ would hand the last word of that command to the next one.
+func (l *commandList) leavesPlace(simple shellSimple) bool {
+	if simple.place == nil || simple.place.message || shellBare(shellProgramName(simple.words)) == "wc" {
+		return false
+	}
+	if simple.parent < 0 {
+		return true
+	}
+	around := l.all[simple.parent]
+	shown := slices.Contains([]string{"echo", "test", "["}, shellBare(shellProgramName(around.words)))
+	return !shown || around.place != nil || around.nested || len(l.made[simple.parent]) > 0 || !l.reading[around.pipe] || l.recalls
+}
+
+// noteWriter notes that the pipeline of a command that writes a file which can be run reads no data.
+func (l *commandList) noteWriter(index int, ran map[string]bool) {
+	simple := l.all[index]
+	for _, name := range l.made[index] {
+		foreign, runs := ran[name]
+		if !runs {
+			continue
+		}
+		l.reading[simple.pipe], l.harmless = false, false
+		if foreign {
+			l.interpreting[simple.pipe] = true
 		}
 	}
 }
@@ -767,6 +1209,24 @@ func (l *commandList) readsData(opener int) bool {
 		index = simple.parent
 	}
 	return l.harmless || !wide
+}
+
+// readsForeign tells whether an interpreter can receive the document opened there.
+func (l *commandList) readsForeign(opener int) bool {
+	index, known := l.documents[opener]
+	if !known {
+		return len(l.interpreting) > 0
+	}
+	wide := false
+	for steps := 0; index >= 0 && steps < len(l.all); steps++ {
+		simple := l.all[index]
+		if l.interpreting[simple.pipe] {
+			return true
+		}
+		wide = wide || l.everywhere || l.nesting[simple.pipe] || simple.place != nil && !simple.place.message
+		index = simple.parent
+	}
+	return wide && len(l.interpreting) > 0
 }
 
 // travels tells whether the text leaves the programs that read data at this command: its substitution is no message operand

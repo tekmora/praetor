@@ -989,7 +989,7 @@ writes any (`TestAdoptionScaffoldTable_MatchesTheStepChain` in
 | `labels` | `.config/labels.yaml`, the label taxonomy |
 | `paperclip` | `.paperclip/harness.json` and `.paperclip/rules.md` |
 | `agent-definitions` | `.agents/agents/repo-auditor.md` and `repo-gatekeeper.md`, projected to `.claude/agents/`, `.github/agents/`, `.gemini/agents/` and `.codex/agents/` |
-| `git-hooks` | `lefthook.yml`, `.config/lefthook/`, `.lefthook/commit-msg/praetor-message.sh`, `.config/agent/checkpoint.json`, `.config/agent/hooks/block_evasion.py`, the installed `.git/hooks/pre-commit` |
+| `git-hooks` | `lefthook.yml`, `.config/lefthook/`, `.lefthook/commit-msg/praetor-message.sh`, `.config/agent/checkpoint.json`, `.config/agent/hooks/block_evasion.py`, `.config/agent/hooks/shell_words.py`, the installed `.git/hooks/pre-commit` |
 | `agent-hooks` | the hook settings of `.claude/settings.json`, `.gemini/settings.json` and `.codex/hooks.json` for the clients `agent_clients` selects |
 
 The `asdecided` step and its export and pin-check commands are described in
@@ -1014,12 +1014,14 @@ does not trigger CI for a pull request description edit. An explicit `false`
 keeps the summary in the description (`TestCodeRabbitSummaryPlacement`).
 
 The `reviews.path_instructions` list gets one entry with the path `**`. Its
-instructions tell CodeRabbit that a green run of the CI job whose step runs `make verify-all`
-on the pull request head answers a request to run that target only when that step ran and
-passed (a run that skipped the step is no evidence), and that the turn-end rules in
-`AGENTS.md` and `CLAUDE.md` bind coding agents, not the reviewer. Adoption adds the entry only
-when no existing entry has the path `**`, so a global instruction the repository wrote stays as
-written; every existing entry needs string `path` and `instructions` fields with instructions of
+instructions name the checks on the pull request head as the CI evidence. If a workflow step runs
+`make verify-all`, a green run of its job answers a request to run that target only when that step
+ran and passed. The text claims no such step, so it holds in every repository. It also says that
+the turn-end rules in `AGENTS.md` and `CLAUDE.md` bind coding agents, not the reviewer. Adoption
+adds the entry only when no existing entry has the path `**`. An entry that begins with the text
+adoption wrote before, which named a step in every repository, gets the present one
+(`TestCodeRabbitCIEvidenceRefresh`); any other global instruction stays as written. Every existing
+entry needs string `path` and `instructions` fields with instructions of
 at most 20000 characters (schema v2), or adoption stops and names the entry
 (`TestCodeRabbitCIEvidenceKeepsUserGlobal`, `TestCodeRabbitCIEvidenceRefusesMalformed`,
 `TestCodeRabbitCIEvidenceInstructionLimit`).

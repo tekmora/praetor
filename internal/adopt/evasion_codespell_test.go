@@ -8,11 +8,11 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// Positive: the emitted block_evasion.py contains no codespell-flagged word fragments
+// Positive: the emitted block_evasion.py and shell_words.py contain no codespell-flagged word fragments
 // codespell:ignore-next-line grap
-// like "grap", and passes codespell cleanly when codespell is installed on PATH.
+// like "grap", and pass codespell cleanly when codespell is installed on PATH.
 func TestBlockEvasionPY_3D_Positive_CodespellClean(t *testing.T) {
-	rendered := buildBlockEvasionPY()
+	rendered := buildBlockEvasionPY() + evasionShellWords
 	// codespell:ignore-next-line grap
 	if strings.Contains(rendered, `r"hql\b`) || strings.Contains(rendered, `grap"`) {
 		t.Fatalf("buildBlockEvasionPY contains word fragment 'grap'/'hql' split across literals")
@@ -27,7 +27,7 @@ func TestBlockEvasionPY_3D_Positive_CodespellClean(t *testing.T) {
 	}
 	out, err := util.RunCommand(stdinCtx, "", codespellPath, "-")
 	if err != nil {
-		t.Fatalf("codespell reported issues on buildBlockEvasionPY(): %v\noutput:\n%s", err, out)
+		t.Fatalf("codespell reported issues on the emitted hook scripts: %v\noutput:\n%s", err, out)
 	}
 }
 

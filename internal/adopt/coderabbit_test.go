@@ -52,7 +52,7 @@ func assertCodeRabbitCIEvidence(t *testing.T, text string) {
 		if len([]rune(entry.Instructions)) > 20000 {
 			t.Fatal("review guidance exceeds schema maxLength 20000")
 		}
-		for _, want := range []string{"CI verification job", ".github/workflows", "make verify-all", "green run", "pull request head", "AGENTS.md", "CLAUDE.md", "coding agents", "ran and passed", "step was skipped", "not the CodeRabbit reviewer"} {
+		for _, want := range []string{"CI evidence", "If a step", ".github/workflows", "make verify-all", "green run", "pull request head", "AGENTS.md", "CLAUDE.md", "coding agents", "ran and passed", "step was skipped", "not the CodeRabbit reviewer"} {
 			if !strings.Contains(entry.Instructions, want) {
 				t.Errorf("review guidance missing %q: %s", want, entry.Instructions)
 			}
@@ -96,6 +96,31 @@ func TestCodeRabbitCIEvidenceKeepsUserGlobal(t *testing.T) {
 	got, err := mergeCodeRabbit(t.Context(), []byte(initial))
 	if err != nil || string(got) != initial {
 		t.Fatalf("user global instruction changed: %s, %v", got, err)
+	}
+}
+
+// TestCodeRabbitCIEvidenceRefresh replaces the former text, which names a step in every repository, and keeps what stands behind it.
+func TestCodeRabbitCIEvidenceRefresh(t *testing.T) {
+	block := func(text string) string {
+		return "|-\n        " + strings.ReplaceAll(strings.TrimSuffix(text, "\n"), "\n", "\n        ")
+	}
+	const tail = "turn-end rules bind coding agents working in this repository,\nnot the CodeRabbit reviewer.\nOur own line."
+	former := codeRabbitUserPolicy("instructions: " + block(codeRabbitFormerEvidence+tail))
+	got, err := mergeCodeRabbit(t.Context(), []byte(former))
+	if err != nil || strings.Contains(string(got), "Find it in") || !strings.Contains(string(got), "Our own line.") {
+		t.Fatalf("former text not refreshed: %s, %v", got, err)
+	}
+	assertCodeRabbitCIEvidence(t, string(got))
+	if again, err := mergeCodeRabbit(t.Context(), got); err != nil || string(again) != string(got) {
+		t.Fatalf("a second run changes the file: %s, %v", again, err)
+	}
+	for name, kept := range map[string]string{
+		"own text":     codeRabbitUserPolicy("instructions: " + block("Use the CI verification job of our own.")),
+		"another path": strings.Replace(former, "- path: '**'", "- path: '*.go'\n      instructions: keep\n    - path: '**'\n      instructions: keep\n    - path: '*.md'", 1),
+	} {
+		if got, err := mergeCodeRabbit(t.Context(), []byte(kept)); err != nil || string(got) != kept {
+			t.Errorf("%s changed: %s, %v", name, got, err)
+		}
 	}
 }
 

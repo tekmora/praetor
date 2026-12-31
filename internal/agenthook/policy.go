@@ -367,6 +367,7 @@ const (
 	shellCommands   shellKind = iota // commands
 	shellExpansions                  // a here-document with expansions
 	shellRun                         // a document that a program can run
+	shellForeign                     // a document that python, node, perl or ruby can run
 )
 
 // shellInput is one text to scan.
@@ -402,7 +403,9 @@ type shellSpans struct {
 	position, start, hereLines int
 	whole                      bool
 	// raw has the rule judge the text as it stands as well: a form was met that the reader does not know.
-	raw                            bool
+	raw bool
+	// foreign marks the program of an interpreter, which is no shell text.
+	foreign                        bool
 	uncertain                      bool
 	err                            error
 	judged                         []byte
@@ -440,6 +443,9 @@ func newShellSpans(command string) shellSpans {
 
 // commandSegments isolates short-flag scans; uncertain syntax retains the whole-command scan.
 func commandSegments(command string) ([]shellSpan, error) {
+	if shellPlainCommit.MatchString(command) {
+		return nil, nil
+	}
 	queue := []shellQueued{{input: shellInput{text: command}}}
 	seen := map[shellInput]bool{}
 	var parts []shellSpan
@@ -470,7 +476,7 @@ func unreadShellInputs(seen map[shellInput]bool, found []shellInput, depth int) 
 		}
 		seen[input] = true
 		level := depth
-		if input.kind == shellRun {
+		if input.kind == shellRun || input.kind == shellForeign {
 			level++
 		}
 		if level > shellNestingLimit {
@@ -482,8 +488,8 @@ func unreadShellInputs(seen map[shellInput]bool, found []shellInput, depth int) 
 }
 
 // scanDocumentCommands reads a document that a program can run; a text that is no shell is judged as it stands.
-func scanDocumentCommands(text string) ([]shellSpan, []shellInput, error) {
-	spans, nested, err := scanCommandSpans(text)
+func scanDocumentCommands(text string, foreign bool) ([]shellSpan, []shellInput, error) {
+	spans, nested, err := scanCommandSpans(text, foreign)
 	switch {
 	case errors.Is(err, errShellUnknownArguments):
 		// The text may only name the skip flag: the refusal says where such a text goes.
@@ -498,9 +504,9 @@ func scanDocumentCommands(text string) ([]shellSpan, []shellInput, error) {
 func scanShellInput(input shellInput) ([]shellSpan, []shellInput, error) {
 	switch input.kind {
 	case shellCommands:
-		return scanCommandSpans(input.text)
-	case shellRun:
-		return scanDocumentCommands(input.text)
+		return scanCommandSpans(input.text, false)
+	case shellRun, shellForeign:
+		return scanDocumentCommands(input.text, input.kind == shellForeign)
 	}
 	s := newShellSpans(input.text)
 	for s.position < len(s.command) {
@@ -547,12 +553,13 @@ func (s *shellSpans) documentStep() bool {
 	return true
 }
 
-// scanCommandSpans masks data operands and refuses unknown commit/am argument lists.
-func scanCommandSpans(command string) ([]shellSpan, []shellInput, error) {
+// scanCommandSpans masks data operands and refuses unknown commit/am argument lists. foreign marks a text that is no shell text.
+func scanCommandSpans(command string, foreign bool) ([]shellSpan, []shellInput, error) {
 	if !shellCommitPattern.MatchString(joinLineContinuations(command)) {
 		return []shellSpan{{command, readOnlyVetoPattern.MatchString(command)}}, nil, nil
 	}
 	s := newShellSpans(command)
+	s.foreign = foreign
 	s.whole = shellStatePattern.MatchString(command) || shellBoundaryVetoPattern.MatchString(command)
 	for s.position < len(command) {
 		if !s.step() || s.err != nil {
@@ -602,20 +609,25 @@ func (s *shellSpans) documentCommands() ([]shellInput, error) {
 	var found []shellInput
 	for _, body := range s.bodies {
 		if !listed.readsData(body.opener) {
-			found = append(found, s.documentInputs(body)...)
+			found = append(found, s.documentInputs(body, listed.readsForeign(body.opener))...)
 		}
 	}
 	return found, nil
 }
 
 // documentInputs are the readings of a document that a program can run: as written and, behind a bare delimiter, as its
-// receiver gets it.
-func (s *shellSpans) documentInputs(body shellBody) []shellInput {
+// receiver gets it. One that an interpreter can receive is read once more as its program.
+func (s *shellSpans) documentInputs(body shellBody, foreign bool) []shellInput {
 	text := s.command[body.start:body.end]
 	inputs := []shellInput{{text, shellRun}}
 	if body.expands && strings.Contains(text, `\`) {
 		unescaped := shellEscaped.ReplaceAllStringFunc(text, func(sign string) string { return strings.TrimPrefix(sign[1:], "\n") })
 		inputs = append(inputs, shellInput{strings.ReplaceAll(unescaped, `\-`, "-"), shellRun})
+	}
+	if foreign {
+		for _, input := range slices.Clone(inputs) {
+			inputs = append(inputs, shellInput{input.text, shellForeign})
+		}
 	}
 	return inputs
 }
@@ -1111,7 +1123,8 @@ func (s *shellSpans) redirection() bool {
 	}
 	redirect := shellRedirectPattern.FindString(rest)
 	s.position += len(redirect)
-	s.redirectData = len(s.stack) == 0 && !strings.ContainsAny(redirect, "0123456789-")
+	// In the program of an interpreter > opens no file, as in () => run(): the word stays.
+	s.redirectData = !s.foreign && len(s.stack) == 0 && !strings.ContainsAny(redirect, "0123456789-")
 	return true
 }
 

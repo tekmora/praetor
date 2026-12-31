@@ -86,6 +86,9 @@ func TestEmittedEvasionShellInputForms(t *testing.T) {
 	}
 }
 
+// evasionSignedLine is where the interceptor notes that options and a bare - follow a word.
+const evasionSignedLine = `signed = words[n] == "-" or (signed and bool(STDIN_OPTION.fullmatch(words[n])))`
+
 // evasionNestedDocuments is a commit inside depth here-documents, each run by a shell of its own.
 func evasionNestedDocuments(depth int) string {
 	var head, tail strings.Builder
@@ -107,8 +110,21 @@ func evasionShellInputMutants() []struct {
 		want                         int
 	}{
 		{"documents always data", "if commands.is_data(opener):", "if True:", "bash <<'EOF'" + flagged, 0},
-		{"every program reads data", "return name in DATA_PROGRAMS or INTERPRETER.fullmatch(name) is not None", "return True",
+		{"every program reads data", "return name in DATA_PROGRAMS", "return True",
 			"mytool <<'EOF'" + flagged, 0},
+		{"an interpreter reads data", "return name in DATA_PROGRAMS", "return name in DATA_PROGRAMS or name == 'python3'",
+			"python3 - <<'EOF'\nos.system('git commit -n -m x')\nEOF", 0},
+		{"an interpreter reads a shell text", "if commands.is_foreign(opener) else", "if False else",
+			"node <<'EOF'\nconst f = () => exec('git commit -n -m x')\nEOF", 0},
+		{"a shell reads no redirection", "if commands.is_foreign(opener) else", "if True else",
+			"bash <<'EOF'\ngit commit -q -m x > \"$log\" 2>&1\ntail -n 20 \"$log\"\nEOF", 2},
+		{"an interpreter's name counts as an operand", `n == 0 or words[n - 1] == "run" or signed`, "True",
+			"ssh node bash -s <<'EOF'\ngit commit -q -m x > \"$log\" 2>&1\ntail -n 20 commit.log\nEOF", 2},
+		{"any option behind an interpreter's name is enough", evasionSignedLine, `signed = words[n].startswith("-")`,
+			"ssh node -- bash -s <<'EOF'\ngit commit -q -m x > \"$log\" 2>&1\ntail -n 20 commit.log\nEOF", 2},
+		{"an interpreter gets the document of a shell in front of it", "if self.reading.setdefault(simple.pipe, True) and interprets(simple.words):",
+			"if self.reading.setdefault(simple.pipe, True) | True and interprets(simple.words):",
+			"ssh build bash -s <<'EOF' | python3 -c 'import sys'\ngit commit -q -m x > \"$log\" 2>&1\ntail -n 20 commit.log\nEOF", 2},
 		{"words are data behind any program", "or not self.direct:", "or False:",
 			`eval : git commit -m "'message'; git commit -n -m x"`, 0},
 		{"xargs hands nothing on", "if commands.appends(lambda text: commit_command(text, self.short_pattern)):", "if False:",
@@ -125,15 +141,15 @@ func evasionShellInputMutants() []struct {
 			"grep -e git -e commit -n README.md", 2},
 		{"grep judged as a commit", "if program(self.span_words) not in READERS:", "if True:",
 			"grep -rn -e git -e commit -n docs/*.md", 2},
-		{"a captured document stays data", "return False  # the text of this substitution travels on", "pass",
+		{"a captured document stays data", "travels = simple.place and not simple.place[2]", "travels = False",
 			"s=$(cat <<'EOF'" + flagged + "\n)\nbash -c \"$s\"", 0},
 		{"constructs not followed", "wide = wide or self.everywhere or simple.pipe in self.nesting", "wide = False",
 			"{ cat <<'EOF'" + flagged + "\n} | bash", 0},
-		{"wrappers hide the program", "    words = unwrapped(words)\n    word, at = command_word(words)\n    after",
-			"    word, at = command_word(words)\n    after", "nice -n 19 python3 - <<'EOF'\nprint('git commit -n')\nEOF", 2},
+		{"wrappers hide the program", "    words = unwrapped(words)\n    word, at = command_word(words)\n    name, args",
+			"    word, at = command_word(words)\n    name, args", "nice -n 19 cat - <<'EOF'\ngit commit -n is refused\nEOF", 2},
 		{"git can be redefined", `spans.raw |= REDEFINES_GIT.search("".join(spans.skeleton)) is not None`, "pass",
 			`git() { eval "$*"; }; git commit -m "'a; git commit -n'"`, 0},
-		{"no document nesting bound", "if depth + (kind == BODY) > CommandSpans.nesting_limit:", "if False:",
+		{"no document nesting bound", "if depth + (kind >= BODY) > CommandSpans.nesting_limit:", "if False:",
 			evasionNestedDocuments(17), 0},
 		{"an unread body is not judged", "        return [(text, True)], []\n", "        return [], []\n",
 			"mytool <<'EOF'\ndon't run git commit -n -m x\nEOF", 0},
@@ -178,7 +194,7 @@ func evasionShellReviewMutants() []struct {
 		{"exec hides behind a wrapper", "name = bare(program(unwrapped(simple.words)))", "name = program(simple.words)",
 			"command exec > >(bash)\ncat <<'EOF'" + flagged, 0},
 		{"a message defines git", `REDEFINES_GIT.search("".join(spans.skeleton))`, "REDEFINES_GIT.search(command)",
-			"git commit -m 'document alias git handling, -n too'", 2},
+			"git commit -m 'document alias git handling, -n too'; true", 2},
 		{"any option takes a message", "if not whole or option.fullmatch(before) is None:", "if False:",
 			`git commit --trailer "$(cat <<'EOF'` + flagged + "\n)\"", 0},
 		{"any program takes a message", `simple.sends = name in ("git", "gh") and reads_data(words)`, "simple.sends = True",
@@ -189,16 +205,77 @@ func evasionShellReviewMutants() []struct {
 			`cat <<'EOF' | echo "$(bash)"` + flagged, 0},
 		{"eval words are no commands", "self.redefines |= REDEFINES_GIT.search(text) is not None", "pass",
 			`eval 'git() { eval "$*"; }'` + "\n" + `git : git commit -m "'m'; git commit -n -m x"`, 0},
-		{"a document is read as written", `found.append((unescaped.replace("\\-", "-"), BODY))`, "pass",
+		{"a document is read as written", `found.extend((text.replace("\\-", "-"), kind) for kind in kinds)`, "pass",
 			"bash <<EOF\ngit commit \\\\-n -m x\nEOF", 0},
-		{"env names no program", `"-C", "--chdir", "-a", "--argv0"),`, `"-C", "--chdir"),`,
+		{"env names no program", `"-u --unset -C --chdir -a --argv0"`, `"-u --unset -C --chdir"`,
 			"env -a cat bash <<'EOF'" + flagged, 0},
 		{"the mark does not decide", "return not replaced_in_data(mark, operands)", "pass",
-			fed + "xargs -I{} git commit {} -m y --", 0},
+			fed + "xargs -I% git commit % -m y --", 0},
 		{"a value of xargs is a program", "skip = not skip and XARGS_TAKES.fullmatch(word) is not None", "skip = False",
 			"xargs -a echo git commit -m y", 0},
 		{"every option before -- takes a value", "if not value or NO_VALUE.fullmatch(before):", "if not value:",
 			"true | xargs git commit -a --", 2},
 		{"time takes no option", `"! -p {`, `"! {`, "time -p cat <<'EOF'" + flagged, 2},
+	}
+}
+
+// evasionTravelMutants loosen or tighten one part of the rule for the text of a written file: what a substitution hands on, and what
+// a copy is made from.
+func evasionTravelMutants() []struct {
+	name, before, after, command string
+	want                         int
+} {
+	const script = "cat > r.sh <<'EOF'\ngit commit -n -m x\nEOF\n"
+	const message = "cat > m <<'EOF'\nfix: a text about git commit -n\nEOF\n"
+	return []struct {
+		name, before, after, command string
+		want                         int
+	}{
+		{"every program shows its text", `in ("echo", "test", "[")`, "is not None", script + "x=$(cat r.sh); $x", 0},
+		{"what is shown travels", "return not shown or bool(", "return True or bool(", message + "echo \"$(head -1 m)\"; git commit -F m", 2},
+		{"a count travels", `== "wc":`, `== "":`, message + "n=$(wc -c < m); git commit -F m", 2},
+		{"a shown text written on is shown", "            or self.made[simple.parent]\n", "", script + "echo \"$(cat r.sh)\" > s; . ./s", 0},
+		{"the last word is no command", "            or self.recalls\n", "", script + "echo \"$(cat r.sh)\"; $_", 0},
+		{"no copy is followed", "        self.follow_copies(ran)\n", "",
+			strings.ReplaceAll(script, "r.sh", "a") + "cp a r.sh; bash r.sh", 0},
+		{"a copy into a folder has no name", "return operands[1:] + [", "return operands[1:] or [",
+			strings.ReplaceAll(script, "r.sh", "a") + "cp a d/; bash d/a", 0},
+	}
+}
+
+// evasionBotPointMutants plants one defect each in the rules for the forms a bot review of an adopter found: an editor that runs
+// its input, a written file that runs, a plain commit, the end of the options and the reading of an interpreter's options.
+func evasionBotPointMutants() []struct {
+	name, before, after, command string
+	want                         int
+} {
+	const flagged = " <<'EOF'\ngit commit -n -m x\nEOF"
+	const program = " <<'EOF'\nimport os\nok = 0 > os.system('git commit -n -m x')\nEOF"
+	const loop = "for h in a b; do ssh \"$h\" bash -s <<'EOF'\ngit commit -q -m x > \"$log\" 2>&1\ntail -n 20 commit.log\nEOF\ndone; "
+	return []struct {
+		name, before, after, command string
+		want                         int
+	}{
+		{"an editor reads data", "if editors and starts_editor(s.words)}", "if False}",
+			"git -c core.editor='sh -s' config --edit" + flagged, 0},
+		{"an interpreter as editor reads a shell text", "self.interpreting |= edited if foreign", "self.interpreting |= set() if foreign",
+			"VISUAL=python3 git notes add" + program, 0},
+		{"a message keeps no editor closed", "quiet = message and any(", "quiet = False and any(",
+			"GIT_EDITOR=sh git commit -F - <<'EOF'\ngit commit -n is refused\nEOF", 2},
+		{"a written file is never run", "self.reading[simple.pipe] &= not found", "self.reading[simple.pipe] &= True",
+			"cat > r.sh" + flagged + "\nbash r.sh", 0},
+		{"a path is no program", `files = {first_name} if "/" in first else set()`, "files = set()",
+			"cat > ./test" + flagged + "\n./test", 0},
+		{"a plain commit is scanned", "if PLAIN_COMMIT.fullmatch(command):", "if False:", `git commit -m "u" -- docs/*.md`, 2},
+		{"a plain commit has something behind it", "if PLAIN_COMMIT.fullmatch(command):", "if PLAIN_COMMIT.match(command):",
+			"git commit -m x; git commit -n -m y", 0},
+		{"a copy is read once", "if index in seen and (seen[index] or not foreign):", "if index in seen:",
+			"cat > src <<'E'\nx => git commit -n -m x\nE\ncp src x; python3 y; sh x; cp x y", 0},
+		{"a program that reads data interprets", "if reads_data(words) or words[:2] in", "if words[:2] in",
+			loop + "grep run node docs", 2},
+		{"only the word in front of the input sign counts", evasionSignedLine, `signed = words[n] == "-"`,
+			"docker exec -i c python3 -u -" + program, 0},
+		{"a unicode blank ends an option", `r"--?[^ \t\n-][^ \t\n]*"`, `r"--?[^\s-]\S*"`,
+			"docker exec -i c python3 -Wx\u00a0y -" + program, 0},
 	}
 }
