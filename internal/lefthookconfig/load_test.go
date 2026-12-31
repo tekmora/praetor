@@ -1,6 +1,7 @@
 package lefthookconfig
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -374,38 +375,20 @@ func TestLoad_Boundary_EveryKeyOfTheSchema(t *testing.T) {
 
 // Boundary: the table above holds the keys of the pinned release's schema, no more and no fewer.
 func TestSchemaKeys_Boundary_MatchThePinnedSchema(t *testing.T) {
-	out, err := util.RunCommand(t.Context(), filepath.Join("..", "..", "tools", "lefthook"), "go", "list", "-m",
-		"-f", "{{.Version}}|{{.Dir}}", "github.com/evilmartians/lefthook/v2")
-	if err != nil {
-		t.Fatalf("go list: %v: %s", err, out)
-	}
-	version, dir, _ := strings.Cut(strings.TrimSpace(out), "|")
-	if version != "v"+Release {
-		t.Fatalf("tools/lefthook pins %s: judge the keys of its schema again (Release, schemaKeys, plainSettings)", version)
-	}
-	if dir == "" {
-		t.Skip("lefthook " + version + " is not in the module cache; " +
-			"go install -C tools/lefthook github.com/evilmartians/lefthook/v2 fetches it")
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "schema.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var schema struct {
-		Properties map[string]struct {
-			Ref string `json:"$ref"`
-		} `json:"properties"`
-	}
-	if err := json.Unmarshal(data, &schema); err != nil {
-		t.Fatal(err)
-	}
-	var found []string
+	schema := pinnedSchema(t)
+	var found, hooks []string
 	for key, property := range schema.Properties {
-		if property.Ref != "#/$defs/Hook" {
+		if property.Ref == "#/$defs/Hook" {
+			hooks = append(hooks, key)
+		} else {
 			found = append(found, key)
 		}
 	}
 	slices.Sort(found)
+	slices.Sort(hooks)
+	if want := slices.Sorted(maps.Keys(gitHooks)); !slices.Equal(hooks, want) {
+		t.Errorf("schema hooks %q, judged %q", hooks, want)
+	}
 	if want := slices.Sorted(maps.Keys(schemaKeys)); !slices.Equal(found, want) {
 		t.Fatalf("schema keys %q, judged %q", found, want)
 	}
@@ -505,4 +488,80 @@ func TestShown_Boundary(t *testing.T) {
 	if got := Shown("a\n  b\tc"); got != "a b c" {
 		t.Errorf("lines: %q", got)
 	}
+}
+
+// lefthookSchema is the part of a release's schema.json that names keys.
+type lefthookSchema struct {
+	Properties map[string]struct {
+		Ref string `json:"$ref"`
+	} `json:"properties"`
+	Defs map[string]struct {
+		Properties map[string]any `json:"properties"`
+	} `json:"$defs"`
+}
+
+// pinnedLefthook is the version tools/lefthook pins and the folder of its source, and skips where that is not in the module cache.
+func pinnedLefthook(t *testing.T) (version, dir string) {
+	t.Helper()
+	out, err := util.RunCommand(t.Context(), filepath.Join("..", "..", "tools", "lefthook"), "go", "list", "-m",
+		"-f", "{{.Version}}|{{.Dir}}", "github.com/evilmartians/lefthook/v2")
+	if err != nil {
+		t.Fatalf("go list: %v: %s", err, out)
+	}
+	version, dir, _ = strings.Cut(strings.TrimSpace(out), "|")
+	if version != "v"+Release {
+		t.Fatalf("tools/lefthook pins %s: judge the keys of its schema again (Release, schemaKeys, plainSettings)", version)
+	}
+	if dir == "" {
+		t.Skip("lefthook " + version + " is not in the module cache; " +
+			"go install -C tools/lefthook github.com/evilmartians/lefthook/v2 fetches it")
+	}
+	return version, dir
+}
+
+// pinnedSchema reads the schema of the pinned release.
+func pinnedSchema(t *testing.T) lefthookSchema {
+	t.Helper()
+	_, dir := pinnedLefthook(t)
+	data, err := os.ReadFile(filepath.Join(dir, "schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema lefthookSchema
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	return schema
+}
+
+// Boundary: the types Misread decodes into hold the keys of the pinned release's schema, no more and no fewer.
+func TestDecoded_Boundary_MatchThePinnedSchema(t *testing.T) {
+	schema := pinnedSchema(t)
+	for name, value := range map[string]any{
+		"Hook": decodedHook{}, "Job": decodedJob{}, "Group": decodedGroup{}, "Command": decodedCommand{}, "Script": decodedScript{},
+		"SetupInstruction": decodedSetup{}, "Remote": decodedRemote{}, "AI": decodedAI{},
+	} {
+		want := slices.Sorted(maps.Keys(schema.Defs[name].Properties))
+		if got := decodedKeys(reflect.TypeOf(value)); !slices.Equal(got, want) {
+			t.Errorf("%s: decoded %q, schema %q", name, got, want)
+		}
+	}
+	settings := decodedKeys(reflect.TypeOf(decodedSettings{}))
+	for _, key := range slices.Sorted(maps.Keys(schemaKeys)) {
+		if key != "$schema" && !slices.Contains(settings, key) {
+			t.Errorf("setting %s is not decoded", key)
+		}
+	}
+}
+
+// decodedKeys lists the keys of a type, those of the types it takes in included. A field without a tag has its name in small letters.
+func decodedKeys(of reflect.Type) []string {
+	var keys []string
+	for _, field := range reflect.VisibleFields(of) {
+		if !field.Anonymous {
+			keys = append(keys, cmp.Or(field.Tag.Get("koanf"), strings.ToLower(field.Name)))
+		}
+	}
+	slices.Sort(keys)
+	return keys
 }

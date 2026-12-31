@@ -378,9 +378,10 @@ func TestAuditLefthook_Negative_RefusedHook(t *testing.T) {
 			}
 		})
 	}
-	for name, body := range map[string]string{"run in another case": governanceJobs + "    own:\n      Run: make own\n",
+	for name, body := range map[string]string{
 		"skipped group":   listJobs + "    - {name: more, skip: true, group: {jobs: [{name: x}]}}\n",
-		"entry is a text": listJobs + "    - make\n"} {
+		"entry is a text": listJobs + "    - make\n",
+	} {
 		t.Run(name, func(t *testing.T) {
 			mustVerify(t, lefthookRepo(t, mainFile(body)))
 			if _, code := runPreCommit(t, mainFile(body)); code != 0 {

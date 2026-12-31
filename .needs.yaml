@@ -10,6 +10,7 @@ go_version: "1.27"
 capabilities:
     required:
         - telemetry.logging
+        - custom.github_com_go_viper_mapstructure_v2
         - config.toml
         - custom.github_com_santhosh_tekuri_jsonschema_v6
         - custom.github_com_yuin_goldmark
@@ -104,6 +105,13 @@ capabilities:
         - ast.analyzer
         - telemetry.logging
 dependencies:
+    - package: github.com/go-viper/mapstructure/v2
+      version: v2.6.0
+      language: go
+      ecosystem: go
+      capability: custom.github_com_go_viper_mapstructure_v2
+      status: gap
+      notes: Third-party package without a target framework equivalent
     - package: github.com/pelletier/go-toml/v2
       version: v2.4.3
       language: go
@@ -716,7 +724,7 @@ standard_library_imports:
 readiness:
     basis: not-configured
     score: 0
-    total_third_party_deps: 86
+    total_third_party_deps: 87
     covered_deps: 0
-    gap_deps: 86
-updated_at: 2026-12-30T23:33:43.356141913Z
+    gap_deps: 87
+updated_at: 2026-12-31T03:10:24.026889296Z

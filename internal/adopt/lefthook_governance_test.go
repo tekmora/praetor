@@ -420,3 +420,165 @@ func TestAuditInstalledGitHook_LefthookVerdicts(t *testing.T) {
 		t.Errorf("fallback: %q, %v", got, err)
 	}
 }
+
+// Boundary (review of 2399): a redirection to a descriptor that may not be open fails before the call.
+func TestAuditLefthook_Boundary_RedirectionToAnUnknownDescriptor(t *testing.T) {
+	for _, run := range []string{auditCall + " 2>&9", auditCall + " >&3", auditCall + " 1>&0"} {
+		mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: auditWith(run)}), "'praetorctl audit'")
+	}
+}
+
+// Negative (reviews of 2399): lefthook fails every hook of a file with a value it cannot decode, wherever the value stands, and an entry
+// behind the bound of the audit can stop the calls.
+func TestAuditLefthook_Negative_ValueLefthookCannotRead(t *testing.T) {
+	lint := func(keys string) string { return governanceJobs + "    lint:\n      run: golangci-lint run\n" + keys }
+	const setting, hook = "a setting of lefthook.yml", "a value of "
+	for body, want := range map[string]string{
+		strings.Replace(governanceJobs, "pre-commit:\n", "pre-commit:\n  parallel: bad\n", 1): hook + "pre-commit,",
+		lint("      stage_fixed: soon\n"):                                                           hook + "pre-commit/commands/lint",
+		lint("      skip: true\n      priority: first\n"):                                           hook + "pre-commit/commands/lint",
+		governanceJobs + "  jobs: ['golangci-lint run']\n":                                          hook + "pre-commit,",
+		governanceJobs + "  jobs: [{group: {jobs: [{run: gofmt -l .}, golangci-lint run]}}]\n":      hook + "pre-commit,",
+		governanceJobs + "  jobs: [{name: more, group: {piped: [1], jobs: [{run: gofmt -l .}]}}]\n": hook + "pre-commit,",
+		governanceJobs + "pre-push: {parallel: bad}\n":                                              hook + "pre-push,",
+		governanceJobs + "post-merge: {follow: sure}\n":                                             hook + "post-merge,",
+		governanceJobs + "commit-msg: {exclude_tags: {a: b}}\n":                                     hook + "commit-msg,",
+		governanceJobs + "pre-push: {setup: bad, commands: {t: {run: make t}}}\n":                   hook + "pre-push,",
+		governanceJobs + "pre-push: {setup: ['go mod download']}\n":                                 hook + "pre-push,",
+		governanceJobs + "pre-push: {commands: {t: go test ./...}}\n":                               hook + "pre-push/commands/t",
+		governanceJobs + "pre-push: {scripts: {a.sh: sh}}\n":                                        hook + "pre-push/scripts/a.sh",
+		governanceJobs + "own-hook: {commands: {t: {run: make t, timeout: long}}}\n":                hook + "own-hook/commands/t",
+		governanceJobs + "no_tty: yes please\n":                                                     setting,
+		governanceJobs + "assert_lefthook_installed: abc\n":                                         setting,
+		governanceJobs + "source_dir: [a]\n":                                                        setting,
+		governanceJobs + "templates: {x: [a]}\n":                                                    setting,
+		governanceJobs + "ai: abc\n":                                                                setting,
+	} {
+		t.Run(body[max(0, len(body)-60):], func(t *testing.T) { mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: body}), want) })
+	}
+}
+
+// Positive (reviews of 2399): what lefthook converts or does not read stays verified, and so do as many jobs as the audit reads. Boundary: one
+// more job, in a group as well, is a warning, and groups are no jobs.
+func TestAuditLefthook_Boundary_ValuesAndJobsItReads(t *testing.T) {
+	verified := map[string]string{
+		"converted": strings.Replace(governanceJobs, "pre-commit:\n", "pre-commit:\n  parallel: \"true\"\n  fail_on_changes: false\n", 1) +
+			"    lint:\n      run: golangci-lint run\n      timeout: 15s\n      priority: \"3\"\n      env: {CI: 1}\n",
+		"dropped entry":   governanceJobs + "  jobs: [make, {run: gofmt -l .}]\n",
+		"unread keys":     governanceJobs + "pre-push: {root: [a], jobs: [{run: gofmt -l ., priority: first}]}\nown: {parallel: bad}\n",
+		"most jobs":       governanceJobs + manyJobs(maxLefthookJobs-2),
+		"most run lines":  governanceJobs + "  jobs: [" + strings.Repeat(besideGroup, maxLefthookJobs-2) + "]\n",
+		"one-job groups":  governanceJobs + "  jobs: [" + strings.Repeat("{group: {jobs: [{run: gofmt -l .}]}}, ", 200) + "]\n",
+		"settings it has": governanceJobs + "no_tty: \"1\"\ncolors: [x]\noutput: {a: b}\nmin_version: 2.1\n",
+	}
+	for name, body := range verified {
+		t.Run(name, func(t *testing.T) { mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: body})) })
+	}
+	for name, body := range map[string]string{
+		"one job more": governanceJobs + manyJobs(maxLefthookJobs-1),
+		"group unread": governanceJobs + "  jobs: [" + strings.Repeat("{run: gofmt -l ., group: {jobs: []}}, ", maxLefthookJobs-1) + "]\n",
+		"run line":     governanceJobs + "  jobs: [" + strings.Repeat(besideGroup, maxLefthookJobs-1) + "]\n",
+		"script":       governanceJobs + "  jobs: [" + strings.Repeat("{script: a.sh, runner: sh, group: {jobs: []}}, ", maxLefthookJobs-1) + "]\n",
+		"in a group":   governanceJobs + manyJobs(maxLefthookJobs-3) + "  jobs: [{group: {jobs: [{run: gofmt -l .}, {run: gofmt -l .}]}}]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: body}), "pre-commit holds more than 512 jobs")
+		})
+	}
+}
+
+// Lefthook takes a key in any letter case, and an entry can hold it twice. The audit reads the documented spelling alone, so any other one
+// is a warning, in a group as well. The names of commands and of variables are no keys.
+func TestAuditLefthook_KeysInOtherSpellings(t *testing.T) {
+	for _, job := range []string{
+		"{run: gofmt -l ., Run: \"\", group: {jobs: [{name: broken}]}}", "{group: {Jobs: [{name: broken}]}}", "{Group: {jobs: [{name: broken}]}}",
+		"{group: {jobs: [{RUN: gofmt -l .}]}}", "{Script: a.sh, runner: sh}", "{run: gofmt -l ., Group: {jobs: []}}", "{run: gofmt -l ., \"\u017fkip\": true}", "{run: gofmt -l ., group.jobs: []}",
+	} {
+		t.Run(job, func(t *testing.T) {
+			mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + job + "]\n"}), "is no spelling lefthook documents")
+		})
+	}
+	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  Jobs: [{name: broken}]\n"}), "is no spelling lefthook documents")
+	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "    lint: {run: gofmt -l ., Fail_Text: x}\n"}), "is no spelling lefthook documents")
+	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "    own: {Run: make own}\n"}), "is no spelling lefthook documents")
+	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  scripts: {a.sh: {Runner: sh}}\n"}), "is no spelling lefthook documents")
+	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "    Lint.Go: {run: gofmt -l ., env: {CI: 1, Path.X: a}}\n"}))
+}
+
+// Lefthook converts one job in the place of the list, a list in the place of a mapping and the like. The audit reads the documented form
+// alone, so any other one is a warning.
+func TestAuditLefthook_PartsInOtherForms(t *testing.T) {
+	const listed = "pre-commit:\n  jobs:\n    - {name: context-check, run: praetorctl compile-context --verify}\n    - {name: hiss-audit, run: praetorctl audit}\n"
+	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: listed}))
+	for body, want := range map[string]string{
+		governanceJobs + "  jobs: {name: broken}\n":                                "jobs that are no list",
+		governanceJobs + "  jobs: {run: gofmt -l ., Run: \"\"}\n":                  "jobs that are no list",
+		governanceJobs + "  jobs: {group: {jobs: [{name: broken}]}}\n":             "jobs that are no list",
+		governanceJobs + "  jobs: [{run: gofmt -l ., group: {jobs: {name: x}}}]\n": "jobs that are no list",
+		governanceJobs + "  jobs: [{run: gofmt -l ., group: [{jobs: []}]}]\n":      "unverified",
+		listed + "  commands: [{m: {}}]\n":                                         "commands that are no mapping",
+		listed + "  scripts: [{a.sh: {runner: sh}}]\n":                             "scripts that are no mapping",
+		listed + "  commands: {m: [{run: gofmt -l .}]}\n":                          "unverified",
+	} {
+		t.Run(body[len(body)-30:], func(t *testing.T) { mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: body}), want) })
+	}
+}
+
+// A hook larger than the audit reads to its end is a warning by its size, so nothing in it can hide behind the last entry that is read: not
+// behind a group lefthook drops, nor behind entries that start nothing. One entry less is read whole.
+func TestAuditLefthook_NothingHidesBehindTheBound(t *testing.T) {
+	const entries = 4 * maxLefthookJobs
+	const hidden = "{group: {jobs: [{run: gofmt -l ., Run: \"\", group: {jobs: [{name: broken}]}}]}}"
+	for name, jobs := range map[string]string{
+		"a dropped group": "{run: gofmt -l ., group: {jobs: [" + strings.Repeat("{}, ", entries) + "]}}, " + hidden,
+		"skipped groups":  strings.Repeat("{skip: true, group: {jobs: []}}, ", entries/2) + hidden,
+		"dropped texts":   strings.Repeat("make, ", entries) + hidden,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + jobs + "]\n"}), "2048 entries, which the audit does not read")
+		})
+	}
+	// The hook itself and its two commands count too, and a group with its entry makes two.
+	const empty = "{skip: true, group: {jobs: []}}, "
+	mustVerify(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + strings.Repeat(empty, entries/2-2) + "{run: gofmt -l .}]\n"}))
+	mustWarn(t, lefthookRepo(t, map[string]string{lefthookFile: governanceJobs + "  jobs: [" + strings.Repeat(empty, entries/2-1) + "{run: gofmt -l .}]\n"}), "2048 entries")
+}
+
+// besideGroup is a list entry that lefthook runs for its run line, whatever its group holds.
+const besideGroup = "{run: gofmt -l ., group: {jobs: [{run: gofmt -l .}]}}, "
+
+// manyJobs is count commands that call no engine.
+func manyJobs(count int) string {
+	var jobs strings.Builder
+	for i := range count {
+		fmt.Fprintf(&jobs, "    tool-%03d:\n      run: gofmt -l .\n", i)
+	}
+	return jobs.String()
+}
+
+// Negative (review of 2399): a value lefthook cannot read leaves the canonical policy unverified too.
+func TestAuditLefthook_Negative_CanonicalPolicyBesideAMisreadValue(t *testing.T) {
+	files := canonicalPolicyBundle(t)
+	files[lefthookFile] += "\npost-merge: {follow: sure}\n"
+	mustWarn(t, lefthookRepo(t, files), "a value of post-merge")
+}
+
+// Negative (review of 2399): an exclusion is read whole, so a governance job named at its end is off as it is for lefthook.
+func TestAuditLefthook_Negative_ExclusionBehindManyNames(t *testing.T) {
+	names := strings.Repeat("filler, ", maxLefthookJobs)
+	mustMiss(t, lefthookRepo(t, map[string]string{lefthookFile: strings.Replace(governanceJobs, "pre-commit:\n",
+		"pre-commit:\n  exclude_tags: ["+names+"context-check, hiss-audit]\n", 1)}), "no pre-commit job runs")
+}
+
+// Negative (review of 2399): a folder in the place of a script of the canonical policy leaves it unverified, and beside a verified
+// pre-commit framework it fails nothing.
+func TestAuditLefthook_Negative_CanonicalScriptIsAFolder(t *testing.T) {
+	files := canonicalPolicyBundle(t)
+	const script = ".config/lefthook/scripts/checks.py"
+	if _, held := files[script]; !held {
+		t.Fatalf("the bundle holds no %s", script)
+	}
+	delete(files, script)
+	files[script+"/keep"] = "x\n"
+	mustWarn(t, lefthookRepo(t, files), script+" cannot be read as a file")
+}

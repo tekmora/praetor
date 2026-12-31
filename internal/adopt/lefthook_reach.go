@@ -21,11 +21,12 @@ const maxRunLines = 64
 
 // engineLine matches a run line that is one engine call and nothing else: praetorctl or
 // standardsctl by name or path, or the hook launcher through sh or bash, then plain argument
-// words, then redirections to another descriptor or the null device, and at most one ";". Any
+// words, then redirections to standard output, standard error or the null device, and at most one
+// ";". The shell fails a redirection to any other descriptor that is not open, before the call. Any
 // other operator, a quote or an expansion does not match.
 var engineLine = regexp.MustCompile(`^((?:sh|bash) (?:\./)?` + regexp.QuoteMeta(engineLauncherFile) +
 	`|(?:[A-Za-z0-9_./-]*/)?(?:` + util.PraetorCLI + `|` + util.LegacyCLI + `)(?:\.exe)?)` +
-	`((?: [A-Za-z0-9_./=:,-]+)*?)(?: [0-9]?>&[0-9]| (?:[0-9]?>>?|<) ?/dev/null)*;?$`)
+	`((?: [A-Za-z0-9_./=:,-]+)*?)(?: [0-9]?>&[12]| (?:[0-9]?>>?|<) ?/dev/null)*;?$`)
 
 // engineCall returns the program and the arguments of a run entry that is one engine call and
 // nothing else (engineLine). Comment lines and a trailing comment change no exit status.

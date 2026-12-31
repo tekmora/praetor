@@ -891,7 +891,7 @@ pre-commit:
 - The `run` line is one engine call: `sh` or `bash` with `.config/lefthook/engine.sh`, or
   `praetorctl` or `standardsctl` by name, with `compile-context --verify` or `audit`
   (`--offline` allowed). Comment lines, a trailing comment, one closing `;` and redirections to
-  another descriptor or `/dev/null` may stand beside it.
+  descriptor 1 or 2 or to `/dev/null` may stand beside it.
 - The job holds only `name`, `run`, `fail_text`, `priority`, `tags`, `skip: false` and
   `only: true`; the hook only `commands`, `jobs`, `scripts`, `parallel`, `piped`, `follow`,
   `exclude_tags`, `fail_on_changes`, `fail_on_changes_diff`, `skip: false` and `only: true`.
@@ -902,8 +902,10 @@ pre-commit:
 - Lefthook does not refuse the hook. It fails every hook under a `min_version` above its own
   version or in another format; the audit asks the `lefthook` on `PATH` for its version, and
   takes 2.2.2 where none answers. It fails a hook with a job, a skipped one too, that is not one
-  run line, one script or one group with jobs, and a hook that is `parallel` and `piped`. Other
-  values lefthook cannot read, such as `priority: abc`, are not looked at.
+  run line, one script or one group with jobs, and a hook that is `parallel` and `piped`.
+- Lefthook can read every value: the audit decodes each hook and the settings of each file as
+  lefthook does. One value it refuses, in any hook, fails every hook. A section with a name of its
+  own is a hook when one of the files gives it `commands`, `scripts` or `jobs`.
 
 #### No job names the command
 
@@ -963,8 +965,10 @@ configuration.
 #### Everything else
 
 A warning, which names what stands in the way. Among others: a job that calls the command with a
-filter, a condition or other arguments; a script, a task runner, a wrapper or two calls in one
-line; another file that sets `pre-commit`, also when it only adds a formatter; a file that cannot
+filter, a condition or other arguments; a redirection to a descriptor other than 1 and 2; a
+script, a task runner, a wrapper or two calls in one line; a value that lefthook cannot read, such
+as `parallel: bad`; a hook with more than 512 jobs or 2048 list
+entries; another file that sets `pre-commit`, also when it only adds a formatter; a file that cannot
 be read; a `lefthook-local` file that runs something where there is neither a main
 configuration nor a `.pre-commit-config.yaml`; and an unedited file of an earlier release, which
 `praetorctl adopt` renews. The warning says nothing about whether the command runs. Remote

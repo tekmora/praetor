@@ -126,7 +126,7 @@ func generatedEarlier(ctx context.Context, rootDir string) bool {
 // held by the file holder.
 func judgeCanonical(ctx context.Context, at checkout, read *lefthookconfig.Configuration, holder lefthookconfig.Part,
 	push lefthookconfig.Started, reaches []commandReach) (lefthookVerdict, error) {
-	open := slices.Concat(openReasons(read, prePushHook, holder), at.version, read.Refused(prePushHook), read.Refused(preCommitHook))
+	open := slices.Concat(openReasons(read, prePushHook, holder), at.version, read.Refused(prePushHook), read.Refused(preCommitHook), read.Misread())
 	doubts, err := canonicalDoubts(ctx, at, read, open, push)
 	if err != nil {
 		return lefthookVerdict{}, err
@@ -172,7 +172,7 @@ func commandReaches(at checkout, read *lefthookconfig.Configuration) []commandRe
 	main := read.Main()
 	jobs := lefthookconfig.Active(main.Parsed, preCommitHook)
 	open := openReasons(read, preCommitHook, main)
-	refused := slices.Concat(at.version, read.Refused(preCommitHook))
+	refused := slices.Concat(at.version, read.Refused(preCommitHook), read.Misread())
 	reaches := make([]commandReach, 0, len(preCommitRequirements))
 	for _, requirement := range preCommitRequirements {
 		reach := commandReach{requirement: requirement, reasons: slices.Clone(open)}

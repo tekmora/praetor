@@ -76,11 +76,18 @@ func canonicalDoubts(ctx context.Context, at checkout, read *lefthookconfig.Conf
 		doubts = append(doubts, "started other than with runner: sh and use_stdin: true")
 	}
 	paths := slices.Sorted(maps.Keys(canonicalPolicyDigests))
-	digests, err := checkoutDigests(ctx, at.root, paths)
-	if err != nil {
-		return nil, err
+	var differing []string
+	for _, path := range paths {
+		digests, err := checkoutDigests(ctx, at.root, []string{path})
+		if ended := ctx.Err(); ended != nil {
+			return nil, ended
+		}
+		if err != nil { // a folder in its place, or no right to read it
+			doubts = append(doubts, path+" cannot be read as a file")
+		} else if digests[path] != canonicalPolicyDigests[path] {
+			differing = append(differing, path)
+		}
 	}
-	differing := slices.DeleteFunc(paths, func(path string) bool { return digests[path] == canonicalPolicyDigests[path] })
 	if len(differing) > 0 {
 		doubts = append(doubts, "own script: "+strings.Join(differing, ", ")+" is not this release's text")
 	}

@@ -110,19 +110,17 @@ func queued(list any, above []string) []entry {
 // (HISS-01: a queue, not a recursion).
 func appendActiveList(started []Started, hook string, pending []entry, exclude any) []Started {
 	excluded := nameSet(exclude)
+	numbered := namesByNumber(excluded)
 	for i := 0; i < maxGroupEntries && len(pending) > 0 && len(started) < MaxJobs; i++ {
 		job, above := asMap(pending[0].value), pending[0].above
 		pending = pending[1:]
 		if !starts(job, printedName(job), excluded) {
 			continue
 		}
-		// Lefthook runs the run line or the script of an entry and drops a group beside it, and
-		// passes over an empty one for the group (Controller.runJob in
-		// internal/run/controller/job.go of lefthook 2.2.2).
-		if job["group"] != nil && empty(job["run"]) && empty(job["script"]) {
+		if opensGroup(job) {
 			group := asMap(job["group"])
 			held := slices.Concat(above, limits(job, plainHolderKeys), withoutValue(job), limits(group, plainGroupKeys),
-				unreadExclusion(above, exclude, job), numberedExclusion(above, job, excluded))
+				unreadExclusion(above, exclude, job), numberedExclusion(above, job, numbered))
 			pending = append(queued(group["jobs"], held), pending...)
 			continue
 		}
@@ -136,6 +134,12 @@ func appendActiveList(started []Started, hook string, pending []entry, exclude a
 	return started
 }
 
+// opensGroup reports an entry that stands for the jobs of its group. Lefthook runs the run line or the script of an entry and drops a group
+// beside it, and passes over an empty one for the group (Controller.runJob in internal/run/controller/job.go of lefthook 2.2.2).
+func opensGroup(job map[string]any) bool {
+	return job["group"] != nil && empty(job["run"]) && empty(job["script"])
+}
+
 // printedName is the name by which exclude_tags finds an entry: its own, else its run line, else its script (Job.PrintableName in
 // internal/config/job.go of lefthook 2.2.2).
 func printedName(job map[string]any) string {
@@ -146,9 +150,18 @@ func printedName(job map[string]any) string {
 // and Active does not count places.
 const numberedLimit = "a group without a name beside exclude_tags that names a group by its number"
 
+// namesByNumber reports an exclude_tags that names a group by its place.
+func namesByNumber(excluded map[string]bool) bool {
+	for name := range excluded {
+		if strings.HasPrefix(name, "group (") {
+			return true
+		}
+	}
+	return false
+}
+
 // numberedExclusion is numberedLimit for a group that exclude_tags may name by its place, unless the limits above hold it already.
-func numberedExclusion(above []string, job map[string]any, excluded map[string]bool) []string {
-	numbered := slices.ContainsFunc(slices.Collect(maps.Keys(excluded)), func(name string) bool { return strings.HasPrefix(name, "group (") })
+func numberedExclusion(above []string, job map[string]any, numbered bool) []string {
 	if !numbered || printedName(job) != "" || slices.Contains(above, numberedLimit) {
 		return nil
 	}
@@ -280,7 +293,8 @@ func (c *Configuration) Refused(hook string) []string {
 	for i := range places {
 		places[i] = Shown(places[i]) + " is not one run line, script or group with jobs, so lefthook fails the hook"
 	}
-	if section["parallel"] == true && section["piped"] == true {
+	var set decodedHook // what lefthook reads of "true" or 1
+	if decodes(map[string]any{"parallel": section["parallel"], "piped": section["piped"]}, &set) && set.Parallel && set.Piped {
 		places = append(places, hook+" is parallel and piped, so lefthook fails it")
 	}
 	return places
@@ -358,7 +372,7 @@ func nameSet(value any) map[string]bool {
 		entries = []any{value}
 	}
 	names := map[string]bool{}
-	for i := 0; i < len(entries) && i < MaxJobs; i++ {
+	for i := range entries { // all of them: a name left out here would leave a job that lefthook skips without a limit
 		if name, isString := entries[i].(string); isString {
 			names[name] = true
 		}

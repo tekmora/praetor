@@ -36,6 +36,8 @@ var (
 	restage = regexp.MustCompile(`&& *git add(?: +[A-Za-z0-9_./*{}-]+)* *$`)
 	// programFlags hand go a program of the caller's to run.
 	programFlags = regexp.MustCompile(`^--?(?:exec|toolexec|vettool)(?:=|$)`)
+	// quotes go before the words are looked at, as the shell takes them off.
+	quotes = strings.NewReplacer("'", "", `"`, "")
 )
 
 // engineFree reports a run text that is one command of a tool in engineFreeTools: one line with
@@ -47,7 +49,7 @@ func engineFree(run string, templates []string) bool {
 	if len(lines) != 1 || slices.ContainsFunc(templates, func(name string) bool { return strings.Contains(run, "{"+name+"}") }) {
 		return false
 	}
-	command := filePlaceholders.ReplaceAllString(restage.ReplaceAllString(lines[0], ""), "")
+	command := quotes.Replace(filePlaceholders.ReplaceAllString(restage.ReplaceAllString(lines[0], ""), ""))
 	words := strings.FieldsFunc(command, shellBlank)
 	if len(words) == 0 || strings.ContainsAny(command, ";&|<>$`(){}\\") || slices.ContainsFunc(words, programFlags.MatchString) {
 		return false

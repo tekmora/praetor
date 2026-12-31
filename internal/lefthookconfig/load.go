@@ -210,6 +210,82 @@ func (l *loader) add(ctx context.Context, name string) []string {
 	return l.extendsList(part.Parsed)
 }
 
+// maxYAMLValues bounds the lists and mappings of one file that stringKeys visits (HISS-02).
+const maxYAMLValues = contextopt.MaxSourceBytes
+
+// stringKeys gives the mappings below doc text for keys, as lefthook does when it loads a file (IntfaceKeysToStrings of koanf): YAML reads
+// one with a number or a date among its keys as another type, and the mapping would count as none. A list directly in a list stays as it is,
+// as there.
+func stringKeys(doc map[string]any, limit int) error {
+	pending := []any{doc}
+	for seen := 0; len(pending) > 0; seen++ {
+		if seen >= limit {
+			return fmt.Errorf("it holds more than %d lists and mappings", limit)
+		}
+		held := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		items, err := itemsWithTextKeys(held)
+		if err != nil {
+			return err
+		}
+		pending = append(pending, items...)
+	}
+	return nil
+}
+
+// itemsWithTextKeys puts each mapping that held holds into it with text for keys, and returns the mappings of held, and the lists of a mapping.
+func itemsWithTextKeys(held any) ([]any, error) {
+	if list, listed := held.([]any); listed {
+		return mappingsWithTextKeys(list)
+	}
+	var items []any
+	mapping := asMap(held)
+	for key, item := range mapping {
+		text, err := withTextKeys(item)
+		if err != nil {
+			return nil, err
+		}
+		mapping[key] = text
+		if _, listed := text.([]any); listed || asMap(text) != nil {
+			items = append(items, text)
+		}
+	}
+	return items, nil
+}
+
+// mappingsWithTextKeys is itemsWithTextKeys for a list.
+func mappingsWithTextKeys(list []any) ([]any, error) {
+	var items []any
+	for i, item := range list {
+		text, err := withTextKeys(item)
+		if err != nil {
+			return nil, err
+		}
+		list[i] = text
+		if asMap(text) != nil {
+			items = append(items, text)
+		}
+	}
+	return items, nil
+}
+
+// withTextKeys is value with text for its own keys when it is a mapping with others, and value itself when it is none.
+func withTextKeys(value any) (any, error) {
+	mapping, mixed := value.(map[any]any)
+	if !mixed {
+		return value, nil
+	}
+	text := make(map[string]any, len(mapping))
+	for key, item := range mapping {
+		name := fmt.Sprint(key)
+		if _, twice := text[name]; twice {
+			return nil, fmt.Errorf("the key %s stands there twice", Shown(name))
+		}
+		text[name] = item
+	}
+	return text, nil
+}
+
 // yamlShared matches where YAML can hold a merge key or an anchor. It also matches other text
 // with that shape.
 var yamlShared = regexp.MustCompile(`(?m)<<|(?:^|[\s\[{,:])&[^\s&]`)
@@ -228,7 +304,9 @@ func (l *loader) parse(ctx context.Context, name string) (Part, error) {
 	switch path.Ext(name) {
 	case ".yml", ".yaml":
 		part.Shared = yamlShared.Match(data)
-		err = util.DecodeYAMLDocument(data, &doc, util.YAMLDocumentOptions{AllowEmpty: true})
+		if err = util.DecodeYAMLDocument(data, &doc, util.YAMLDocumentOptions{AllowEmpty: true}); err == nil {
+			err = stringKeys(doc, maxYAMLValues)
+		}
 	case ".toml":
 		err = util.DecodeTOML(name, data, &doc)
 	case ".jsonc":

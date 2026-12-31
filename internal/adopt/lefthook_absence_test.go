@@ -43,7 +43,7 @@ func TestAuditLefthook_Positive_ProvenAbsent(t *testing.T) {
 func TestAuditLefthook_Negative_AbsenceNotProven(t *testing.T) {
 	for _, run := range []string{
 		"true", "make gate", "npm run gate", "sh scripts/gov.sh", "bash scripts/gov.ksh", "./gofmt", "go run ./tools/gate",
-		"go generate ./...", "go test -exec ./gate.sh ./...", "go build -toolexec=./gate.sh .", "go -C tools test",
+		"go generate ./...", "go test -exec ./gate.sh ./...", "go test '-exec=./gate.sh' ./...", `go test -"exec" ./gate.sh ./...`, "go build -toolexec=./gate.sh .", "go -C tools test",
 		"cargo run", "gofmt -l . && make gate", "gofmt -l .; make gate", "gofmt -l . | sh", "gofmt -l . > log",
 		"gofmt $(cat list)", "$TOOL ./...", "{gov} ./...", "gofmt -l .\nmake gate", "cd tools && sh gov.sh", "cd -- tools",
 		"pushd tools", "X=1 gofmt -l .", "git add . && gofmt -l .", "gofmt && git add . && make gate",
