@@ -6,13 +6,14 @@ languages:
     - typescript
     - svelte
     - python
-go_version: "1.27"
+go_version: 1.27.4
 capabilities:
     required:
         - telemetry.logging
         - custom.github_com_go_viper_mapstructure_v2
         - config.toml
         - custom.github_com_santhosh_tekuri_jsonschema_v6
+        - custom.github_com_tekmora_epitrop
         - custom.github_com_yuin_goldmark
         - config.yaml
         - python.external.mkdocs
@@ -126,6 +127,13 @@ dependencies:
       capability: custom.github_com_santhosh_tekuri_jsonschema_v6
       status: gap
       notes: Third-party package without a target framework equivalent
+    - package: github.com/tekmora/epitrop
+      version: v0.3.0-rc.1
+      language: go
+      ecosystem: go
+      capability: custom.github_com_tekmora_epitrop
+      status: gap
+      notes: Third-party package without a target framework equivalent
     - package: github.com/yuin/goldmark
       version: v1.8.8
       language: go
@@ -134,7 +142,7 @@ dependencies:
       status: gap
       notes: Third-party package without a target framework equivalent
     - package: go.yaml.in/yaml/v3
-      version: v3.0.5
+      version: v3.0.6
       language: go
       ecosystem: go
       capability: config.yaml
@@ -724,7 +732,7 @@ standard_library_imports:
 readiness:
     basis: not-configured
     score: 0
-    total_third_party_deps: 87
+    total_third_party_deps: 88
     covered_deps: 0
-    gap_deps: 87
-updated_at: 2026-12-31T03:10:24.026889296Z
+    gap_deps: 88
+updated_at: 2027-01-01T18:32:32.972709656Z

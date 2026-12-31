@@ -83,6 +83,7 @@ does not carry it ([DevContainer bootstrap](../guides/devcontainer-bootstrap.md)
 
 ```bash
 # every source, written to ./tribunus-snapshot.json
+# (praetorctl models route --windows refuses this file: it reads snapshots of epitropctl sync alone)
 tribunusctl sync
 
 # a subset, explicit output path

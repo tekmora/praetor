@@ -107,6 +107,33 @@ func TestValidate_Positive_ExactNamesKeepsCaseVariants(t *testing.T) {
 	}
 }
 
+// TestValidateExactObjectPath limits case-sensitive keys to the selected array element's map.
+func TestValidateExactObjectPath(t *testing.T) {
+	opts := base
+	opts.ExactObjectPath = []string{"rows", "", "data"}
+	cases := [...]struct {
+		name, input string
+		duplicate   bool
+	}{
+		{"map", `{"ROWS":[{"Data":{"k":1,"K":2}}]}`, false},
+		{"duplicate-map-key", `{"rows":[{"data":{"k":1,"k":2}}]}`, true},
+		{"struct-after-map", `{"rows":[{"data":{"k":1,"K":2},"other":{"k":1,"K":2}}]}`, true},
+		{"object-instead-of-array", `{"rows":{"":{"data":{"k":1,"K":2}}}}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Validate([]byte(tc.input), opts)
+			if tc.duplicate {
+				if !errors.Is(err, ErrDuplicate) {
+					t.Fatalf("want a duplicate refusal, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestValidate_Boundary_Bounds(t *testing.T) {
 	sized := Options{MaxBytes: 7, MaxDepth: 32}
 	if err := Validate([]byte(`{"a":1}`), sized); err != nil {
@@ -130,6 +157,30 @@ func TestValidate_Boundary_Bounds(t *testing.T) {
 	}
 	if err := Validate([]byte(`[]`), Options{MaxBytes: 2}); !errors.Is(err, ErrDepth) {
 		t.Errorf("MaxDepth 0 accepted an array: %v", err)
+	}
+}
+
+// The bounded member is one member in every spelling, also where names are exact, so a second spelling cannot carry an array past the limit.
+func TestValidate_Boundary_ArrayLimit(t *testing.T) {
+	opts := func(match NameMatch) Options {
+		return Options{MaxBytes: 1 << 10, MaxDepth: 8, Names: match, ArrayLimit: &ArrayLimit{Member: "records", MaxItems: 2}}
+	}
+	for _, tc := range []struct {
+		name, document string
+		refused        bool
+	}{
+		{"at the limit", `{"records":[1,2]}`, false},
+		{"over the limit", `{"records":[1,2,3]}`, true},
+		{"another member", `{"others":[1,2,3]}`, false},
+		{"below the top", `{"others":{"records":[1,2,3]}}`, false},
+		{"another spelling", `{"Records":[1,2,3]}`, true},
+		{"both spellings", `{"records":[1],"Records":[1]}`, true},
+	} {
+		for _, match := range []NameMatch{ExactNames, FoldedNames} {
+			if err := Validate([]byte(tc.document), opts(match)); (err != nil) != tc.refused {
+				t.Errorf("%s, match %v: %v", tc.name, match, err)
+			}
+		}
 	}
 }
 
