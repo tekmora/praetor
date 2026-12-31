@@ -92,7 +92,7 @@ test.each([
 	['eslint', require.resolve('eslint')],
 	['@eslint/config-array', eslintRequire.resolve('@eslint/config-array')],
 	['@typescript-eslint/typescript-estree', estreeEntry]
-])('%s resolves a minimatch version patched for GHSA-g3hv-75wg-m249', async (_, entry) => {
+])('%s resolves a minimatch version patched for GHSA-p9q2-3w37-w9wr', async (_, entry) => {
 	const parentRequire = createRequire(entry);
 	const { version } = parentRequire('minimatch/package.json');
 	const workspace = yaml.parse(
@@ -101,7 +101,7 @@ test.each([
 	const minimatchOverride = workspace.overrides.minimatch;
 	const semver = createRequire(estreeEntry)('semver');
 	expect(version).toBe(minimatchOverride);
-	expect(semver.gte(version, '11.0.1')).toBe(true);
+	expect(semver.gte(version, '11.0.25')).toBe(true);
 });
 
 test('ESLint and config-array select nested files and exclude ignored files', async () => {
