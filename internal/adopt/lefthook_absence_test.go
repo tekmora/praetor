@@ -25,7 +25,7 @@ func TestAuditLefthook_Positive_ProvenAbsent(t *testing.T) {
 		"eslint --fix {staged_files}", "biome check .", "tsc --noEmit", "ruff check .", "black --check {all_files}",
 		"mypy src", "pytest -k \"not slow\"", "cargo fmt --check", "cargo clippy -- -D warnings", "shellcheck {1}",
 		"shfmt -d .", "yamllint '*.yml'", "actionlint", "markdownlint .", "codespell", "gitleaks protect --staged",
-		"typos", "actionlint -shellcheck= -pyflakes='' ci.yml", "cargo fmt -- --config max_width=100",
+		"typos", "actionlint -shellcheck= -pyflakes='' ci.yml", "cargo fmt -- --config max_width=100", "prettier --config .prettierrc --check .",
 	} {
 		t.Run(run, func(t *testing.T) {
 			mustMiss(t, lefthookRepo(t, map[string]string{lefthookFile: onlyJob(run, "")}), "pre-commit/commands/gov")
@@ -46,6 +46,8 @@ func TestAuditLefthook_Negative_AbsenceNotProven(t *testing.T) {
 		"go generate ./...", "go test -exec ./gate.sh ./...", "go test '-exec=./gate.sh' ./...", `go test -"exec" ./gate.sh ./...`, "go build -toolexec=./gate.sh .", "go -C tools test",
 		"actionlint -shellcheck=./gate.sh ci.yml", "actionlint --pyflakes ./gate.sh", "cargo test --config target.x.runner=./gate.sh",
 		"mypy --python-executable ./gate.sh .", "go build -ldflags=-extld=./gate.sh .", "go build -ldflags '-s -extld ./gate.sh' .",
+		"go build -ldflags=-extar=./gate.sh .", "mypy --python-exec ./gate.sh .", "go test -exec=\" ./gate.sh\" ./...",
+		"cargo test --config target.x.runner=./gate.sh -- --nocapture",
 		"cargo run", "gofmt -l . && make gate", "gofmt -l .; make gate", "gofmt -l . | sh", "gofmt -l . > log",
 		"gofmt $(cat list)", "$TOOL ./...", "{gov} ./...", "gofmt -l .\nmake gate", "cd tools && sh gov.sh", "cd -- tools",
 		"pushd tools", "X=1 gofmt -l .", "git add . && gofmt -l .", "gofmt && git add . && make gate",

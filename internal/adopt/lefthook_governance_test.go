@@ -310,7 +310,14 @@ func TestAuditLefthook_Boundary_GuardWithoutPart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, guard := range []string{string(earlier), "import sys\n\nsys.exit(0)\n"} {
+	own := canonicalPolicyBundle(t)
+	delete(own, evasionWordsFile)
+	for _, guard := range []string{"# Unlike the one of Praetor it needs no shell_words.py.\nraise SystemExit(0)\n", "import shell_words\n",
+		"# SPEC = spec_from_file_location(\"shell_words\", PLACE)\nraise SystemExit(0)\n"} {
+		own[evasionHookFile] = guard
+		mustWarn(t, lefthookRepo(t, own), "the command guard may stop each push: "+evasionWordsFile+" is missing")
+	}
+	for _, guard := range []string{string(earlier), "import sys\n\nsys.exit(0)\n", "def split_shell_words():\n    pass\n"} {
 		files := canonicalPolicyBundle(t)
 		delete(files, evasionWordsFile)
 		files[evasionHookFile] = guard

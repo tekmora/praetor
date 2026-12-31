@@ -5,7 +5,6 @@
 package adopt
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -100,9 +100,17 @@ func canonicalDoubts(ctx context.Context, at checkout, read *lefthookconfig.Conf
 	return doubts, ctx.Err()
 }
 
+// evasionWordsLoad matches the statement with which a guard of Praetor loads its part (evasionWordsLoader). The same words in a comment are
+// no such line.
+var evasionWordsLoad = regexp.MustCompile(`(?m)^[ \t]*\w+ = spec_from_file_location\("shell_words"`)
+
+// evasionWordsName matches the name of the part as a module, which an import has without .py.
+var evasionWordsName = regexp.MustCompile(`\bshell_words\b`)
+
 // commandGuardDoubt says why the command guard ends each push before governance runs, or may do so, and "" where nothing says that. pre_push of
-// hooks.py starts it first (guard), and a missing guard file fails there. Guards since the one that reads shell_words.py refuse everything
-// without that part; earlier ones and a repository's own do not name it and need none. What the guard's own text decides is not judged.
+// hooks.py starts it first (guard), and a missing guard file fails there. A guard with the statement that loads shell_words.py
+// (evasionWordsLoad) refuses everything without that part. One that names it in another way, as in a comment, may need it, and one that
+// does not name it needs none. What the text of a guard decides otherwise is not judged.
 func commandGuardDoubt(ctx context.Context, rootDir string) string {
 	const stops, may = "the command guard stops each push: ", "the command guard may stop each push: "
 	guard, err := guardText(ctx, rootDir, evasionHookFile)
@@ -111,15 +119,17 @@ func commandGuardDoubt(ctx context.Context, rootDir string) string {
 		return may + err.Error()
 	case guard == nil:
 		return stops + evasionHookFile + " is missing"
-	case !bytes.Contains(guard, []byte(path.Base(evasionWordsFile))):
+	case !evasionWordsName.Match(guard):
 		return ""
 	}
 	part, err := guardText(ctx, rootDir, evasionWordsFile)
 	switch {
 	case err != nil:
 		return may + err.Error()
-	case part == nil:
+	case part == nil && evasionWordsLoad.Match(guard):
 		return stops + evasionWordsFile + " is missing"
+	case part == nil:
+		return may + evasionWordsFile + " is missing"
 	}
 	digest, _ := util.CheckoutTextDigest(part)
 	if _, known := priorEvasionWordsDigests[digest]; !known {

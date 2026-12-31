@@ -35,8 +35,8 @@ var (
 	// restage adds again what a formatter changed, the one second command a line may hold.
 	restage = regexp.MustCompile(`&& *git add(?: +[A-Za-z0-9_./*{}-]+)* *$`)
 	// programFlags hand go, actionlint or mypy a program of the caller's to run, cargoSettings cargo a setting that can name one. An empty value
-	// behind = switches a check of actionlint off.
-	programFlags  = regexp.MustCompile(`^--?(?:exec|toolexec|vettool|shellcheck|pyflakes|python-executable)(?:=.|$)|-extld(?:=|$)`)
+	// behind = switches a check of actionlint off. mypy takes its option shortened too.
+	programFlags  = regexp.MustCompile(`^--?(?:exec|toolexec|vettool|python-e[a-z]*)(?:=|$)|^--?(?:shellcheck|pyflakes)(?:=.|$)|-(?:extld|extar)(?:=|$)`)
 	cargoSettings = regexp.MustCompile(`^--config(?:=|$)`)
 	// quotes go before the words are looked at, as the shell takes them off.
 	quotes = strings.NewReplacer("'", "", `"`, "")

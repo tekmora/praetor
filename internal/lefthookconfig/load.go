@@ -88,6 +88,9 @@ type Configuration struct {
 	// remote configuration, a file outside the repository, a file that cannot be read, a setting
 	// around every job.
 	Hidden []string
+	// SourceDirOpen says that one of Hidden can set a source_dir: a file or a remote that is not read, or the key in another letter case, which
+	// lefthook takes all the same. Any other hidden setting changes what a job runs, never where its script is looked for.
+	SourceDirOpen bool
 	// Notes says what lefthook itself leaves out: a file the configuration names, or a second main
 	// or local one.
 	Notes []string
@@ -207,7 +210,8 @@ func (l *loader) add(ctx context.Context, name string) []string {
 		l.unread(Shown(name) + " cannot be read: " + Shown(err.Error()))
 	}
 	l.read.Hidden = append(l.read.Hidden, hiddenSettings(name, part.Parsed)...)
-	return l.extendsList(part.Parsed)
+	l.read.SourceDirOpen = l.read.SourceDirOpen || opensSourceDir(part.Parsed, len(l.read.Parts) == 1)
+	return l.extendsList(name, part.Parsed)
 }
 
 // maxYAMLValues bounds the lists and mappings of one file that stringKeys visits (HISS-02).
@@ -346,6 +350,22 @@ func hiddenSettings(name string, doc map[string]any) []string {
 	return hidden
 }
 
+// opensSourceDir reports whether a file sets a source_dir that the audit does not see, as lefthook 2.2.2 reads its files (measured): by the key in
+// another letter case, or, in the main configuration alone, by remotes, whose files are not read.
+func opensSourceDir(doc map[string]any, main bool) bool {
+	if main && doc["remotes"] != nil {
+		return true
+	}
+	for key, value := range doc {
+		_, text := value.(string)
+		folder := strings.EqualFold(key, "source_dir") || strings.EqualFold(key, "source_dir_local")
+		if text && folder && key != "source_dir" && key != "source_dir_local" {
+			return true
+		}
+	}
+	return false
+}
+
 // mergedSetting reports a mapping that lefthook decodes beside the one the audit reads. It fills its settings by their field names in any letter
 // case, and hooks, a field its schema does not show, holds jobs and conditions for any hook. Templates in another spelling holds templates.
 func mergedSetting(key string) bool {
@@ -353,9 +373,9 @@ func mergedSetting(key string) bool {
 		key != "remotes" && strings.EqualFold(key, "remotes")
 }
 
-// extendsList is the extends list of doc. Lefthook reads the key as a list only (koanf
+// extendsList is the extends list of doc, the file name. Lefthook reads the key as a list only (koanf
 // Strings), so any other value extends nothing.
-func (l *loader) extendsList(doc map[string]any) []string {
+func (l *loader) extendsList(file string, doc map[string]any) []string {
 	value, set := doc["extends"]
 	if !set || value == nil {
 		return nil
@@ -367,12 +387,15 @@ func (l *loader) extendsList(doc map[string]any) []string {
 	}
 	names := make([]string, 0, len(entries))
 	if len(entries) > maxFiles {
-		l.read.Hidden = append(l.read.Hidden, fmt.Sprintf("extends names more than %d files, and the rest is not read", maxFiles))
+		l.hide(fmt.Sprintf("extends names more than %d files, and the rest is not read", maxFiles))
 	}
 	for i := 0; i < len(entries) && i < maxFiles; i++ {
-		if name, isString := entries[i].(string); isString {
-			names = append(names, name)
+		name, isString := entries[i].(string)
+		if !isString { // lefthook makes a file name of it, in a spelling of its own
+			l.hide(fmt.Sprintf("unread file: entry %d of extends in %s is no text", i+1, Shown(file)))
+			continue
 		}
+		names = append(names, name)
 	}
 	return names
 }
@@ -426,9 +449,14 @@ func (l *loader) matches(ctx context.Context, patterns []string) []string {
 	return names
 }
 
+// hide records why a part of the configuration is not read. It can hold any setting, a source_dir among them.
+func (l *loader) hide(why string) {
+	l.read.Hidden, l.read.SourceDirOpen = append(l.read.Hidden, why), true
+}
+
 // unread records why a file or an extends entry is not read.
 func (l *loader) unread(why string) {
-	l.read.Hidden = append(l.read.Hidden, "unread file: "+why)
+	l.hide("unread file: " + why)
 }
 
 // boundedFS opens nothing once ctx has ended: fs.Glob takes no context, and one pattern can

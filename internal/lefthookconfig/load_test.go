@@ -102,6 +102,7 @@ func TestLoad_Negative_UnreadFiles(t *testing.T) {
 		"no format": {map[string]string{MainFile: "extends: [a.conf]\n", "a.conf": ""}, "lefthook parses no file", []string{MainFile, "a.conf"}},
 		"unparsed":  {map[string]string{MainFile: "a: [\n", "lefthook-local.yml": ""}, "lefthook.yml cannot be read", []string{MainFile, "lefthook-local.yml"}},
 		"loop":      {map[string]string{MainFile: "extends: [a.yml, b.yml]\n", "a.yml": "extends: [a.yml]\n", "b.yml": ""}, "more than once", []string{MainFile, "a.yml", "b.yml"}},
+		"no text":   {map[string]string{MainFile: "extends: [true]\n"}, "entry 1 of extends in lefthook.yml is no text", []string{MainFile}},
 		"bad glob":  {map[string]string{MainFile: "extends: ['[']\n"}, "syntax error in pattern", []string{MainFile}},
 		"two docs":  {map[string]string{MainFile: "a: 1\n---\nb: 2\n"}, "cannot be read", []string{MainFile}},
 		"bad toml":  {map[string]string{MainFile: "extends: [a.toml]\n", "a.toml": "[["}, "a.toml cannot be read", []string{MainFile, "a.toml"}},
@@ -109,7 +110,7 @@ func TestLoad_Negative_UnreadFiles(t *testing.T) {
 	}
 	for name, tc := range cases {
 		read, parts := load(t, tc.files)
-		if len(read.Hidden) != 1 || !strings.HasPrefix(read.Hidden[0], "unread file: ") || !strings.Contains(read.Hidden[0], tc.want) ||
+		if len(read.Hidden) != 1 || !read.SourceDirOpen || !strings.HasPrefix(read.Hidden[0], "unread file: ") || !strings.Contains(read.Hidden[0], tc.want) ||
 			!slices.Equal(parts, tc.parts) {
 			t.Errorf("%s: hidden %q, parts %q; want %q in %q", name, read.Hidden, parts, tc.want, tc.parts)
 		}
@@ -121,6 +122,30 @@ func TestLoad_Negative_UnreadFiles(t *testing.T) {
 	cancel()
 	if _, err := Load(ended, repository(t, map[string]string{MainFile: ""})); !errors.Is(err, context.Canceled) {
 		t.Errorf("ended context: %v", err)
+	}
+}
+
+// Both directions, as lefthook 2.2.2 was measured: source_dir in another letter case and a remote of the main configuration can set a folder the
+// audit does not see. Another spelling, a mapping under that key, a remote in any other file, the hooks section and a setting that only changes
+// what a job runs cannot, and neither can source_dir as the audit reads it.
+func TestLoad_SourceDirOpen(t *testing.T) {
+	for body, want := range map[string]bool{
+		"remotes: [{git_url: x}]\n": true, "SOURCE_DIR: x\n": true, "Source_Dir: x\n": true, "source_dir_LOCAL: x\n": true,
+		"": false, "rc: x\n": false, "lefthook: x\n": false, "x_owner: me\n": false, "source_dir: x\n": false, "source_dir_local: x\n": false, "remotes:\n": false,
+		"Remotes: [{git_url: x}]\n": false, "hooks: {a: {source_dir: x}}\n": false, "SourceDir: x\n": false, "source-dir: x\n": false, "SOURCE_DIR: {a: x}\n": false,
+		"pre-commit: {commands: {a: {run: x}}}\n": false,
+	} {
+		if read, _ := load(t, map[string]string{MainFile: body}); read.SourceDirOpen != want {
+			t.Errorf("%q: %t, want %t, hidden %q", body, read.SourceDirOpen, want, read.Hidden)
+		}
+	}
+	for name, main := range map[string]string{"lefthook-local.yml": "", "a.yml": "extends: [a.yml]\n"} {
+		if read, _ := load(t, map[string]string{MainFile: main, name: "remotes: [{git_url: x}]\n"}); read.SourceDirOpen {
+			t.Errorf("a remote in %s: %q", name, read.Hidden)
+		}
+		if read, _ := load(t, map[string]string{MainFile: main, name: "SOURCE_DIR: x\n"}); !read.SourceDirOpen {
+			t.Errorf("a folder in %s: %q", name, read.Hidden)
+		}
 	}
 }
 
