@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -52,10 +53,10 @@ func TestPublishPreMigrationEpic_Positive_ParentNamesChildIssues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	if len(f.edits) != 1 || f.edits[0].number != parent.Number {
-		t.Fatalf("expected one edit of parent #%d, got %+v", parent.Number, f.edits)
+	if !slices.Equal(editedIssues(f), []int{7, parent.Number}) {
+		t.Fatalf("expected the marker of #7 and one edit of parent #%d, got %+v", parent.Number, f.edits)
 	}
-	body := f.edits[0].body
+	body := f.edits[1].body
 	want := []string{
 		"- [ ] #" + itoa(children[0].Number),
 		"- [ ] #" + itoa(children[1].Number),
@@ -109,14 +110,23 @@ func TestPublishPreMigrationEpic_Boundary_AppendsUnnamedChildren(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parent.Outcome != forge.IssueUpdated || len(f.edits) != 1 {
+	if parent.Outcome != forge.IssueUpdated || len(f.edits) != 2 {
 		t.Fatalf("existing parent: outcome %s, %d edits", parent.Outcome, len(f.edits))
 	}
-	want := "Operator-edited body\n\n## Child Issues\n\n- [ ] #" + itoa(children[0].Number) + "\n- [ ] #" +
+	want := "Operator-edited body\n\n<!-- praetor-issue: pre-migration-epic/test/repo/parent -->\n\n## Child Issues\n\n- [ ] #" + itoa(children[0].Number) + "\n- [ ] #" +
 		itoa(children[1].Number) + "\n- [ ] #" + itoa(children[2].Number) + "\n"
-	if f.edits[0].body != want {
-		t.Fatalf("body = %q, want %q", f.edits[0].body, want)
+	if f.edits[1].body != want {
+		t.Fatalf("body = %q, want %q", f.edits[1].body, want)
 	}
+}
+
+// editedIssues lists the numbers of the issues whose body f was asked to change, in order.
+func editedIssues(f *fakeForge) []int {
+	var numbers []int
+	for _, edit := range f.edits {
+		numbers = append(numbers, edit.number)
+	}
+	return numbers
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
@@ -184,5 +194,27 @@ func TestGeneratePreMigrationEpic_Boundary_NoActiveMilestone(t *testing.T) {
 	epic, err = GeneratePreMigrationEpic(t.Context(), repo, acmeSource(""), nil)
 	if err != nil || epic.Milestone != "" {
 		t.Fatalf("closed milestone only: milestone %q, %v", epic.Milestone, err)
+	}
+}
+
+// A checklist line that a code block quotes above the real one stays as it is, and the real one becomes the line of its task.
+func TestWithChildTaskLines_Boundary_QuotedSlotLine(t *testing.T) {
+	const quoted = "```\n- [ ] **Task 1**: quoted\n```\n"
+	links := []epicChildLink{{slot: 1, number: 101}, {slot: 2, number: 102}}
+	got, changed, err := withChildTaskLines(quoted+"- [x] **Task 1**: Real\n- [ ] **Task 2**: Two\n", links)
+	if want := quoted + "- [x] #101\n- [ ] #102\n"; err != nil || !changed || got != want {
+		t.Errorf("%q, %v, %v; want %q", got, changed, err, want)
+	}
+}
+
+// Boundary: a slot line that becomes the line of its task counts towards the bound of children, so the body is refused before it is written.
+func TestWithChildTaskLines_Boundary_BoundCountsNewLines(t *testing.T) {
+	var body strings.Builder
+	for number := range forge.MaxDependenciesLimit {
+		body.WriteString("- [ ] #" + itoa(1000+number) + "\n")
+	}
+	body.WriteString("- [ ] **Task 1**: One more\n")
+	if _, _, err := withChildTaskLines(body.String(), []epicChildLink{{slot: 1, number: 101}}); err == nil {
+		t.Error("a body with more children than any later publish can read was accepted")
 	}
 }

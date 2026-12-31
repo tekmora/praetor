@@ -818,7 +818,7 @@ exceptions:
     expires: "2027-03-22"
   - rule: "HISS-19"
     path: "docs/figures/forge-federation.ts"
-    fingerprint: "32c593273141"
+    fingerprint: "09b2beedaa71"
     category: "D"
     reason: "category D: forge-federation.ts repeats cumulative show.github call-badge arrays across step frames in one figure flow; extraction deferred until tools/figures supports incremental step state (#161)"
     entered: "2026-11-22"

@@ -72,6 +72,8 @@ type Forge interface {
 	CreatePullRequest(ctx context.Context, req PRRequest) (*PRResponse, error)
 	CreateIssue(ctx context.Context, spec IssueSpec) (*IssueResponse, error)
 	ListIssues(ctx context.Context, state string) ([]IssueSpec, error)
+	// GetIssue reads one issue as it is now.
+	GetIssue(ctx context.Context, number int) (IssueSpec, error)
 	UpdateIssue(ctx context.Context, number int, labels []string, state string) error
 	// EditIssueBody replaces the body of an existing issue and changes nothing else. The
 	// pre-migration epic writes its child task-list lines through it (#837).

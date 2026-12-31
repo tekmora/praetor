@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const (
@@ -509,14 +511,13 @@ func ParseTaskItems(body string) (items []TaskItem, complete bool) {
 		return nil, false
 	}
 	items = make([]TaskItem, 0)
-	fence := ""
+	var fence util.MarkdownFence
 	for i := 0; i < len(lines) && i < MaxLinesLimit; i++ {
-		if marker := fenceMarker(lines[i]); marker != "" {
-			fence = toggleFence(fence, marker)
+		if fence.Inside(strings.Trim(lines[i], " \t\r")) {
 			continue
 		}
 		item, ok := parseTaskItem(i, lines[i])
-		if fence != "" || !ok {
+		if !ok {
 			continue
 		}
 		if len(items) >= MaxDependenciesLimit {
@@ -525,28 +526,6 @@ func ParseTaskItems(body string) (items []TaskItem, complete bool) {
 		items = append(items, item)
 	}
 	return items, true
-}
-
-// fenceMarker returns the fence marker when line opens or closes a fenced code block.
-func fenceMarker(line string) string {
-	trimmed := strings.TrimLeft(line, " \t")
-	for _, marker := range []string{"```", "~~~"} {
-		if strings.HasPrefix(trimmed, marker) {
-			return marker
-		}
-	}
-	return ""
-}
-
-// toggleFence opens a fence when none is open and closes the open one on its own marker.
-func toggleFence(open, marker string) string {
-	switch open {
-	case "":
-		return marker
-	case marker:
-		return ""
-	}
-	return open
 }
 
 // parseTaskItem reads line i as a task item naming a child issue.

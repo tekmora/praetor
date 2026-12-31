@@ -130,9 +130,41 @@ request per child against the issue's database id rather than its number
 works on GitHub alone, so it is left to a later slice. Sub-issue progress is read from the
 `sub_issues_summary` every listed issue carries, at no extra request.
 
-`needs epic --publish` writes those lines: once every child exists, the parent's body names
+`needs epic --publish` writes the task lines: once every child exists, the parent's body names
 each one as `- [ ] #N`, ticked when the child is already closed
 ([migration candidates and epics](needs-capability-evidence.md#migration-candidates-and-epics)).
+
+It finds its issues by a marker, and not by their titles:
+
+```text
+<!-- praetor-issue: pre-migration-epic/example.com/acme/service/task-2 -->
+```
+
+- **A line of its own** in the body, starting in the first column. The last one outside a code block counts, so an issue
+  can show the marker of another in a code block or a quote.
+- **At most 100 levels.** An issue with a marker line and a line that opens more than 100 quotes or list items stops the publish with its
+  number, since reading such a body takes minutes.
+- **Titles may change**, by hand or with a later release, and the same issue is still found
+  (`TestPublishPreMigrationEpic_KeepsItsIssuesUnderNewTitles`).
+- **It names the repository** the epic is for. One forge repository can therefore hold the epics of several
+  (`TestPublishPreMigrationEpic_TwoRepositoriesInOneForge`). After a repository has got a new name, put it into the marker lines before
+  you publish again, or the epic is published a second time. The marker holds the name in lower case. A name longer than 80
+  characters is cut, any sign but letters, digits, `.`, `_`, `-` and `/` becomes `-`, and both get a digest (`epicKey` in
+  `internal/needs/epic.go`).
+- **An issue without a marker**, published by an earlier release, is found by its title once and gets the line. The whole body is
+  sent again for that, so one at the size limit of the forge, or one the check of public texts refuses, stops the publish.
+  A body that takes no marker, such as one with a line of more than 100 levels, stops it before anything is written.
+- **An edit by a person** made while a publish runs is kept: the marker, and the lines of the tasks in the parent, go into the
+  body that is read directly before the write. GitHub takes no condition with that write, so an edit in the moment between the
+  two is lost. Where the parent ends in a code block that starts at the beginning of a
+  line and never closes, the lines of the tasks go above it.
+- **Two issues with one marker** stop the publish before anything is written, and the error names both. Remove the line
+  from the one that is not the planned issue. Two publishes at the same moment can cause this.
+- **A marker behind a code block that never closes** stops the publish as well when no other issue shows it, since nobody can
+  tell whether it is a quote. The error names the issue: close the block, or remove the line. The blocks are read as
+  CommonMark, as the forge renders them.
+
+An existing issue keeps its title, text, labels and state.
 
 ### The scheduled run in this repository
 

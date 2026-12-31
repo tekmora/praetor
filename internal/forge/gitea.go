@@ -95,6 +95,14 @@ func (gt *GiteaDriver) ListIssues(ctx context.Context, state string) ([]IssueSpe
 	return nil, gt.unsupported("ListIssues")
 }
 
+// GetIssue is not available: the driver has no client.
+func (gt *GiteaDriver) GetIssue(ctx context.Context, number int) (IssueSpec, error) {
+	if err := gt.Authenticate(ctx); err != nil {
+		return IssueSpec{}, err
+	}
+	return IssueSpec{}, gt.unsupported("GetIssue")
+}
+
 func (gt *GiteaDriver) UpdateIssue(ctx context.Context, number int, labels []string, state string) error {
 	if err := gt.Authenticate(ctx); err != nil {
 		return err

@@ -88,6 +88,14 @@ func (gl *GitLabDriver) ListIssues(ctx context.Context, state string) ([]IssueSp
 	return nil, gl.unsupported("ListIssues")
 }
 
+// GetIssue is not available: the driver has no client.
+func (gl *GitLabDriver) GetIssue(ctx context.Context, number int) (IssueSpec, error) {
+	if err := gl.Authenticate(ctx); err != nil {
+		return IssueSpec{}, err
+	}
+	return IssueSpec{}, gl.unsupported("GetIssue")
+}
+
 func (gl *GitLabDriver) UpdateIssue(ctx context.Context, number int, labels []string, state string) error {
 	if err := gl.Authenticate(ctx); err != nil {
 		return err

@@ -29,6 +29,9 @@ type IssueSpec struct {
 	// SubIssues is the forge's sub-issue progress of a listed issue (GitHub's
 	// sub_issues_summary). It is read, never declared, so it has no YAML form.
 	SubIssues *SubIssueSummary `json:"sub_issues_summary,omitempty" yaml:"-"`
+	// Identity names the planned issue whatever its title says. An IssueBatch writes it into the body as a marker line and finds the
+	// issue by it again. Empty, the title is the identity.
+	Identity string `json:"-" yaml:"-"`
 }
 
 // SubIssueSummary counts the sub-issues GitHub attaches to an issue and how many of them
@@ -127,11 +130,14 @@ func validateIssueBatch(ctx context.Context, f Forge, issues []IssueSpec) error 
 		}
 		seen[title] = true
 	}
+	if err := validateIdentities(issues); err != nil {
+		return err
+	}
 	return f.Authenticate(ctx)
 }
 
-// plannedTitles returns the trimmed titles of planned, which are the identities an
-// issue batch resolves against the forge's inventory.
+// plannedTitles returns the trimmed titles of planned, under which an issue batch keeps the issues it
+// found or created for them.
 func plannedTitles(planned []IssueSpec) map[string]bool {
 	titles := make(map[string]bool, len(planned))
 	for i := 0; i < len(planned) && i < MaxIssuesLimit; i++ {
@@ -140,9 +146,8 @@ func plannedTitles(planned []IssueSpec) map[string]bool {
 	return titles
 }
 
-// existingIssuesByTitle indexes the issues already present on the forge whose trimmed
-// title is one of wanted, which is the identity SyncIssues upserts on.
-func existingIssuesByTitle(ctx context.Context, f Forge, wanted map[string]bool) (map[string]IssueSpec, error) {
+// listAllIssues returns the whole issue inventory of the forge, or an error where it is too large to be one.
+func listAllIssues(ctx context.Context, f Forge) ([]IssueSpec, error) {
 	current, err := f.ListIssues(ctx, "all")
 	if err != nil {
 		return nil, fmt.Errorf("failed listing existing issues on %s: %w", f.Name(), err)
@@ -150,29 +155,18 @@ func existingIssuesByTitle(ctx context.Context, f Forge, wanted map[string]bool)
 	if len(current) > MaxListedIssuesLimit {
 		return nil, &IssueListIncompleteError{Limit: MaxListedIssuesLimit}
 	}
-	index := make(map[string]IssueSpec, len(wanted))
-	for i := 0; i < len(current) && i < MaxListedIssuesLimit; i++ {
-		title := strings.TrimSpace(current[i].Title)
-		if !wanted[title] {
-			continue
-		}
-		if _, exists := index[title]; exists {
-			return nil, &IssueTitleConflictError{Title: title, Source: "existing"}
-		}
-		index[title] = current[i]
-	}
-	return index, nil
+	return current, nil
 }
 
 // IssueUpsertOutcome names what resolving one planned issue did on the forge.
 type IssueUpsertOutcome string
 
 const (
-	// IssueCreated means no existing issue carried the title, so one was created.
+	// IssueCreated means no existing issue carried the marker or the title, so one was created.
 	IssueCreated IssueUpsertOutcome = "created"
-	// IssueUpdated means an existing issue's labels or state were converged.
+	// IssueUpdated means an existing issue's labels or state were converged, or it got its marker line.
 	IssueUpdated IssueUpsertOutcome = "updated"
-	// IssueUnchanged means an existing issue carried the title and was left as it was.
+	// IssueUnchanged means the issue existed already and was left as it was.
 	IssueUnchanged IssueUpsertOutcome = "unchanged"
 )
 
@@ -185,34 +179,41 @@ type IssueUpsertResult struct {
 }
 
 // IssueBatch is a validated batch of planned issues bound to one forge, together
-// with the existing issues their titles select. Every check SyncIssues makes before
+// with the existing issues their markers or titles select. Every check SyncIssues makes before
 // its first write happens when the batch is prepared, so a caller that must write
 // issues one at a time, because a later body cites an earlier issue's number, gets
-// the same all-or-nothing validation and the same title-keyed identity.
+// the same all-or-nothing validation and finds the same issues.
 type IssueBatch struct {
 	forge    Forge
 	planned  map[string]bool
 	existing map[string]IssueSpec
 }
 
-// PrepareIssueBatch validates planned and indexes the existing issues by trimmed
-// title without mutating anything. Duplicate planned titles, an incomplete
-// inventory and a title shared by two existing issues all fail here.
+// PrepareIssueBatch validates planned and finds the existing issue of each without
+// mutating anything: the one that carries the marker of its Identity, else the one with
+// its trimmed title. Duplicate planned titles or identities, an incomplete inventory, a
+// marker on two existing issues and a title shared by two all fail here.
 func PrepareIssueBatch(ctx context.Context, f Forge, planned []IssueSpec) (*IssueBatch, error) {
 	if err := validateIssueBatch(ctx, f, planned); err != nil {
 		return nil, err
 	}
 	titles := plannedTitles(planned)
-	existing, err := existingIssuesByTitle(ctx, f, titles)
+	current, err := listAllIssues(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := resolveIssues(planned, current)
 	if err != nil {
 		return nil, err
 	}
 	return &IssueBatch{forge: f, planned: titles, existing: existing}, nil
 }
 
-// Ensure resolves spec to the existing issue carrying its title, which it leaves
-// untouched, or creates the issue when none does. A created issue joins the index,
-// so ensuring the same title again resolves to it instead of creating a duplicate.
+// Ensure resolves spec to its existing issue, which it leaves untouched, or creates the
+// issue when there is none. An issue found by its title that lacks the marker of the
+// spec's Identity gets that line once, and nothing else of it changes. A created issue
+// joins the index, so ensuring the same title again resolves to it instead of creating a
+// duplicate.
 // A spec whose title was not part of the prepared batch is refused: its title was
 // never checked against the existing issues.
 func (b *IssueBatch) Ensure(ctx context.Context, spec IssueSpec) (*IssueUpsertResult, error) {
@@ -220,8 +221,14 @@ func (b *IssueBatch) Ensure(ctx context.Context, spec IssueSpec) (*IssueUpsertRe
 	if err != nil {
 		return nil, err
 	}
+	if found && spec.Identity != "" && issueIdentity(current.Body) != spec.Identity {
+		return b.adopt(ctx, spec, current)
+	}
 	if found {
 		return &IssueUpsertResult{IssueResponse: IssueResponse{Number: current.ID, State: current.State}, Outcome: IssueUnchanged}, nil
+	}
+	if spec.Body, err = withIssueMarker(spec.Body, spec.Identity); err != nil {
+		return nil, fmt.Errorf("failed to mark issue %q: %w", spec.Title, err)
 	}
 	created, err := b.forge.CreateIssue(ctx, spec)
 	if err != nil {
@@ -251,7 +258,7 @@ func (b *IssueBatch) Upsert(ctx context.Context, spec IssueSpec) (*IssueUpsertRe
 	return result, nil
 }
 
-// lookup finds the existing issue carrying spec's title, refusing a spec outside
+// lookup returns the existing issue that was found for the title of spec, refusing a spec outside
 // the prepared batch.
 func (b *IssueBatch) lookup(spec IssueSpec) (IssueSpec, bool, error) {
 	title := strings.TrimSpace(spec.Title)
@@ -262,8 +269,8 @@ func (b *IssueBatch) lookup(spec IssueSpec) (IssueSpec, bool, error) {
 	return current, found, nil
 }
 
-// Existing returns the issue spec resolves to: the one the forge's inventory held under
-// its trimmed title when the batch was prepared, body included, or the one Ensure created
+// Existing returns the issue spec resolves to: the one the forge's inventory held for it
+// when the batch was prepared, body included, or the one Ensure created
 // for it since, with the body it was created with. found is false for a title the batch
 // has not resolved, and an error refuses a spec outside the prepared batch.
 func (b *IssueBatch) Existing(spec IssueSpec) (current IssueSpec, found bool, err error) {

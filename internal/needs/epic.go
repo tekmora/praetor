@@ -2,6 +2,7 @@ package needs
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -589,20 +590,22 @@ func writeEpicTaskChecklist(sb *strings.Builder, tasks []epicTask) {
 // to the target forge, creating only the issues that do not exist yet. An epic with no
 // target framework is refused before the forge is contacted (ErrFrameworkNotConfigured).
 //
-// Publishing resolves every issue by title against the forge's issue inventory, the
-// identity forge.SyncIssues upserts on, so publishing again creates no second epic: an
-// issue whose title already exists is reused as it is, and only missing issues are
-// created. A partial earlier publish therefore resumes, and each child chains onto the
-// real number of the task before it whether that task was just created or already
-// existed. Every title is checked against the inventory before the first write; a
-// duplicate or ambiguous title fails the publish with nothing created.
+// Every issue carries a marker line in its body that names its place in the epic
+// (withEpicIdentities), and publishing finds it by that marker, so publishing again
+// creates no second epic, also after a title changed. An issue an earlier release
+// published has no marker: it is found by its title and gets the line once. An existing
+// issue keeps its title and text, and only missing issues are created. A partial earlier
+// publish therefore resumes, and each child chains onto the real number of the task
+// before it whether that task was just created or already existed. Everything is checked
+// against the inventory before the first write; a marker on two issues and an ambiguous
+// title fail the publish with nothing created.
 //
 // Once every child exists, the parent's body names each of them in a task-list line,
 // "- [ ] #N", ticked when the child is already closed (linkEpicChildren), so the planning
 // sync and the forge can tick the box when the child closes (#837). That edit is the only
 // change publishing makes to an existing issue, and a parent that already names every
-// child is not edited: an existing parent that gained child lines is the only
-// forge.IssueUpdated result.
+// child is not edited. forge.IssueUpdated is the result for an existing parent that gained
+// child lines and for an issue that got its marker.
 //
 // Publishing does not otherwise synchronize existing issues. Their labels, dependency
 // references and state, and the rest of their body, are never converged onto the
@@ -622,6 +625,7 @@ func PublishPreMigrationEpic(ctx context.Context, f forge.Forge, epic *PreMigrat
 		return nil, nil, fmt.Errorf("refusing to publish the pre-migration epic of %s: %w", epic.RepoName, ErrFrameworkNotConfigured)
 	}
 
+	epic = withEpicIdentities(epic)
 	planned := append([]forge.IssueSpec{epic.ParentEpic}, epic.ChildIssues...)
 	batch, err := forge.PrepareIssueBatch(ctx, f, planned)
 	if err != nil {
@@ -640,6 +644,56 @@ func PublishPreMigrationEpic(ctx context.Context, f forge.Forge, epic *PreMigrat
 		return parentRes, childResults, fmt.Errorf("write the child task lines into parent epic #%d: %w", parentRes.Number, err)
 	}
 	return parentRes, childResults, nil
+}
+
+// plainEpicKey is a repository name that an issue marker can hold as it is, with room for the place of the issue beside it.
+var plainEpicKey = regexp.MustCompile(`^[a-z0-9._/-]{1,80}$`)
+
+// epicKey returns the name of a repository in the form an issue marker holds. A name that is too long or has other signs is cut to what fits,
+// with a digest of the whole name behind it. Letter case makes no difference, as on a forge.
+func epicKey(repository string) string {
+	name := strings.ToLower(repository)
+	if plainEpicKey.MatchString(name) {
+		return name
+	}
+	plain := strings.Map(func(sign rune) rune {
+		if plainEpicKey.MatchString(string(sign)) {
+			return sign
+		}
+		return '-'
+	}, name)
+	return fmt.Sprintf("%.60s-%.6x", plain, sha256.Sum256([]byte(name)))
+}
+
+// withEpicIdentities returns a copy of epic whose issues name the repository and their place in the epic: the parent, or the slot of a task. A
+// slot keeps its number when another one is omitted. One forge repository can hold the epics of several repositories.
+func withEpicIdentities(epic *PreMigrationEpic) *PreMigrationEpic {
+	named := *epic
+	prefix := "pre-migration-epic/" + epicKey(epic.RepoName)
+	named.ParentEpic.Identity = prefix + "/parent"
+	named.ChildIssues = append([]forge.IssueSpec(nil), epic.ChildIssues...)
+	for i, slot := range epicTaskSlots(epic, len(named.ChildIssues)) {
+		named.ChildIssues[i].Identity = fmt.Sprintf("%s/task-%d", prefix, slot)
+	}
+	return &named
+}
+
+// epicTaskSlots returns the task slot of each of count children: they fill the slots the epic does not omit, in order.
+func epicTaskSlots(epic *PreMigrationEpic, count int) []int {
+	omitted := make(map[int]bool, len(epic.OmittedTasks))
+	for _, task := range epic.OmittedTasks {
+		omitted[task.Task] = true
+	}
+	slots := make([]int, 0, count)
+	slot := 0
+	for range count {
+		slot++
+		for omitted[slot] && slot <= totalEpicTasks {
+			slot++
+		}
+		slots = append(slots, slot)
+	}
+	return slots
 }
 
 // ensureEpicChildren publishes the epic's tasks in order, each chained onto the real number
@@ -687,7 +741,16 @@ func linkEpicChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBatc
 	if !found {
 		return fmt.Errorf("parent epic %q is not resolved in the issue batch", epic.ParentEpic.Title)
 	}
-	body, changed, err := withChildTaskLines(current.Body, epicChildLinks(epic, children))
+	links := epicChildLinks(epic, children)
+	if _, changed, err := withChildTaskLines(current.Body, links); err != nil || !changed {
+		return err
+	}
+	// The children were published since the parent was read, and a person may have edited it meanwhile: the lines go into its present body.
+	fresh, err := f.GetIssue(ctx, parent.Number)
+	if err != nil {
+		return err
+	}
+	body, changed, err := withChildTaskLines(fresh.Body, links)
 	if err != nil || !changed {
 		return err
 	}
@@ -700,32 +763,46 @@ func linkEpicChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBatc
 	return nil
 }
 
-// epicChildLinks pairs each published child with its task slot: the children fill the
-// slots the epic does not omit, in order.
+// epicChildLinks pairs each published child with its task slot (epicTaskSlots).
 func epicChildLinks(epic *PreMigrationEpic, children []*forge.IssueUpsertResult) []epicChildLink {
-	omitted := make(map[int]bool, len(epic.OmittedTasks))
-	for _, task := range epic.OmittedTasks {
-		omitted[task.Task] = true
-	}
 	links := make([]epicChildLink, 0, len(children))
-	slot := 0
-	for _, child := range children {
-		slot++
-		for omitted[slot] && slot <= totalEpicTasks {
-			slot++
-		}
-		links = append(links, epicChildLink{slot: slot, number: child.Number, closed: strings.EqualFold(child.State, "closed")})
+	for i, slot := range epicTaskSlots(epic, len(children)) {
+		links = append(links, epicChildLink{slot: slot, number: children[i].Number, closed: strings.EqualFold(children[i].State, "closed")})
 	}
 	return links
 }
 
 // withChildTaskLines returns body with a task-list line naming every child in links, and
 // whether that changed it. A child the body already names in a task item keeps its line
-// and its box as they are.
+// and its box as they are. The missing lines go below the body, or above it where a code
+// block it leaves open would swallow them and every later publish would add them again.
 func withChildTaskLines(body string, links []epicChildLink) (string, bool, error) {
+	named, err := namedChildren(body)
+	if err != nil {
+		return "", false, err
+	}
+	linked := replaceSlotLines(body, links, named)
+	whole := linked
+	if section := missingChildren(links, named); section != "" {
+		if whole != "" && !strings.HasSuffix(whole, "\n") {
+			whole += "\n"
+		}
+		whole += "\n" + section
+		if read, err := namedChildren(whole); err == nil && missingChildren(links, read) != "" {
+			whole = section + "\n" + linked
+		}
+	}
+	if _, err := namedChildren(whole); err != nil {
+		return "", false, err
+	}
+	return whole, whole != body, nil
+}
+
+// namedChildren returns the numbers of the issues of this repository that the task items of body name.
+func namedChildren(body string) (map[int]bool, error) {
 	items, complete := forge.ParseTaskItems(body)
 	if !complete {
-		return "", false, fmt.Errorf("the parent body exceeds the task-list bounds (%d lines, %d children)",
+		return nil, fmt.Errorf("the parent body exceeds the task-list bounds (%d lines, %d children)",
 			forge.MaxLinesLimit, forge.MaxDependenciesLimit)
 	}
 	named := make(map[int]bool, len(items))
@@ -734,19 +811,23 @@ func withChildTaskLines(body string, links []epicChildLink) (string, bool, error
 			named[item.Ref.Number] = true
 		}
 	}
-	linked := appendMissingChildren(replaceSlotLines(body, links, named), links, named)
-	return linked, linked != body, nil
+	return named, nil
 }
 
 // replaceSlotLines replaces each slot line of the first-published checklist whose child
-// the body does not name yet with the line naming that child, keeping its tick.
+// the body does not name yet with the line naming that child, keeping its tick, and notes
+// it in named. A line in a code block is text and stays.
 func replaceSlotLines(body string, links []epicChildLink, named map[int]bool) string {
 	bySlot := make(map[int]epicChildLink, len(links))
 	for _, link := range links {
 		bySlot[link.slot] = link
 	}
 	lines := strings.Split(body, "\n")
+	var fence util.MarkdownFence
 	for i := 0; i < len(lines) && i < forge.MaxLinesLimit; i++ {
+		if fence.Inside(strings.Trim(lines[i], " \t\r")) {
+			continue
+		}
 		m := legacyTaskLine.FindStringSubmatch(lines[i])
 		if m == nil {
 			continue
@@ -762,23 +843,18 @@ func replaceSlotLines(body string, links []epicChildLink, named map[int]bool) st
 	return strings.Join(lines, "\n")
 }
 
-// appendMissingChildren appends a "## Child Issues" section naming every child of links
-// the body does not name yet.
-func appendMissingChildren(body string, links []epicChildLink, named map[int]bool) string {
+// missingChildren returns a "## Child Issues" section for the children of links that named lacks, or "".
+func missingChildren(links []epicChildLink, named map[int]bool) string {
 	var missing []string
 	for _, link := range links {
 		if !named[link.number] {
 			missing = append(missing, childTaskLine(link, false))
-			named[link.number] = true
 		}
 	}
 	if len(missing) == 0 {
-		return body
+		return ""
 	}
-	if body != "" && !strings.HasSuffix(body, "\n") {
-		body += "\n"
-	}
-	return body + "\n## Child Issues\n\n" + strings.Join(missing, "\n") + "\n"
+	return "## Child Issues\n\n" + strings.Join(missing, "\n") + "\n"
 }
 
 // childTaskLine is the task-list line naming one child, ticked when the child is closed or

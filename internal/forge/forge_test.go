@@ -67,6 +67,9 @@ func mustForge(t *testing.T, provider string) Forge {
 	return f
 }
 
+// failure is the error of a call that returns a value too.
+func failure(_ any, err error) error { return err }
+
 // The GitLab and Gitea drivers have no client: every enforcement method must fail loudly
 // instead of reporting governance that was never applied.
 func TestStubDrivers_Negative_EveryEnforcementMethodIsUnsupported(t *testing.T) {
@@ -81,6 +84,7 @@ func TestStubDrivers_Negative_EveryEnforcementMethodIsUnsupported(t *testing.T) 
 			"PostStatusCheck":     f.PostStatusCheck(ctx, "abc", CheckRun{Name: "verify"}),
 			"UpdateIssue":         f.UpdateIssue(ctx, 1, []string{"x"}, "open"),
 			"EditIssueBody":       f.EditIssueBody(ctx, 1, "- [ ] #2"),
+			"GetIssue":            failure(f.GetIssue(ctx, 1)),
 		}
 		if _, err := f.CreatePullRequest(ctx, PRRequest{Title: "t", Head: "h", Base: "b"}); true {
 			checks["CreatePullRequest"] = err
@@ -198,6 +202,10 @@ func (r *recordingForge) WorkflowRunHistory(context.Context, string, string) (Wo
 
 func (r *recordingForge) WorkflowRunJobs(context.Context, int64) ([]WorkflowJobRecord, error) {
 	return nil, ErrNotImplemented
+}
+
+func (r *recordingForge) GetIssue(context.Context, int) (IssueSpec, error) {
+	return IssueSpec{}, ErrNotImplemented
 }
 
 func (r *recordingForge) EditIssueBody(context.Context, int, string) error {

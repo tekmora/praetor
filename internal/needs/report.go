@@ -49,6 +49,7 @@ func FormatReportHeader(report *RepoNeeds, index *FrameworkIndex) string {
 		writef(&sb, "Framework: %s (%s) | Mapping availability: %s\n\n", index.Name, index.Version, MappingAvailability(report.Readiness))
 	}
 	writef(&sb, "Coverage basis: %s; builds and tests not run\n", index.Basis)
+	sb.WriteString(formatFrameworkRevision(index))
 	if index.Contract != "" {
 		observation := "declared packages source-observed"
 		if index.Basis != FrameworkSourceObserved {
