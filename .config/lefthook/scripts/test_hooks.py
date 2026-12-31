@@ -2,6 +2,7 @@
 """Behavioral gates in disposable Git repositories; never disable real hooks."""
 
 import ast
+import concurrent.futures
 import contextlib
 import importlib.util
 import io
@@ -11,11 +12,13 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -6903,16 +6906,20 @@ class HookInterpreter(unittest.TestCase):
             self.assertNotEqual(broken.returncode, 0, broken.stdout + broken.stderr)
 
     def test_self_tests_run_under_the_interpreter_running_the_hook(self):
+        """Start each suite with the Python that runs the hook, behind the check of the Lefthook file."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            self.assertEqual({command[0] for command in self_test_commands(root)}, {"lefthook", sys.executable})
             self.assertEqual(self_test_commands(root),
                              [["lefthook", "validate"],
-                              *([sys.executable, "-B", suite] for suite in checks.SELF_TESTS)])
+                              *(command for suite in checks.SELF_TESTS
+                                for command in checks.suite_commands(suite))])
             (root / "scripts").mkdir()
             (root / "scripts/test_praetor_hook.py").write_text("", encoding="utf-8")
             self.assertEqual(self_test_commands(root)[-1],
                              [sys.executable, "-B", "scripts/test_praetor_hook.py"])
-            self.assertEqual(len(self_test_commands(root)), len(checks.SELF_TESTS) + 2)
+            self.assertEqual({command[2] for command in self_test_commands(root)[1:]},
+                             {*checks.SELF_TESTS, "scripts/test_praetor_hook.py"})
 
     def test_spelling_self_test_is_gated_on_adopter_codespell_configuration(self):
         """Self-test commands must gate test_spelling.py on adopter's .codespellrc."""
@@ -7384,6 +7391,142 @@ class HookStop(unittest.TestCase):
                 self.assertRegex(str(raised.exception),
                                  rf"^{prefix}could not reap child PID {pid} \(TimeoutExpired\)")
 
+    def orphan_helper(self, server):
+        """Code that starts a process and exits. The process tells server its id, writes nothing more and lives while its line stands."""
+        orphan = ("import os, socket\n"
+                  f"with socket.create_connection({server.getsockname()!r}, timeout=90) as line:\n"
+                  "    line.sendall(str(os.getpid()).encode())\n"
+                  "    line.recv(1)")
+        return f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {orphan!r}])"
+
+    def orphan_ended(self, line, limit):
+        """Whether the process at the other end of line has ended within limit, and its id: the system closes the line of a dead process."""
+        said = b""
+        try:
+            line.settimeout(30)  # a loaded host can hold the process between its line and its id
+            said = line.recv(64)
+            line.settimeout(limit)
+            return line.recv(1) == b"", said
+        except ConnectionError:
+            return True, said  # Windows resets the line of a process that was ended
+        except TimeoutError:
+            return False, said
+
+    def test_a_living_orphan_that_writes_nothing_is_seen(self):
+        """The probe of the next test: a silent process counts as alive, and ends once its line is closed from here."""
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            server.settimeout(30)
+            subprocess.run([sys.executable, "-c", self.orphan_helper(server)], check=True, timeout=30)
+            line, _address = server.accept()
+            with line:
+                ended, pid = self.orphan_ended(line, 1)
+                self.assertFalse(ended, "a living process counts as ended")
+                self.assertTrue(pid.isdigit(), pid)
+                line.shutdown(socket.SHUT_WR)
+                line.settimeout(30)
+                with contextlib.suppress(ConnectionError):
+                    self.assertEqual(line.recv(1), b"", f"process {pid.decode()} outlives its line")
+
+    def test_timeout_ends_a_process_whose_parent_already_exited(self):
+        """Git Bash leaves its commands without a living parent; the stop must still reach them."""
+        for runner in (run, common.run_bounded):
+            with self.subTest(runner=runner.__name__), socket.create_server(("127.0.0.1", 0)) as server, \
+                    concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                server.settimeout(60)
+                # accepted while the runner works: Windows can refuse the line of a process that has ended before
+                waiting = pool.submit(server.accept)
+                command = ("import subprocess, sys, time; "
+                           f"subprocess.run([sys.executable, '-c', {self.orphan_helper(server)!r}], check=True); time.sleep(60)")
+                for bound in (3, 20):  # a loaded host can need longer than the first bound
+                    began = time.monotonic()
+                    with self.assertRaisesRegex(HookError, "timed out"):
+                        runner([sys.executable, "-c", command], timeout=bound)
+                    self.assertLess(time.monotonic() - began, 60, "the stop waited for the orphan")
+                    if concurrent.futures.wait([waiting], timeout=1).done:
+                        break
+                line, _address = waiting.result()  # a TimeoutError here says that the orphan never started
+                with line:  # closing it ends a process that is still there
+                    ended, pid = self.orphan_ended(line, 5)
+                    self.assertTrue(ended, f"process {pid.decode()} without a living parent survived")
+
+    def test_failed_job_is_reported_and_the_child_still_killed(self):
+        """A child without a job names the Windows error; a child outside a job passes."""
+        child = mock.Mock(pid=max(os.getpid(), getattr(os, "getpgrp", os.getpid)()) + 1)
+        with replaced_tree_kill():
+            common_process._kill_process_tree(child, timeout=0.1)
+            child.kill.assert_called_once_with()
+            child.job = OSError("planted")
+            with self.assertRaisesRegex(HookError, "job object.*planted.*may still run"):
+                common_process._kill_process_tree(child, timeout=0.1)
+        self.assertEqual(child.kill.call_count, 2)
+        child = mock.Mock(pid=child.pid)
+        with patched("common", "ctypes", None), mock.patch.object(os, "name", "nt"):
+            common_process._join_job(child, contextlib.ExitStack())
+        with replaced_tree_kill(), self.assertRaisesRegex(HookError, "lacks ctypes.*may still run"):
+            common_process._kill_process_tree(child, timeout=0.1)
+
+    def test_failed_job_keeps_the_earlier_stop_failure(self):
+        """A job that cannot be ended adds to the taskkill failure, and never replaces an interrupt or an exit."""
+        child = mock.Mock(pid=98765, job=OSError("planted"))
+        for primary, wanted, message in ((HookError("taskkill exited 5"), HookError, "taskkill exited 5; job object.*planted"),
+                                         (KeyboardInterrupt("stop"), KeyboardInterrupt, "^stop$"), (SystemExit("leave"), SystemExit, "^leave$")):
+            with (self.subTest(primary=primary), replaced_tree_kill(), patched("common", "_run_tree_killer", side_effect=primary),
+                  contextlib.redirect_stderr(io.StringIO()) as told, self.assertRaisesRegex(wanted, message) as raised):
+                common_process._kill_process_tree(child, timeout=0.1)
+            if wanted is not HookError:
+                notes = getattr(raised.exception, "__notes__", [])
+                self.assertRegex(told.getvalue() + "".join(notes), "hook cleanup failed: job object.*planted")
+        self.assertEqual(child.kill.call_count, 3)
+
+    def test_failed_taskkill_and_job_are_both_in_the_timeout_report(self):
+        """What the caller of a command past its bound reads names the bound, the taskkill failure and the job failure."""
+        child = mock.Mock(pid=98765, job=OSError("planted"))
+        with (replaced_tree_kill(), patched("common", "_run_tree_killer", side_effect=HookError("taskkill exited 5")),
+              patched("common", "_kill_bounded", side_effect=lambda process, *_args, **_grace: common_process._kill_process_tree(process, 0.1)),
+              self.assertRaisesRegex(HookError, "timed out.*taskkill exited 5; job object.*planted")):
+            try:
+                raise subprocess.TimeoutExpired(["child"], 1)
+            except subprocess.TimeoutExpired:
+                common_process._stop_bounded(child, 0.1)
+
+    def test_interrupt_while_the_job_is_made_stops_the_child(self):
+        """Planted: Ctrl-C in each call that makes the job. The child is stopped, and the handle is open until then."""
+        for call, wanted in (("CreateJobObjectW", ["stopped"]), ("AssignProcessToJobObject", ["stopped", "closed"])):
+            order, kernel32, child = [], mock.Mock(), mock.Mock(pid=98765, _handle=5)
+            kernel32.CreateJobObjectW.return_value = 7
+            kernel32.CloseHandle.side_effect = lambda _job, order=order: order.append("closed")
+            getattr(kernel32, call).side_effect = KeyboardInterrupt
+            with (self.subTest(call=call), patched("common", "ctypes", mock.Mock()), mock.patch.object(os, "name", "nt"),
+                  patched("common", "_kernel32", return_value=kernel32), patched("common", "_close_pipes"),
+                  patched("common", "_stop_bounded", side_effect=lambda *_args, order=order: order.append("stopped")),
+                  self.assertRaises(KeyboardInterrupt), common_process._managed_child(child)):
+                self.fail("the child is handed out without its job")
+            self.assertEqual(order, wanted, call)
+
+    def test_interrupt_before_the_job_reaps_a_real_child(self):
+        """Ctrl-C before the job holds the child must not leave it running, and closes its pipes."""
+        child = common_process._start([sys.executable, "-c", "import time; time.sleep(60)"],
+                                      stdout=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(child.kill)
+        with (patched("common", "_join_job", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt), common_process._managed_child(child, 5)):
+            self.fail("the block ran without its job")
+        self.assertIsNotNone(child.returncode, "the child was not reaped")
+        self.assertTrue(child.stdout.closed)
+
+    def test_interrupted_assignment_keeps_the_job_for_the_stop(self):
+        """The stop ends the job through its handle, so the handle is known and still open."""
+        kernel32, child = mock.Mock(), mock.Mock(_handle=1)
+        kernel32.CreateJobObjectW.return_value = 7
+        kernel32.AssignProcessToJobObject.side_effect = KeyboardInterrupt
+        with contextlib.ExitStack() as held:
+            with (patched("common", "_kernel32", return_value=kernel32), patched("common", "ctypes", mock.Mock()),
+                  mock.patch.object(os, "name", "nt"), self.assertRaises(KeyboardInterrupt)):
+                common_process._join_job(child, held)
+            self.assertEqual(child.job, 7)
+            kernel32.CloseHandle.assert_not_called()
+        kernel32.CloseHandle.assert_called_once_with(7)
+
     @contextlib.contextmanager
     def failing_child(self, child, failure, kill_error=None):
         """Fail either runner during collection, with no system kill or signal."""
@@ -7392,6 +7535,7 @@ class HookStop(unittest.TestCase):
         with (
             patched("common", "_start", return_value=child),
             patched("common", collector, side_effect=failure),
+            patched("common", "_join_job"),
             patched("common", "_kill_bounded", side_effect=kill_error) as kill,
         ):
             yield kill
@@ -7481,7 +7625,11 @@ class HookStop(unittest.TestCase):
                   " stdin=subprocess.DEVNULL, close_fds=False, start_new_session=True)")
         process = common_process._spawn_bounded([sys.executable, "-c", holder], None, None)
         started = time.monotonic()
-        with self.assertRaisesRegex(HookError, "timed out"), common_process._managed_child(process, 0.3):
+        with (
+            patched("common", "_join_job"),  # the job would end the holder too
+            self.assertRaisesRegex(HookError, "timed out"),
+            common_process._managed_child(process, 0.3),
+        ):
             common_process._bounded_output_threaded(process, 1.5, 1024)
         self.assertLess(time.monotonic() - started, 5)
         self.assertTrue(process.stdout_thread.is_alive())
@@ -7590,5 +7738,115 @@ class ScannerFixtureFiles(unittest.TestCase):
             self.assertEqual((repo / "go.mod").read_bytes(), b"module example.test/fixture\n")
 
 
+PART_ARGUMENT = re.compile(r"--part=([1-9][0-9]{0,2})/([1-9][0-9]{0,2})")
+
+
+def suite_tests(suite):
+    """Return the test cases of suite in run order."""
+    pending, cases = [suite], []
+    for _ in range(100_000):
+        if not pending:
+            return cases
+        item = pending.pop()
+        if isinstance(item, unittest.TestSuite):
+            pending.extend(reversed(list(item)))
+        else:
+            cases.append(item)
+    raise ValueError("the suite holds more entries than one run may read")
+
+
+def suite_part(suite, argument):
+    """Return the tests of one part, named --part=K/N: every Nth test of suite, starting at the Kth.
+
+    A malformed or empty part is an error, because a run without tests would read as a pass.
+    """
+    match = PART_ARGUMENT.fullmatch(argument)
+    if match is None:
+        raise ValueError(f"{argument}: expected --part=K/N")
+    part, parts = int(match[1]), int(match[2])
+    cases = suite_tests(suite)[part - 1::parts] if part <= parts else []
+    if not cases:
+        raise ValueError(f"{argument}: this part holds no test")
+    return unittest.TestSuite(cases)
+
+
+class SuiteParts(unittest.TestCase):
+    """The parts the commit check runs hold every test of this file once (#2008)."""
+
+    def own_suite(self):
+        """Load this file's tests as a whole run does."""
+        return unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+
+    def test_the_parts_of_the_commit_check_hold_every_test_once(self):
+        """Read the parts from the real commands and compare them with the whole suite."""
+        name = ".config/lefthook/scripts/test_hooks.py"
+        commands = [command for command in self_test_commands(ROOT) if name in command]
+        self.assertGreater(len(commands), 1)
+        ran = [case.id() for command in commands
+               for case in suite_tests(suite_part(self.own_suite(), command[-1]))]
+        whole = [case.id() for case in suite_tests(self.own_suite())]
+        self.assertIn(self.id(), whole)
+        self.assertEqual(sorted(ran), sorted(whole))
+
+    def test_one_part_is_the_whole_suite_in_order(self):
+        """Keep the order, so the tests of a class stay together and share its setup."""
+        self.assertEqual([case.id() for case in suite_part(self.own_suite(), "--part=1/1")],
+                         [case.id() for case in suite_tests(self.own_suite())])
+
+    def test_a_part_that_names_no_test_is_refused(self):
+        """Refuse a malformed part, one past the last, and one the suite is too small for."""
+        for argument in ("--part=", "--part=0/2", "--part=1/0", "--part=3/2", "--part=1", "--part=1/2x"):
+            with self.subTest(argument=argument), self.assertRaisesRegex(ValueError, "--part="):
+                suite_part(self.own_suite(), argument)
+        with self.assertRaisesRegex(ValueError, "holds no test"):
+            suite_part(unittest.TestSuite([self]), "--part=2/2")
+
+    def test_the_exit_status_of_a_part_is_its_result(self):
+        """End with 1 for a failing test and a refused part, with 0 for a passing part, and show a warning as a whole run does."""
+        def planted(result):
+            """Return a suite of one test that ends as result says."""
+            return unittest.TestSuite([unittest.FunctionTestCase(result)])
+
+        def fails():
+            """End as a failing test."""
+            raise AssertionError("planted")
+
+        def warns():
+            """Pass with a warning."""
+            warnings.warn("planted warning", ResourceWarning, stacklevel=1)
+
+        for suite, argument, options, status, told in (
+                (planted(fails), "--part=1/1", [], True, "FAILED (failures=1)"),
+                (planted(warns), "--part=1/1", [], False, "planted warning"),
+                (planted(warns), "--part=1/1", ["ignore"], False, "OK"),
+                (planted(warns), "--part=2/2", [], "test_hooks.py: --part=2/2: this part holds no test", "")):
+            with self.subTest(told=told, argument=argument, options=options):
+                with mock.patch.object(unittest.defaultTestLoader, "loadTestsFromModule", return_value=suite), \
+                        contextlib.redirect_stderr(io.StringIO()) as shown, warnings.catch_warnings(), \
+                        mock.patch.object(sys, "warnoptions", options), self.assertRaises(SystemExit) as ended:
+                    warnings.simplefilter("ignore")  # as Python does without an option, and with -W ignore
+                    main([argument])
+                self.assertEqual(ended.exception.code, status)
+                self.assertIn(told, shown.getvalue())
+                self.assertEqual("planted warning" in shown.getvalue(), told == "planted warning")
+
+    def test_a_suite_without_parts_keeps_its_one_command(self):
+        """Run every other suite as before."""
+        suite = ".config/lefthook/scripts/test_checkpoint.py"
+        self.assertEqual(checks.suite_commands(suite), [[sys.executable, "-B", suite]])
+
+
+def main(arguments):
+    """Run the whole file as unittest does, or the one part that --part=K/N names."""
+    if len(arguments) != 1 or not arguments[0].startswith("--part"):
+        unittest.main(verbosity=2)
+        return
+    try:
+        part = suite_part(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]), arguments[0])
+    except ValueError as error:
+        sys.exit(f"test_hooks.py: {error}")
+    sys.exit(not unittest.TextTestRunner(verbosity=2, warnings=None if sys.warnoptions else "default").run(part).wasSuccessful())
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    main(sys.argv[1:])

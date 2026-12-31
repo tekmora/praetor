@@ -1,0 +1,2 @@
+type: fixed
+title: 'Git hooks: split the self-tests of test_hooks.py into eight parts, so that a commit on Windows stays inside the time limit'
