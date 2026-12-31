@@ -35,6 +35,10 @@ LANDED_CHECK_TIMEOUT = 5
 # Seconds for git check-ref-format, the judge of a remote or base name.
 REF_CHECK_TIMEOUT = 5
 PULL_REQUEST_TIMEOUT = 2
+# The three tries of the listing: a forge that paces its callers answers after some seconds.
+PULL_REQUEST_LISTING_TIMEOUTS = (PULL_REQUEST_TIMEOUT, 4, 8)
+# How long a completed read of a branch's pull request stands in for a lookup that failed.
+PULL_REQUEST_MEMORY = 24 * 60 * 60
 # gh 2.100.0 requests the first 100 contexts for pr list; equality is incomplete.
 MAX_CHECKS = 100
 # GitHub reports check-run start times in UTC with second precision.

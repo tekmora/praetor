@@ -42,6 +42,7 @@ type checkpointSource struct {
 // recorded here (checkpoint_prior_test.go).
 var priorCheckpointDigests = map[string]map[string]string{
 	checkpointScript: {
+		"67040a0f7a8617975108daa659871d288501675ee446b8c6b36bf644a69866cb": "a failed pull request lookup names its branches and uses the last read",
 		"49402daddb0f98682d60de6a6be10a436dd265fded63289bab21b4de4f6543ff": "scripts split into modules below 500 lines of code",
 		"a7292df6ea8d0363a4e585c3fc3157024dec1d90bee3b996eb29c0f93780e385": "stop reads share one time budget and the report keeps what they found",
 		"f83bd89938ab00581becbc160d59c1df866f2bcf01f7ab4b8103a6dba05746a2": "checkpoint remote mismatch names the organization move repair",
@@ -100,6 +101,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"87787d4467caf5d1a73306ae28fef921a8d27f8e2a7c303336ba17808869f49e": "scripts split into modules below 500 lines of code",
 	},
 	checkpointCommonProcess: {
+		"8c1a37f633a3db3c5b31fb681743baf720fa0e267ccc4574ec570ff68e54b571": "a failed pull request lookup names its branches and uses the last read",
 		"41bce2368428182a0396cb0d5b5be7b1dd26e0285bb021653c4464a0fdae0caf": "Windows stop ends the job object of the child (#2388)",
 		"3ebd3ae0c86effd79ee228fbe72e785f1293fabd2be98fd7ca2a9efb3a0fe1a4": "scripts split into modules below 500 lines of code",
 	},
@@ -110,16 +112,20 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"0672d8b9b8e3c159a7769aeb30c4b940b034210956d2132a617c0353884138d1": "scripts split into modules below 500 lines of code",
 	},
 	checkpointBase: {
+		"3e6ed4bae84bd11e7348f90a01d65a01acab5c72b9f9814382ec8b8de74d1b29": "a failed pull request lookup names its branches and uses the last read",
 		"a7d2b43730c01b5fe71d1016a6e2a186302cbf60d1692f27e8e1ad64a7186b56": "scripts split into modules below 500 lines of code",
 	},
 	checkpointPolicyModule: {
+		"61b8206edaeb1aabd9fee3caa12722ef45b6248b9ada283fcc80c6fac1b5ab5f": "a failed pull request lookup names its branches and uses the last read",
 		"25e5297c5cac2480eb3c42f5bac0e694aac21775d5c2e4c5793692584d694500": "scripts split into modules below 500 lines of code",
 	},
 	checkpointTree: {
+		"d9b8dbe4cc91729478a76125d5e49526611d267d20f74ccbc6210c5a1decb9bd": "a failed pull request lookup names its branches and uses the last read",
 		"ad30fce04c7bf969150cbcdfbe84344f9fd3799f5754474d7bbe031736f13d31": "live gate identity on Windows and under both command names",
 		"ff2b92cb3d517cfefd53d6a8e786f5d9330a9e051d11524995a12d8d90cebf08": "scripts split into modules below 500 lines of code",
 	},
 	checkpointLanded: {
+		"b623b550a21c7f8e3e7447c27ebfe1bf5cf21a04e26a9e2b942532df18d10cad": "a failed pull request lookup names its branches and uses the last read",
 		"090424a9d0aa5a2074176e6f42f82a60bb59d9c675e0cc94dfef8f4006d289c1": "scripts split into modules below 500 lines of code",
 	},
 	checkpointPublication: {

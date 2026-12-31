@@ -1,5 +1,6 @@
 """Public worktree diffing, OPEN ledger matching, and candidate discovery."""
 
+import json
 import os
 import re
 import time
@@ -173,12 +174,27 @@ def _held_path(open_names, path):
     return re.search(pattern, text) is not None
 
 
+def _shown_branch(name):
+    """At most 200 characters of a branch name, with whole escapes for those that do not print."""
+    shown = ""
+    for char in name[:200]:
+        piece = char if char.isprintable() else json.dumps(char)[1:-1]
+        if len(shown) + len(piece) > 200:
+            break
+        shown += piece
+    return shown
+
+
 def _named_worktree(open_names, entry):
-    """Match branch, directory name, or whole path in precomputed OPEN.md sets."""
+    """Match branch, directory name, or whole path in precomputed OPEN.md sets.
+
+    A branch also counts by the form an action shows it in: that one is there to be copied.
+    """
     branch = entry.get("branch", "").removeprefix("refs/heads/")
     directory = Path(entry["path"]).name
     return (
         _held_name(open_names, "branches", branch)
+        or _held_name(open_names, "branches", _shown_branch(branch))
         or _held_name(open_names, "directories", directory)
         or _held_path(open_names, entry["path"])
     )
@@ -197,9 +213,12 @@ def _open_worktree_text(root):
 
 
 def _worktree_base_ahead(path, cfg, budget):
-    """Return whether this branch is pushed to its configured remote and ahead of base."""
+    """Return whether this branch is pushed to its configured remote and ahead of base.
+
+    A branch the policy lists in target_branches takes pull requests and needs none of its own.
+    """
     branch = _branch(path, budget=budget)
-    if not branch:
+    if not branch or branch in cfg.get("target_branches", ()):
         return False
     tracking = f"refs/remotes/{cfg['remote']}/"
     tip = _resolve_ref(path, tracking + branch, budget)

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ from checkpoint_base import (
 )
 from checkpoint_landed import (
     _apply_pull_request_states,
+    _claim_pulls,
     _judge_worktree_candidates,
     _pull_request_states,
 )
@@ -49,6 +51,7 @@ from checkpoint_tree import (
     _open_worktree_text,
     _open_worktrees,
     _recent_unnamed_worktrees,
+    _shown_branch,
     _worktree,
 )
 from common import HookBudget, HookError, prepare_checkpoint_session
@@ -68,7 +71,7 @@ def _session_owned_worktrees(common_dir):
 
 
 def _unfinished_worktree_records(root, cfg):
-    """Observe recent worktrees; return records, skip note, unverified count."""
+    """Observe recent worktrees; return records, skip note, unverified branches."""
     budget = _STOP.budget or HookBudget(WORKTREE_CHECK_BUDGET)
     _step("common Git directory")
     common_dir = _git_common_dir(root)
@@ -81,12 +84,16 @@ def _unfinished_worktree_records(root, cfg):
     if candidates:
         _step("unfinished worktree scan")
     records, pr_candidates = _judge_worktree_candidates(root, cfg, candidates, budget)
+    asked = time.time_ns()
+    _claim_pulls((common_dir, asked), pr_candidates)
     states, skipped = _pull_request_states(
         root, cfg, [item[0]["branch"] for item in pr_candidates], budget.expires
     )
     if states and any(kind == "landed" for _, _, kind in pr_candidates):
         _step("landed check")
-    unverified_pushed = _apply_pull_request_states(cfg, pr_candidates, states, budget)
+    unverified_pushed = _apply_pull_request_states(
+        cfg, pr_candidates, states, budget, (common_dir, asked)
+    )
     unfinished = [(entry, reasons) for entry, reasons in records if reasons]
     unfinished.extend(
         ({"path": path, "branch": ""}, [UNREAD_REASON]) for path in unread
@@ -146,6 +153,43 @@ def _worktree_actions(records, result):
         )
 
 
+# What the cause of a failed lookup says, in the words of the action; the first pattern that
+# fits counts.
+UNVERIFIED_CAUSES = (
+    (r"timed out|rate limit", "the forge is slow or paces requests"),
+    (r"not signed in", "gh is not signed in"),
+    (r"budget exhausted", "the time of this check ran out"),
+)
+
+
+def _unverified_action(branches, cause):
+    """Name the pushed branches whose pull request no lookup could read, and what to do.
+
+    A forge that paces or refuses for its rate limit, and one that is slow, says nothing about
+    a pull request: the action must not read as if one were missing.
+    """
+    # What the names leave free is for the advice and the cause, which has any length.
+    names, room = [], 500
+    for name in branches:
+        shown = _shown_branch(name)
+        room -= len(shown) + 2
+        if room < 0:
+            break
+        names.append(shown)
+    more = (
+        f" and {len(branches) - len(names)} more" if len(names) < len(branches) else ""
+    )
+    why = next(
+        (text for pattern, text in UNVERIFIED_CAUSES if re.search(pattern, cause)),
+        "no answer from the forge",
+    )
+    return (
+        f"Pull request lookup failed, {why}: {len(branches)} pushed branch(es) unverified: "
+        f"{', '.join(names)}{more}; retry, or name each branch with its next step in "
+        f".workingdir/OPEN.md ({cause})"
+    )[: common.MAX_ACTION_LENGTH]
+
+
 def _add_unfinished_worktrees(root, cfg, result):
     """Append bounded stop actions for every recent unnamed worktree with unfinished work."""
     if result.get("deferred"):
@@ -162,10 +206,7 @@ def _add_unfinished_worktrees(root, cfg, result):
         result["pull_request_check_skipped"] = skipped
     _worktree_actions(records, result)
     if unverified_pushed:
-        result["actions"].append(
-            f"Pull request lookup failed ({skipped}): {unverified_pushed} pushed "
-            "branch(es) unverified; retry or name in .workingdir/OPEN.md"
-        )
+        result["actions"].append(_unverified_action(unverified_pushed, skipped))
 
 
 def _empty_result(include_paths):
