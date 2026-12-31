@@ -198,7 +198,7 @@ func appendStateLog(ctx context.Context, rootPath string, snap *StateSnapshot, s
 	if size := len(entryFromSnapshot(snap, summary).render()); size > maxStateEntryBytes {
 		return fmt.Errorf("STATE.md entry is %d bytes, above the %d-byte bound for one entry; shorten the --log text", size, maxStateEntryBytes)
 	}
-	binding, err := bindStateV2(ctx, lRoot, snap)
+	binding, err := bindStateWrite(ctx, lRoot, snap)
 	if err != nil {
 		return err
 	}
@@ -213,6 +213,9 @@ func appendStateLog(ctx context.Context, rootPath string, snap *StateSnapshot, s
 // withoutLegacyMarker drops only a terminal v1 marker. Earlier v2 markers
 // still carry the newest tree digest for other worktrees.
 func withoutLegacyMarker(content []byte) string {
+	if body, had := withoutCompanion(content); had {
+		return string(body)
+	}
 	if match := syncMarker.FindIndex(content); match != nil {
 		return string(content[:match[0]])
 	}
@@ -227,6 +230,7 @@ func (b syncBinding) writeStateEntry(ctx context.Context, stateFile string, expe
 	marker, digest := b.marker(updated)
 	snap.StateHash = digest
 	updated += marker
+	updated += b.companion(updated)
 
 	if len(updated) > contextopt.MaxSourceBytes {
 		return 0, fmt.Errorf("STATE.md append exceeds %d bytes", contextopt.MaxSourceBytes)

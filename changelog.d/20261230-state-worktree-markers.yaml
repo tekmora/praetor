@@ -1,3 +1,7 @@
 type: fixed
-title: Syncing a shared state ledger keeps other unchanged worktrees current and still detects edits to ledger history.
+title: >-
+  Syncing a shared ledger keeps unchanged worktrees current while their markers remain
+  and still detects edits to history. Rotation and compaction retain the latest marker
+  per worktree within 100 entries and 512 KiB of marked entries (half the snapshot limit).
+  Older versions of `praetorctl` still verify the checkout that synced last.
 issue: '#2289'

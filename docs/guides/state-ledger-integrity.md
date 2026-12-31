@@ -393,14 +393,18 @@ post-commit hook's text becomes `post-commit sync`. One rendered entry is bounde
 
 `state sync` keeps `STATE.md` bounded without a manual step
 (`internal/state/state_rotate.go`). While the log holds at most 200 entries and at most
-256 KiB, sync only appends. Once either trigger is crossed, sync moves older entries
-into a new file beside the ledger, `.workingdir/STATE.history-<UTC timestamp>.md`.
-The new entry and the command output both name the archive.
+256 KiB, sync only appends. Above either trigger, it checks what can move.
+Only a sync that moves entries creates `.workingdir/STATE.history-<UTC timestamp>.md`.
+The new entry and command output name that archive.
 
-- Rotation looks at the newest 100 entries before the append. It keeps the latest
-  entry for each worktree in that window, then fills the remaining 128 KiB budget
-  from newest to oldest. If the required entries alone exceed 128 KiB, they take
-  priority. The 1 MiB snapshot limit still applies.
+- Before appending, rotation scans the newest 100 entries, including entries without
+  markers. It reserves the latest marked entry per worktree, newest first, stopping
+  when the next would take the reserved entries over 512 KiB (half the 1 MiB snapshot limit).
+- Reserved entries take priority over the usual 128 KiB retention target. Rotation
+  fills any space left under that target with other entries, newest first.
+  When only the byte trigger is crossed, sync waits until the other entries exceed
+  128 KiB before archiving them, or until the file has no room for two more entries.
+  Large reserved entries alone never force an archive.
 - The preamble stays in place. Both files keep whole entries in their original
   order. The archive can have gaps where a recent worktree's entry stayed active.
 - Archive files are never replaced or deleted. Each name is claimed exclusively; an
@@ -410,13 +414,14 @@ The new entry and the command output both name the archive.
 - The sync marker covers the rewritten log, so `state sync --verify` passes after a
   rotation exactly as after an append.
 
-The behaviour is covered by `internal/state/state_rotate_test.go`.
+See `internal/state/state_rotate_test.go` and `TestSyncStateBatchesHistory` in
+`internal/state/sync_binding_worktree_test.go`.
 
 ### What the sync marker binds
 
 `praetorctl state sync --verify .` checks the final marker for shared history and
 ledger changes, then finds the newest marker for the calling worktree. A sync in a
-linked checkout leaves every other unchanged checkout current (#2289). A commit
+linked checkout leaves unchanged checkouts with retained markers current (#2289). A commit
 makes only that checkout stale. An edit to a shared ledger makes every checkout
 stale until one of them syncs the edit.
 
@@ -442,11 +447,27 @@ in front of it, which keeps `tree` and `at` for its worktree.
 
 A stale result names the part that differs; one of a former marker names none. Editing an
 earlier entry, moving entries, cutting off the last ones, changing the last marker or adding
-text after it fails the log check. Verification never searches
-archived history. If the worktree has no retained marker, run
-`praetorctl state sync .` in that worktree. Two writers starting from the same
+text after it, one line of the former kind aside, fails the log check. Verification never searches
+archived history. If rotation moves a worktree's last marked entry or compaction
+drops its marker, verification reports `state synchronization missing for this worktree`.
+Run `praetorctl state sync .` in that worktree. Two writers starting from the same
 snapshot cannot both replace it. Retry a refused write against the updated log.
 See `internal/state/sync_binding_worktree_test.go` for these cases.
+
+A sync writes a marker of the former kind as the last line of the file, behind its own:
+
+```text
+<!-- praetor-state:v1 sha256:… -->
+```
+
+It is there for a `praetorctl` from before #2408, which reads nothing else: the hooks of an older
+branch, or of a clone whose default branch builds an older engine. That one accepts the checkout that
+synced last and judges every other one by the same line, as it always did. This engine never judges
+that line where its own marker stands in front of it, and the next sync replaces it.
+
+An engine built from `main` between #2408 and this change knows both kinds and judges the former line
+first. With such an engine a checkout can read as stale after another one has synced with this one, as
+before #2408. `praetorctl state sync .` in that checkout ends it, and so does a newer engine.
 
 Git reports both full object IDs for a binary change. The binding therefore detects
 a same-size replacement without buffering a binary patch. If a binary change was
@@ -532,10 +553,10 @@ Both roots are canonicalised before hashing. Windows short and long names and
 macOS paths through `/var` and `/private/var` must resolve to the same directory
 (#135, `internal/state/sync_binding_alias_test.go`).
 
-A final `praetor-state:v1` marker still uses the original combined hash
-(`stateBinding` and `stateLogHash` in `internal/state/sync_binding.go`). The next
-sync writes v2. Earlier v1 entries can stay in the log. Each worktree needs its
-own v2 sync to verify independently.
+A final `praetor-state:v1` marker with none of the present kind in front of it is judged by the
+original combined hash (`stateBinding` and `stateLogHash` in `internal/state/sync_binding.go`). The
+next sync writes v2. Earlier v1 entries can stay in the log. Each worktree needs its own v2 sync to
+verify independently.
 
 One path is outside the Git binding besides `.workingdir`: the gate's Exit-0 receipt
 `.standards-receipt.json` at the ledger root. `praetorctl gate run` writes it after the turn's
@@ -569,12 +590,13 @@ the new sidecar and compares every record with the original, field by field and 
 order, down to time offsets and nanoseconds. Any difference refuses the migration
 with both files unchanged. On success it resynchronizes.
 
-`state compact` rewrites every engine-written legacy entry into the compact form and
-keeps the newest v2 marker for each worktree in the same 100-entry window as
-rotation. It drops superseded markers and appends a certifying entry for the
-caller in the same atomic write. An entry it does not recognise, including hand-written notes
-under a `### [` heading, is kept line for line; only trailing blank lines are
-normalized. Values are carried over unchanged.
+`state compact` rewrites engine-written legacy entries and drops superseded v2
+markers. It keeps the newest marker per worktree within the last 100 entries,
+up to 512 KiB of marked entries (half the snapshot limit). On a rewrite, the
+caller's new certifying entry counts toward both limits in the same atomic write.
+Entries outside either bound keep their text even when they lose their markers.
+Unrecognised entries, including hand-written notes under a `### [` heading, stay
+line for line apart from trailing blank lines. Values are carried over unchanged.
 
 Measured on a copy of this repository's ledger on 2026-09-18 (the real ledger was
 not touched):

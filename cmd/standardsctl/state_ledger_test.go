@@ -27,7 +27,8 @@ func TestStateCompactCommand(t *testing.T) {
 	if err := dispatchCommand("state", []string{"sync", dir}); err != nil {
 		t.Fatal(err)
 	}
-	if got := readFixtureFile(t, dir, ".workingdir/STATE.md"); strings.Count(got, "<!-- praetor-state") != 1 {
+	if got := readFixtureFile(t, dir, ".workingdir/STATE.md"); strings.Count(got, "<!-- praetor-state:v2") != 1 ||
+		strings.Count(got, "<!-- praetor-state:v1") != 1 {
 		t.Fatalf("sync kept a superseded marker:\n%s", got)
 	}
 	out, err := captureStdout(t, func() error { return dispatchCommand("state", []string{"compact", "--dir=" + dir}) })

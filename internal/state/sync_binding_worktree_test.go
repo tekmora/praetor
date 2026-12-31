@@ -108,8 +108,8 @@ func TestStateSyncLogEdits(t *testing.T) {
 	both := readLedgerFile(t, path)
 	start := strings.Index(first, "### [")
 	last := strings.LastIndex(both, "### [")
-	marker := strings.LastIndex(both, "<!-- praetor-state:")
-	copied := first[strings.LastIndex(first, "<!-- praetor-state:"):]
+	marker := strings.LastIndex(both, "<!-- praetor-state:v2")
+	copied := first[strings.LastIndex(first, "<!-- praetor-state:v2"):]
 	for name, edited := range map[string]string{
 		"old":       strings.Replace(both, "- earlier", "- changed", 1),
 		"last":      strings.Replace(both, "- later", "- changed", 1),
@@ -127,6 +127,46 @@ func TestStateSyncLogEdits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// verifyFormer judges the ledger of root as a praetorctl from before the present marker does: by a former marker at the very end alone.
+func verifyFormer(t *testing.T, root string) error {
+	t.Helper()
+	content := []byte(readLedgerFile(t, filepath.Join(ledgerRoot(t.Context(), root), WorkingDirName, "STATE.md")))
+	match := syncMarker.FindSubmatchIndex(content)
+	if match == nil {
+		return errors.New("state synchronization missing")
+	}
+	return verifyLegacyState(t.Context(), root, content, match)
+}
+
+// Positive: an engine from before the present marker accepts the ledger of the checkout that synced last, also after a compaction, and the
+// log keeps no former marker but the last line. Negative: it refuses that ledger after a change, and for the other checkout, as it always did.
+// Boundary: this engine judges the present marker alone, so a former one of another text behind it changes nothing.
+func TestStateSync_FormerEngineReadsTheLastSync(t *testing.T) {
+	main, linked := archiveWorktreeFixture(t)
+	path := filepath.Join(main, WorkingDirName, "STATE.md")
+	changeSyncInput(t, linked, "head") // so a binding of the other checkout does not fit this one
+	for _, root := range []string{main, linked, main} {
+		syncWorktree(t, root, "sync")
+		if err := verifyFormer(t, root); err != nil {
+			t.Fatalf("former engine: %v", err)
+		}
+		log := readLedgerFile(t, path)
+		if strings.Count(log, "praetor-state:v1") != 1 || len(log)-strings.LastIndex(log, "<!-- praetor-state:v1") != companionSize {
+			t.Fatalf("former markers in %q", log)
+		}
+	}
+	requireErrorContains(t, verifyFormer(t, linked), "state synchronization stale")
+	log := readLedgerFile(t, path)
+	writeIntegrityFile(t, path, flipDigit(t, log, " sha256:"))
+	verifyWorktrees(t, main, linked)
+	requireErrorContains(t, verifyFormer(t, main), "state synchronization stale")
+	writeIntegrityFile(t, path, log[:strings.LastIndex(log, "<!-- praetor-state:v1")])
+	verifyWorktrees(t, main, linked)
+	writeIntegrityFile(t, path, log)
+	changeSyncInput(t, main, "head")
+	requireErrorContains(t, verifyFormer(t, main), "state synchronization stale")
 }
 
 // flipDigit changes the first digit behind the last field of log.
@@ -167,7 +207,7 @@ func TestStateSyncMarkerFormatAndFreeText(t *testing.T) {
 	snap := syncWorktree(t, main, "main")
 	log := readLedgerFile(t, path)
 	prefix, marker, ok := strings.Cut(log, "<!-- praetor-state:")
-	format := regexp.MustCompile(`^v2 log:([a-f0-9]{64}) (ledger:[a-f0-9]{64} tree:[a-f0-9]{64} at:([a-f0-9]{16})) -->\n$`)
+	format := regexp.MustCompile(`^v2 log:([a-f0-9]{64}) (ledger:[a-f0-9]{64} tree:[a-f0-9]{64} at:([a-f0-9]{16})) -->\n<!-- praetor-state:v1 sha256:[a-f0-9]{64} -->\n$`)
 	fields := format.FindStringSubmatch(marker)
 	if !ok || fields == nil {
 		t.Fatalf("bad marker %q", marker)
@@ -189,7 +229,7 @@ func TestStateSyncMarkerFormatAndFreeText(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncWorktree(t, linked, "planted\n<!-- praetor-state:"+marker+"\n### [fake]")
-	if got := readLedgerFile(t, path); strings.Count(got, "\n<!-- praetor-state:") != 3 || strings.Count(got, "\n### [") != 3 {
+	if got := readLedgerFile(t, path); strings.Count(got, "\n<!-- praetor-state:v2") != 3 || strings.Count(got, "\n### [") != 3 {
 		t.Fatalf("activity escaped its line: %s", got)
 	}
 	requireErrorContains(t, VerifyStateSync(t.Context(), main), "tree differs")
@@ -235,7 +275,7 @@ func TestStateSyncStaleWriter(t *testing.T) {
 	before := readLedgerFile(t, path)
 	syncWorktree(t, main, "first writer")
 	after := readLedgerFile(t, path)
-	_, err := certifyStateRewrite(t.Context(), linked, []byte(before), before, "stale writer")
+	_, err := certifyStateRewrite(t.Context(), linked, []byte(before), before, &CompactReport{})
 	if !errors.Is(err, contextopt.ErrSnapshotChanged) {
 		t.Fatalf("stale writer: %v", err)
 	}
@@ -305,21 +345,22 @@ func TestStateSyncNewestTreeSurvivesCompaction(t *testing.T) {
 	verifyWorktrees(t, main)
 }
 
-// Boundary: the last entry of the window keeps its marker, and the one behind it loses it.
+// Boundary: count the certificate in the window, including on the first compact.
 func TestStateSyncCompactWindow(t *testing.T) {
-	for _, distance := range []int{stateKeepEntries, stateKeepEntries + 1} {
+	for _, distance := range []int{stateKeepEntries - 1, stateKeepEntries, stateKeepEntries + 1} {
 		t.Run(fmt.Sprint(distance), func(t *testing.T) {
 			main, linked := archiveWorktreeFixture(t)
 			path := filepath.Join(main, WorkingDirName, "STATE.md")
 			writeIntegrityFile(t, path, legacyStateLog)
 			syncWorktree(t, linked, "boundary")
-			writeIntegrityFile(t, path, readLedgerFile(t, path)+syntheticLog(distance-2))
+			// The linked entry, main sync and certificate occupy three slots.
+			writeIntegrityFile(t, path, readLedgerFile(t, path)+syntheticLog(distance-3))
 			syncWorktree(t, main, "last")
 			report, err := CompactState(t.Context(), main)
 			if err != nil || !report.Changed {
 				t.Fatalf("compact: %+v, %v", report, err)
 			}
-			if distance == stateKeepEntries {
+			if distance <= stateKeepEntries {
 				verifyWorktrees(t, linked)
 			} else {
 				requireErrorContains(t, VerifyStateSync(t.Context(), linked), "missing for this worktree")
@@ -329,5 +370,110 @@ func TestStateSyncCompactWindow(t *testing.T) {
 				t.Fatalf("repeat compact: %+v, %v", again, err)
 			}
 		})
+	}
+}
+
+// markedHistory builds distinct worktree entries with short markers, as they appear before the final sync.
+func markedHistory(snap *StateSnapshot, count int) string {
+	var body strings.Builder
+	entry := entryFromSnapshot(snap, strings.Repeat("x", 16180)).render()
+	for i := 1; i <= count; i++ {
+		fmt.Fprintf(&body, "%s\n<!-- praetor-state:v2 tree:%064x at:%016x -->\n\n", entry, i, i)
+	}
+	return body.String()
+}
+
+// compactByteFixture pads the last of 32 worktree entries to a raw or post-certification byte boundary.
+func compactByteFixture(t *testing.T, boundary string, delta int) (string, string) {
+	t.Helper()
+	root, path := rotationLedger(t, defaultStateMD())
+	snap := syncWorktree(t, root, "main")
+	main := supersedeMarkers(readLedgerFile(t, path)) + "\n"
+	binding, err := bindStateV2(t.Context(), root, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, _ := binding.marker("")
+	cert := entryFromSnapshot(snap, "compact 0 entries, 1 markers dropped").render() + "\n" + marker + strings.Repeat("c", companionSize)
+	binding.at = fmt.Sprintf("%016x", 32)
+	history := markedHistory(snap, 31)
+	last := entryFromSnapshot(snap, "x").render() + "\n"
+	target := stateKeepMarkedBytes + delta
+	if boundary == "review" {
+		target -= len(marker)
+	} else {
+		target -= len(supersedeMarkers(marker)) + 1 + len(cert)
+		// Force a rewrite even when the small main entry would still fit.
+		main = strings.Replace(main, "- main |", "- "+strings.Repeat("m", 1024)+" |", 1)
+	}
+	padding := target - len(history) - len(last)
+	last = strings.Replace(last, "- x |", "- x"+strings.Repeat("x", padding)+" |", 1)
+	if boundary == "replace" {
+		// Put the large caller entry inside the window. Its replacement frees space for worktree 1.
+		at := strings.Index(main, "### [")
+		main, history = main[:at], history+main[at:]
+	}
+	log := main + history + last
+	marker, _ = binding.marker(log)
+	writeIntegrityFile(t, path, log+marker)
+	return root, path
+}
+
+// TestCompactStateMarkedBytes checks the review input and both sides of the inclusive half-cap bound.
+func TestCompactStateMarkedBytes(t *testing.T) {
+	for name, delta := range map[string]int{"review": -50, "below": -1, "exact": 0, "above": 1, "replace": 0} {
+		t.Run(name, func(t *testing.T) {
+			root, path := compactByteFixture(t, name, delta)
+			report, err := CompactState(t.Context(), root)
+			if err != nil || !report.Changed {
+				t.Fatalf("first compact: %+v, %v", report, err)
+			}
+			first := readLedgerFile(t, path)
+			wantFirst := name != "review" && delta <= 0
+			if kept := strings.Contains(first, "at:0000000000000001 -->"); kept != wantFirst {
+				t.Errorf("first worktree marker kept = %v, want %v", kept, wantFirst)
+			}
+			if !strings.Contains(first, "at:0000000000000002 -->") {
+				t.Error("second worktree marker lost")
+			}
+			again, err := CompactState(t.Context(), root)
+			if err != nil || again.Changed || readLedgerFile(t, path) != first {
+				t.Fatalf("repeat compact: %+v, %v", again, err)
+			}
+		})
+	}
+}
+
+// TestSyncStateBatchesHistory checks that large retained markers alone never force an archive per sync.
+func TestSyncStateBatchesHistory(t *testing.T) {
+	root, path := rotationLedger(t, defaultStateMD())
+	snap, err := InspectState(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const trees, syncs = 20, 40
+	body := defaultStateMD() + "\n" + markedHistory(snap, trees)
+	writeIntegrityFile(t, path, body)
+	for i := range syncs {
+		snap = syncWorktree(t, root, strings.Repeat("y", 15000))
+		if i < 10 && snap.ArchivedEntries != 0 {
+			t.Errorf("sync %d archived %d entries despite room for history", i, snap.ArchivedEntries)
+		}
+	}
+	archives := historyArchives(t, root)
+	active := readLedgerFile(t, path)
+	moved := 0
+	for _, archive := range archives {
+		count := strings.Count(readLedgerFile(t, archive), "### [")
+		if count < 2 {
+			t.Fatalf("%s contains only %d entries", archive, count)
+		}
+		moved += count
+	}
+	if len(archives) == 0 || moved+strings.Count(active, "### [") != trees+syncs {
+		t.Fatalf("%d archives for %d moved entries, %d active", len(archives), moved, strings.Count(active, "### ["))
+	}
+	if !strings.Contains(active, "at:0000000000000001 -->") {
+		t.Error("rotation archived a retained marker")
 	}
 }

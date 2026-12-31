@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -113,39 +112,13 @@ func bindWorkingDirSidecars(ctx context.Context, root string) ([]string, error) 
 	return parts, nil
 }
 
-// stateBinding preserves the exact v1 inputs and ordering for existing ledgers.
+// stateBinding is the binding of a ledger that ends with a former marker alone.
 func stateBinding(ctx context.Context, rootPath string, snap *StateSnapshot) (string, error) {
-	root, err := util.ResolveExistingPath(ctx, rootPath)
+	in, err := readBindingInputs(ctx, rootPath, snap)
 	if err != nil {
 		return "", err
 	}
-	parts := []string{"praetor-state:v1", root, snap.GitState, snap.Branch, snap.HeadSHA}
-	ledgerParts, err := bindWorkingDirLedgers(ctx, root)
-	if err != nil {
-		return "", err
-	}
-	parts = append(parts, ledgerParts...)
-	sidecarParts, err := bindWorkingDirSidecars(ctx, root)
-	if err != nil {
-		return "", err
-	}
-	parts = append(parts, sidecarParts...)
-	gitRoot := snap.RepoPath
-	if gitRoot == "" {
-		gitRoot = root
-	}
-	if snap.GitState == "available" || snap.GitState == "unborn" {
-		gitParts, err := stateGitBinding(ctx, gitRoot, snap.GitState)
-		if err != nil {
-			return "", err
-		}
-		parts = append(parts, gitParts...)
-	}
-	data, err := json.Marshal(parts)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+	return in.v1(snap)
 }
 
 // bindSidecar binds one ledger metadata sidecar when it exists. Ledgers without
