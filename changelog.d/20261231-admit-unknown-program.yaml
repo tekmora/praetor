@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Refuse a word that names no program in `praetorctl admit` at once with exit status 2, before it takes a place in the queue, and show that queue with `praetorctl admit --list`"

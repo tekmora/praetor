@@ -16,6 +16,21 @@ import (
 
 const localExecutor = "local"
 
+// LocalQueue is what ReadLocalQueue reads.
+type LocalQueue struct {
+	Builders int
+	Waiting  []QueuedStep
+}
+
+// QueuedStep is one waiting step. The queue records no label and no command of it.
+type QueuedStep struct {
+	PID    int
+	Waited time.Duration
+	Limit  int  // its own builder limit, 0 when unknown
+	Lands  bool // pushes or lands a change
+	Parked bool // its own host check fails now, so it holds no one up
+}
+
 // CheckLocalPlatform refuses a local step before any host reading or nested exemption.
 func CheckLocalPlatform() error {
 	if runtime.GOOS != "linux" {
