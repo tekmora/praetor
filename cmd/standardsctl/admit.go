@@ -25,8 +25,8 @@ import (
 // admitUsage is the usage line `admit` prints on a malformed call.
 const admitUsage = "usage: praetorctl admit [--local | --remote] [--landing] [--max-local-builders N] [--max-light-commits N] " +
 	"[--fallback MODE] [--label L] [--memory-high 16G] [--memory-max 24G] [--memory-swap-max 4G] [--min-available-gib 12] " +
-	"[--min-swap-free-gib 15] [--min-workspace-free-gib 6] [--max-load N] [--wait 6h] [--timeout 6h] -- <command> [args...], " +
-	"or praetorctl admit --list to read the queue of the workstation"
+	"[--min-swap-free-gib 15] [--min-workspace-free-gib 6] [--step-workspace-gib N] [--max-load N] [--wait 6h] [--timeout 6h] " +
+	"-- <command> [args...], or praetorctl admit --list to read the queue of the workstation"
 
 const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
 const admitExecutorsEnv = "PRAETOR_ADMIT_EXECUTORS"
@@ -39,19 +39,20 @@ const maxAdmitGiB = 1 << 20
 
 // admitOptions are the flags of one `admit` call.
 type admitOptions struct {
-	label        string
-	policy       admission.Policy
-	limits       admission.Limits
-	wait, poll   time.Duration
-	timeout      time.Duration
-	argv         []string
-	remoteArgv   []string // argv without the memory scope in front, for an executor
-	local        bool
-	remote       bool
-	defaultLoad  bool
-	builderLimit string
-	lightLimit   string
-	fallbackMode string
+	label            string
+	policy           admission.Policy
+	limits           admission.Limits
+	wait, poll       time.Duration
+	timeout          time.Duration
+	argv             []string
+	remoteArgv       []string // argv without the memory scope in front, for an executor
+	local            bool
+	remote           bool
+	defaultLoad      bool
+	builderLimit     string
+	lightLimit       string
+	fallbackMode     string
+	stepWorkspaceGiB *uint64
 }
 
 // runAdmit is `praetorctl admit`: it holds a heavy step until the host has the memory, swap and
@@ -384,6 +385,9 @@ func runRemoteAdmit(ctx, waitCtx context.Context, opts admitOptions, path string
 	if err != nil {
 		return waitStatus(ctx, waitCtx, err)
 	}
+	if opts.stepWorkspaceGiB != nil {
+		executor.StepWorkspaceGiB = opts.stepWorkspaceGiB
+	}
 	return runAdmittedRemoteStep(ctx, waitCtx, opts, executor, info, verdict)
 }
 
@@ -433,6 +437,9 @@ func runAdmittedRemoteStep(ctx, waitCtx context.Context, opts admitOptions, exec
 	defer func() {
 		resultErr = errors.Join(resultErr, releaseLease())
 	}()
+	if err := executor.RecordRunFolder(waitCtx); err != nil {
+		return waitStatus(ctx, waitCtx, fmt.Errorf("executor %s: record run folder: %w", executor.Name, err))
+	}
 	// The budget can run out while the reservation closes its roots; nothing starts after it.
 	if _, err := remainingWait(waitCtx); err != nil {
 		return waitStatus(ctx, waitCtx, err)
@@ -527,6 +534,8 @@ func parseAdmit(args []string) (admitOptions, error) {
 	poll := fs.Duration("poll", time.Minute, "time between host readings while held")
 	timeout := fs.Duration("timeout", 6*time.Hour, "longest the step runs once admitted")
 	policy := admission.DefaultPolicy()
+	var opts admitOptions
+	fs.Func("step-workspace-gib", "expected size of this remote run folder in GiB (overrides the executor setting)", opts.setStepWorkspace)
 	minAvail := fs.Uint64("min-available-gib", policy.MinAvailableBytes>>30, "least MemAvailable, in GiB, the host must report")
 	minSwap := fs.Uint64("min-swap-free-gib", policy.MinSwapFreeBytes>>30, "least SwapFree, in GiB, the host must report")
 	minRoom := fs.Uint64("min-workspace-free-gib", policy.MinWorkspaceFreeBytes>>30, "least room, in GiB, "+
@@ -548,9 +557,9 @@ func parseAdmit(args []string) (admitOptions, error) {
 	if *fallback != "" && *fallback != "local" {
 		return admitOptions{}, fmt.Errorf("--fallback %q is invalid, use local", *fallback)
 	}
-	opts := admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
+	opts = admitOptions{label: *label, policy: policy, limits: admission.Limits{MemoryHigh: *high, MemoryMax: *limit, MemorySwapMax: *swapMax},
 		builderLimit: *limitText, lightLimit: *lightText, wait: *wait, poll: *poll, timeout: *timeout, argv: argv, local: *local, remote: *remote,
-		defaultLoad: true, fallbackMode: *fallback}
+		defaultLoad: true, fallbackMode: *fallback, stepWorkspaceGiB: opts.stepWorkspaceGiB}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "max-load" {
 			opts.defaultLoad = false
@@ -561,6 +570,16 @@ func parseAdmit(args []string) (admitOptions, error) {
 	}
 	opts.label = logWord(opts.label)
 	return opts, opts.validate()
+}
+
+// setStepWorkspace rejects each invalid occurrence, even if a later flag would replace it.
+func (o *admitOptions) setStepWorkspace(value string) error {
+	size, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || size == 0 || size > maxAdmitGiB {
+		return fmt.Errorf("must be 1 to %d", maxAdmitGiB)
+	}
+	o.stepWorkspaceGiB = &size
+	return nil
 }
 
 // parseLocalBuilderLimit applies the same scan bound to the flag and its environment default.

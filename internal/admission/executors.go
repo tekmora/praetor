@@ -57,6 +57,9 @@ type Executor struct {
 	KnownHosts    string `json:"known_hosts,omitempty"`
 	// WorkspaceGiB is the limit of the work folder, 0 when the inventory declares none.
 	WorkspaceGiB uint64 `json:"workspace_gib,omitempty"`
+	// StepWorkspaceGiB estimates the final size of one run folder. Omission uses stepWorkspaceBytes.
+	StepWorkspaceGiB *uint64 `json:"step_workspace_gib,omitempty"`
+	runFolder        string
 }
 
 // executorDocument is the published inventory (lusoris/k8s apps/dev/build-executor/executors.json, schemaVersion 1).
@@ -68,16 +71,17 @@ type executorDocument struct {
 
 // publishedExecutor is one entry of the published inventory, in its own field names.
 type publishedExecutor struct {
-	Name          string `json:"name"`
-	Host          string `json:"host"`
-	Port          int    `json:"port"`
-	User          string `json:"user"`
-	WorkspaceRoot string `json:"workspaceRoot"`
-	Cores         *int   `json:"cores"`
-	MemoryGiB     uint64 `json:"memoryGiB"`
-	Class         string `json:"class"`
-	KnownHosts    string `json:"knownHosts"`
-	WorkspaceGiB  uint64 `json:"workspaceGiB"`
+	Name             string  `json:"name"`
+	Host             string  `json:"host"`
+	Port             int     `json:"port"`
+	User             string  `json:"user"`
+	WorkspaceRoot    string  `json:"workspaceRoot"`
+	Cores            *int    `json:"cores"`
+	MemoryGiB        uint64  `json:"memoryGiB"`
+	Class            string  `json:"class"`
+	KnownHosts       string  `json:"knownHosts"`
+	WorkspaceGiB     uint64  `json:"workspaceGiB"`
+	StepWorkspaceGiB *uint64 `json:"stepWorkspaceGiB"`
 }
 
 // ReadExecutors reads a bounded executor list: the published schemaVersion 1 document (an object) or the bare
@@ -128,14 +132,14 @@ func machineHost(host string) string {
 func decodeExecutors(raw []byte) ([]Executor, error) {
 	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
 		var executors []Executor
-		options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 2, MaxTokens: 22*maxExecutors + 2, RejectNull: true}
+		options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 2, MaxTokens: 24*maxExecutors + 2, RejectNull: true}
 		if err := strictjson.Decode(raw, &executors, options); err != nil {
 			return nil, err
 		}
 		return executors, nil
 	}
 	var doc executorDocument
-	options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 3, MaxTokens: 24*maxExecutors + 8, RejectNull: true}
+	options := strictjson.Options{MaxBytes: maxExecutorListBytes, MaxDepth: 3, MaxTokens: 26*maxExecutors + 8, RejectNull: true}
 	if err := strictjson.Decode(raw, &doc, options); err != nil {
 		return nil, fmt.Errorf("published executor list: %w", err)
 	}
@@ -150,7 +154,7 @@ func decodeExecutors(raw []byte) ([]Executor, error) {
 		}
 		executors = append(executors, Executor{Name: p.Name, SSHHost: p.Host, SSHPort: p.Port, SSHUser: p.User,
 			WorkspaceRoot: p.WorkspaceRoot, Cores: p.Cores, MemoryGiB: p.MemoryGiB, Class: p.Class, KnownHosts: p.KnownHosts,
-			WorkspaceGiB: p.WorkspaceGiB})
+			WorkspaceGiB: p.WorkspaceGiB, StepWorkspaceGiB: p.StepWorkspaceGiB})
 	}
 	return executors, nil
 }
@@ -191,6 +195,14 @@ func (e Executor) validateResources() error {
 		return fmt.Errorf("workspace_gib must be at most %d", maxExecutorMemoryGiB)
 	case e.Class != "cpu-offload":
 		return fmt.Errorf("unknown executor class %q", e.Class)
+	}
+	return e.validateStepWorkspace()
+}
+
+// validateStepWorkspace distinguishes an omitted estimate from an explicit zero.
+func (e Executor) validateStepWorkspace() error {
+	if e.StepWorkspaceGiB != nil && (*e.StepWorkspaceGiB == 0 || *e.StepWorkspaceGiB > maxExecutorMemoryGiB) {
+		return fmt.Errorf("stepWorkspaceGiB (step_workspace_gib) must be 1 to %d", maxExecutorMemoryGiB)
 	}
 	return nil
 }

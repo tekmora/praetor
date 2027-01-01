@@ -33,6 +33,65 @@ const (
 // ErrCheckoutChanged refuses an automatic step whose checkout no longer holds what the bundle holds.
 var ErrCheckoutChanged = errors.New("the checkout changed while the step waited for an executor")
 
+// RecordRunFolder binds this invocation's remote lease to the run folder before sending the checkout. A launcher
+// holds one remote lease at a time. Refuse an ambiguous owner instead of assigning the estimate to another step.
+func (e *Executor) RecordRunFolder(ctx context.Context) error {
+	if err := e.validateStepWorkspace(); err != nil {
+		return err
+	}
+	return withRunLeases(ctx, e.Name, e.recordRunLease)
+}
+
+// recordRunLease identifies this launcher's lease by its PID prefix within the selected executor.
+func (e *Executor) recordRunLease(root *os.Root, locks []string) error {
+	prefix := strconv.Itoa(os.Getpid()) + "-"
+	var lock string
+	for _, name := range locks {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if lock != "" {
+			return errors.New("multiple leases for this process")
+		}
+		lock = name
+	}
+	if lock == "" {
+		return fmt.Errorf("executor %s: no lease for this process", e.Name)
+	}
+	folder := e.folderName()
+	size := uint64(stepWorkspaceBytes / gib)
+	if e.StepWorkspaceGiB != nil {
+		size = *e.StepWorkspaceGiB
+	}
+	record := fmt.Sprintf("%d %s", size, folder)
+	if err := writeRunLease(root, lock, record); err != nil {
+		return err
+	}
+	e.runFolder = folder
+	return nil
+}
+
+// writeRunLease writes once to the existing empty inode. Replacing it would drop the link to the held lock.
+func writeRunLease(root *os.Root, name, record string) error {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != 0 {
+		return fmt.Errorf("expected empty step lease %q", name)
+	}
+	f, err := root.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return errors.Join(errors.New("step lease changed during publication"), err, f.Close())
+	}
+	_, err = f.WriteString(record)
+	return errors.Join(err, f.Close())
+}
+
 // RunRemote runs a noninteractive step in a disposable executor workspace. The SSH input
 // carries the source bundle and stays open as a lease until the command ends. When ctx is
 // canceled first, the lease closes before the command ends: the executor sees EOF, stops
@@ -245,7 +304,7 @@ func closeLease(lease *os.File) error {
 // remoteCommand formats the POSIX shell invocation for setting up and running the remote workspace step.
 func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout time.Duration, jobs int, memoryMaxBytes uint64) string {
 	args := []string{"timeout", "--kill-after=15s", timeoutSeconds(timeout + remoteOverhead), "sh", "-c", remoteWorkspaceScript,
-		"praetor-admit", executor.Name, executor.WorkspaceRoot, strconv.FormatInt(snapshot.size, 10), snapshot.objectFormat,
+		executor.folderName(), executor.Name, executor.WorkspaceRoot, strconv.FormatInt(snapshot.size, 10), snapshot.objectFormat,
 		snapshot.head, snapshot.tree, snapshot.prefix, strconv.FormatUint(memoryMaxBytes, 10),
 		strconv.Itoa(jobs), writesWord(step.Automatic), limitSeconds(timeout)}
 	args = append(args, forgeWords(snapshot.forge, remoteStepWords(step))...)
@@ -253,6 +312,14 @@ func remoteCommand(executor Executor, step Step, snapshot gitSnapshot, timeout t
 		args[i] = util.QuotePOSIXShellArg(arg)
 	}
 	return strings.Join(args, " ")
+}
+
+// folderName also gives direct RunRemote callers without a recorded lease a private run folder.
+func (e Executor) folderName() string {
+	if e.runFolder != "" {
+		return e.runFolder
+	}
+	return "praetor-admit." + rand.Text()
 }
 
 // remoteStepWords is the command the workspace script starts, in a session of its own.
@@ -321,7 +388,9 @@ if [ "$have" != "$want" ]; then
     echo "executor $execname: pod memory.max $have is not the step MemoryMax $want" >&2
     exit 1
 fi
-run=$(mktemp -d -- "$root/praetor-admit.XXXXXXXXXX")
+# The launcher chose this random basename before publishing the run. Never clean up an existing folder.
+run=$root/$0
+mkdir -- "$run"
 watcher= runner= born= starting= stopping= ran= forced= grace=0
 # Reads the stat of process $1 into $fields, the words behind its name: state, parent, group, session and, as the 20th, the start.
 # A name can hold line ends and ")", so the last line counts and what follows its last ")". Fails when the process is gone.

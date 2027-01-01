@@ -561,7 +561,8 @@ func TestRunAdmit_RemoteWorkspaceFloor(t *testing.T) {
 		out, want  string
 	}{
 		{"full folder", "disk-full", 20, []string{"--wait", completeProbeWait}, 75, "", "disk-full held: workspace room 3.0 GiB < 6.0 GiB floor " +
-			"(used 17.0 GiB of 20.0 GiB limit, read 0s ago, 50.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s)); next: if no " +
+			"(used 17.0 GiB of 20.0 GiB limit, read 0s ago, 50.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), 0 without a reading); " +
+			"next: if no " +
 			`step runs there, remove what a killed session left or trim the caches; largest folders: ".cache" (cache) 14.0 GiB, changed ` +
 			`5m0s ago, "praetor-admit.dead" (run folder) 2.0 GiB, changed 13h0m0s ago`},
 		{"floor of 3 GiB", "disk-full", 20, []string{"--min-workspace-free-gib", "3"}, 0, "ran\n", "workspace room 3.0 GiB, floor 3.0 GiB"},
@@ -676,7 +677,7 @@ func TestRunAdmit_RemoteCleanupFailureStaysRed(t *testing.T) {
 		t.Skipf("requires rm: %v", err)
 	}
 	// The stand-in keeps the run folder and removes everything else, as the workspace script and git ask.
-	writeAdmitExecutable(t, f.bin, "rm", "#!/bin/sh\ncase \"$*\" in *praetor-admit.??????????) exit 1 ;; esac\nexec "+
+	writeAdmitExecutable(t, f.bin, "rm", "#!/bin/sh\ncase \"$*\" in *praetor-admit.*) exit 1 ;; esac\nexec "+
 		util.QuotePOSIXShellArg(remove)+" \"$@\"\n")
 	_, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "true")
 	if code != 1 || strings.Contains(log, "lost the step") {
@@ -691,15 +692,15 @@ func TestRunAdmit_RemoteCleanupFailureStaysRed(t *testing.T) {
 // holds its lease the second waits.
 func TestRunAdmit_RemoteWorkspaceTwoSteps(t *testing.T) {
 	f := newAdmitFixture(t)
-	f.inventoryRaw(t, f.workspaceEntry("home", 8))
+	f.inventoryRaw(t, f.workspaceEntry("home", 7))
 	out, log, code := runAdmitCaptured(t, "--remote", "--", "sh", "-c", "echo ran")
-	if code != 0 || out != "ran\n" || !strings.Contains(log, "workspace room 7.0 GiB, floor 6.0 GiB") {
+	if code != 0 || out != "ran\n" || !strings.Contains(log, "workspace room 6.0 GiB, floor 6.0 GiB") {
 		t.Fatalf("first step: %d %q %q", code, out, log)
 	}
 	stop := startAdmitSubprocessLeaseHolder(t, "home")
 	out, log, code = runAdmitCaptured(t, "--remote", "--wait", completeProbeWait, "--", "sh", "-c", "echo ran")
-	if code != 75 || out != "" || !strings.Contains(log, "home held: workspace room 4.0 GiB < 6.0 GiB floor") ||
-		!strings.Contains(log, "3.0 GiB reserved for 1 running step(s)") {
+	if code != 75 || out != "" || !strings.Contains(log, "home held: workspace room 5.0 GiB < 6.0 GiB floor") ||
+		!strings.Contains(log, "1.0 GiB reserved for 1 running step(s), 1 without a reading") {
 		t.Fatalf("second step beside the first: %d %q %q", code, out, log)
 	}
 	stop()
@@ -1389,4 +1390,48 @@ func TestRemoteWaiter_CallerDeadlineKeepsBothCauses(t *testing.T) {
 		t.Fatalf("caller deadline: got %v, want both ErrNoExecutor and context.DeadlineExceeded", err)
 	}
 	f.assertClean(t)
+}
+
+// TestParseAdmitStepWorkspace accepts a positive whole number of GiB and names the flag on every refusal.
+func TestParseAdmitStepWorkspace(t *testing.T) {
+	for _, value := range []string{"0", "-1", "1048577", "1.5"} {
+		_, err := parseAdmit([]string{"--step-workspace-gib", value, "--", "true"})
+		if err == nil || !strings.Contains(err.Error(), "step-workspace-gib") {
+			t.Errorf("size %s: %v", value, err)
+		}
+	}
+	for _, value := range []string{"1", "20", "1048576"} {
+		if _, err := parseAdmit([]string{"--step-workspace-gib", value, "--", "true"}); err != nil {
+			t.Errorf("size %s: %v", value, err)
+		}
+	}
+}
+
+// TestRunAdmitStepWorkspace checks the size and folder published for a live step using the real workspace shell.
+func TestRunAdmitStepWorkspace(t *testing.T) {
+	f := newAdmitFixture(t)
+	entry := f.workspaceEntry("home", 30)
+	configured := strings.TrimSuffix(entry, "}") + `,"step_workspace_gib":4}`
+	for _, tc := range []struct {
+		entry, want string
+		flags       []string
+	}{
+		{entry, "1", nil},
+		{configured, "4", nil},
+		{configured, "20", []string{"--step-workspace-gib", "20"}},
+	} {
+		f.inventoryRaw(t, tc.entry)
+		const check = `set -eu
+set -- "$XDG_RUNTIME_DIR"/praetor-admit-leases/home/*.lock
+test "$#" = 1
+cat "$1"
+printf ' %s' "$(basename "$(dirname "$PWD")")"`
+		args := append([]string{"--remote"}, tc.flags...)
+		out, log, code := runAdmitCaptured(t, append(args, "--", "sh", "-c", check)...)
+		fields := strings.Fields(out)
+		if code != 0 || len(fields) != 3 || fields[0] != tc.want || fields[1] != fields[2] || !strings.HasPrefix(fields[1], "praetor-admit.") {
+			t.Errorf("want %s GiB with matching folder, got %d %q %q", tc.want, code, out, log)
+		}
+		f.assertClean(t)
+	}
 }

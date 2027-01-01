@@ -23,11 +23,15 @@ import (
 
 // heldFolder is a work folder that holds used GiB, on a disk with free GiB, with running steps on the executor.
 func heldFolder(used, free uint64, running int) workspaceReading {
-	return workspaceReading{used: used * gib, free: free * gib, running: running}
+	disk := workspaceReading{used: used * gib, free: free * gib}
+	for range running {
+		disk.reserveStep(stepWorkspaceBytes, "")
+	}
+	return disk
 }
 
 // TestWorkspaceGate holds a work folder without room and admits one with it. df answers for the whole disk, so its
-// free space never stands for the limit of the folder. Each step that runs there already holds 3 GiB back.
+// free space never stands for the limit of the folder. Each unmeasured step reserves 1 GiB by default.
 func TestWorkspaceGate(t *testing.T) {
 	const floor = 6 * gib
 	for _, tc := range []struct {
@@ -38,15 +42,15 @@ func TestWorkspaceGate(t *testing.T) {
 		want  string
 	}{
 		{"full folder on a disk with room", 20, heldFolder(17, 50, 0), false, "workspace room 3.0 GiB < 6.0 GiB floor " +
-			"(used 17.0 GiB of 20.0 GiB limit, read 0s ago, 50.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s))"},
+			"(used 17.0 GiB of 20.0 GiB limit, read 0s ago, 50.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), 0 without a reading)"},
 		{"free folder", 20, heldFolder(8, 50, 0), true, "workspace room 12.0 GiB, floor 6.0 GiB (used 8.0 GiB of 20.0 GiB limit"},
 		{"exactly the floor", 20, heldFolder(14, 50, 0), true, "workspace room 6.0 GiB, floor 6.0 GiB"},
 		{"limit smaller than the use", 20, heldFolder(25, 50, 0), false, "workspace room 0.0 GiB < 6.0 GiB floor (used 25.0 GiB of 20.0 GiB limit"},
 		{"disk with less than the folder may take", 20, heldFolder(1, 4, 0), false, "workspace room 4.0 GiB < 6.0 GiB floor"},
 		{"no limit declared, room on the disk", 0, heldFolder(17, 50, 0), true, "workspace room 50.0 GiB, floor 6.0 GiB (limit undeclared, 50.0 GiB free on its disk"},
 		{"no limit declared, disk full", 0, heldFolder(1, 5, 0), false, "(limit undeclared, 5.0 GiB free on its disk"},
-		{"running steps leave the floor", 20, heldFolder(8, 50, 2), true, "6.0 GiB reserved for 2 running step(s)"},
-		{"running steps take the room", 20, heldFolder(8, 50, 3), false, "workspace room 3.0 GiB < 6.0 GiB floor"},
+		{"running steps leave the floor", 20, heldFolder(12, 50, 2), true, "2.0 GiB reserved for 2 running step(s)"},
+		{"running steps take the room", 20, heldFolder(14, 50, 3), false, "workspace room 3.0 GiB < 6.0 GiB floor"},
 		{"limit below the floor", 4, heldFolder(0, 50, 0), false, "workspace limit 4.0 GiB is not above the 6.0 GiB floor, so no " +
 			"step ever fits; next: raise workspaceGiB in the inventory or lower --min-workspace-free-gib"},
 		{"limit equal to the floor", 6, heldFolder(0, 50, 0), false, "workspace limit 6.0 GiB is not above the 6.0 GiB floor"},
@@ -65,7 +69,7 @@ func TestWorkspaceGate(t *testing.T) {
 func TestWorkspaceGate_Unread(t *testing.T) {
 	noUse, noFree := heldFolder(0, 50, 0), heldFolder(1, 0, 0)
 	noUse.usedErr = fmt.Errorf("du %w", errScanBound)
-	full, taken, enough, sealed := heldFolder(0, 1, 0), heldFolder(0, 11, 2), heldFolder(0, 12, 2), heldFolder(0, 1, 0)
+	full, taken, enough, sealed := heldFolder(0, 1, 0), heldFolder(0, 7, 2), heldFolder(0, 8, 2), heldFolder(0, 1, 0)
 	full.usedErr, taken.usedErr, enough.usedErr = errStillReading, errStillReading, errStillReading
 	sealed.usedErr = errors.New("du ended with status 1: Permission denied")
 	noFree.freeErr = errors.New("df ended with status 1")
@@ -87,7 +91,8 @@ func TestWorkspaceGate_Unread(t *testing.T) {
 		{"free space unread, no limit declared", 0, noFree, 6 * gib, false, "workspace free space unread"},
 		{"floor 0", 20, noFree, 0, true, "workspace not judged (floor 0)"},
 		{"no reading on a full disk", 20, full, 6 * gib, false, "workspace room at most 1.0 GiB < 6.0 GiB floor (limit 20.0 GiB, " +
-			"1.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), use unread: du is still reading the folder); next: if no step runs there, remove"},
+			"1.0 GiB free on its disk, 0.0 GiB reserved for 0 running step(s), 0 without a reading, " +
+			"use unread: du is still reading the folder); next: if no step runs there, remove"},
 		{"an old reading on a full disk", 20, aged, 6 * gib, false, `or trim the caches; largest folders: ".cache" (cache) 14.0 GiB, changed 5m0s ago`},
 		{"no reading on a full disk, no limit declared", 0, full, 6 * gib, false, "workspace room 1.0 GiB < 6.0 GiB floor (limit undeclared, 1.0 GiB free"},
 		{"no reading of use or free space", 20, blind, 6 * gib, false, "workspace free space unread: df ended with status 1"},
@@ -373,7 +378,7 @@ func TestRemoteWait_CountsStepsAdmittedDuringProbe(t *testing.T) {
 		}
 		done <- release
 	}()
-	name, log, err := waitOnce(t, workspaceFloorBytes, map[string]uint64{"home": 8}, "home")
+	name, log, err := waitOnce(t, workspaceFloorBytes, map[string]uint64{"home": 7}, "home")
 	release := <-done
 	if release != nil {
 		defer func() {
@@ -563,4 +568,179 @@ func countAtOnce(t *testing.T, name string, counters int) []int {
 	}
 	wait.Wait()
 	return counts
+}
+
+// plantLeases writes the records of running steps into live locks of one executor.
+func plantLeases(t *testing.T, records []string) RemoteWaiter {
+	t.Helper()
+	skipWithoutUnixRuntime(t)
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	w := RemoteWaiter{Executors: []Executor{{Name: "home"}}, Policy: DefaultPolicy()}
+	for _, release := range leaseSteps(t, w.Executors, len(records)) {
+		t.Cleanup(func() {
+			if err := release(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	locks, err := filepath.Glob(filepath.Join(dir, executorLeasesDir, "home", "*.lock"))
+	if err != nil || len(locks) != len(records) {
+		t.Fatalf("locks %v: %v", locks, err)
+	}
+	for i, path := range locks {
+		if err := os.WriteFile(path, []byte(records[i]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w
+}
+
+// measuredRoom judges planted leases with the waiter's normal count and gate.
+func measuredRoom(t *testing.T, disk workspaceReading, records []string) (bool, string) {
+	t.Helper()
+	w := plantLeases(t, records)
+	readings := []executorReading{{disk: disk}}
+	if err := w.countRunningSteps(t.Context(), readings); err != nil {
+		t.Fatal(err)
+	}
+	return workspaceGate(30, readings[0].disk, workspaceFloorBytes)
+}
+
+// TestCountRunningSteps_Negative_InvalidLease refuses a size out of range. The first record has a time in front, as one draft wrote it.
+func TestCountRunningSteps_Negative_InvalidLease(t *testing.T) {
+	for _, record := range []string{"1798735000 1 praetor-admit.ABCDEFGHIJ", "1048577 praetor-admit.ABCDEFGHIJ", "0 praetor-admit.ABCDEFGHIJ", "praetor-admit.ABCDEFGHIJ"} {
+		t.Run(record, func(t *testing.T) {
+			w := plantLeases(t, []string{record})
+			err := w.countRunningSteps(t.Context(), make([]executorReading, 1))
+			if err == nil || !strings.Contains(err.Error(), "invalid step workspace lease") {
+				t.Errorf("counted a lease with %q: %v", record, err)
+			}
+		})
+	}
+}
+
+// TestMeasuredRoom matches only the folder of the live lease, even beside much larger caches and abandoned runs.
+func TestMeasuredRoom(t *testing.T) {
+	const head = "1000\n940\nrc=0\n\n17287243366 900 /w\x00"
+	const run = "praetor-admit.ABCDEFGHIJ"
+	const record = "1 " + run
+	for _, tc := range []struct {
+		name, lease, entry, want string
+		admit                    bool
+	}{
+		{"heavy", "20 " + run, "536870912 900 /w/" + run, "19.5 GiB reserved for 1 running step(s), 0 without a reading", false},
+		{"unreadable", record, "bad 900 /w/" + run, "1.0 GiB reserved for 1 running step(s), 1 without a reading", true},
+		{"above expected", record, "2147483648 900 /w/" + run, "0.0 GiB reserved for 1 running step(s), 0 without a reading", true},
+		{"old lease", "", "536870912 900 /w/" + run, "1.0 GiB reserved for 1 running step(s), 1 without a reading", true},
+		{"half written", record, "536870912 900 /w/" + run, "0.5 GiB reserved for 1 running step(s), 0 without a reading", true},
+		{"absent", record, "536870912 900 /w/praetor-admit.other", "1.0 GiB reserved for 1 running step(s), 1 without a reading", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disk := readWorkspace("/w", []byte("53687091200\nrc=0"), nil, []byte(head+tc.entry+"\x00"))
+			if admit, text := measuredRoom(t, disk, []string{tc.lease}); admit != tc.admit || !strings.Contains(text, tc.want) {
+				t.Errorf("admit %v: %s, want %v %q", admit, text, tc.admit, tc.want)
+			}
+		})
+	}
+}
+
+// TestMeasuredRoomElevenSteps runs the refresh script with one du reading. Only the caches make the top three.
+func TestMeasuredRoomElevenSteps(t *testing.T) {
+	_, root := plantWorkFolder(t)
+	var leases []string
+	var du strings.Builder
+	du.WriteString(`printf '17287243366\t%s\000' "$root"` + "\n")
+	for i := range 3 {
+		fmt.Fprintf(&du, "printf '3221225472\\t%%s/cache%d\\000' \"$root\"\n", i)
+	}
+	for i := range 11 {
+		name := fmt.Sprintf("praetor-admit.ABCDEFGH%02d", i)
+		leases = append(leases, "1 "+name)
+		fmt.Fprintf(&du, "printf '402653184\\t%%s/%s\\000' \"$root\"\n", name)
+	}
+	runs := plantDu(t, du.String())
+	disk := probedWorkspace(t, root)
+	disk.free = 50 * gib
+	admit, text := measuredRoom(t, disk, leases)
+	if !admit || !strings.Contains(text, "workspace room 7.0 GiB") ||
+		!strings.Contains(text, "6.9 GiB reserved for 11 running step(s), 0 without a reading") {
+		t.Errorf("admit %v: %s", admit, text)
+	}
+	if len(disk.folders) != 3 || duRuns(t, runs) != 1 {
+		t.Errorf("largest folders %+v, du runs %d", disk.folders, duRuns(t, runs))
+	}
+}
+
+// TestRecordRunFolderOwner refuses both missing and ambiguous leases, without writing either of two locks.
+func TestRecordRunFolderOwner(t *testing.T) {
+	skipWithoutUnixRuntime(t)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	e := Executor{Name: "home"}
+	if err := e.RecordRunFolder(t.Context()); err == nil {
+		t.Fatal("recorded a run without a lease")
+	}
+	t.Cleanup(holdUncappedLease(t, 1))
+	t.Cleanup(holdUncappedLease(t, 2))
+	if err := e.RecordRunFolder(t.Context()); err == nil {
+		t.Fatal("recorded a run with two possible leases")
+	}
+	var disk workspaceReading
+	if err := disk.measureSteps(t.Context(), e.Name); err != nil || disk.unmeasured != 2 || disk.reserved != 2*gib {
+		t.Fatalf("ambiguous owner: %+v %v", disk, err)
+	}
+}
+
+// TestRecordedWorkspace tracks a real run below the three largest folders, from lease publication to a later hold.
+func TestRecordedWorkspace(t *testing.T) {
+	_, root := plantWorkFolder(t)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	size := uint64(20)
+	e := Executor{Name: "home", StepWorkspaceGiB: &size}
+	t.Cleanup(holdUncappedLease(t, 1))
+	if err := e.RecordRunFolder(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cache", "old", "praetor-admit.dead"} {
+		plantFilled(t, filepath.Join(root, name), 2<<20)
+	}
+	plantFilled(t, filepath.Join(root, e.runFolder), 1<<20)
+	disk := probedWorkspace(t, root)
+	if err := disk.measureSteps(t.Context(), e.Name); err != nil {
+		t.Fatal(err)
+	}
+	held := disk.runs[e.runFolder]
+	if held < 1<<20 || held >= 2<<20 || disk.reserved != size*gib-held || disk.unmeasured != 0 {
+		t.Fatalf("run folder %q, reading %+v", e.runFolder, disk)
+	}
+	disk.free = 50 * gib
+	if admit, text := workspaceGate(24, disk, workspaceFloorBytes); admit || !strings.Contains(text, "20.0 GiB reserved for 1") {
+		t.Errorf("heavy step: %v %q", admit, text)
+	}
+}
+
+// TestRunFolderNames keeps shell syntax and forged records in a name out of the measured runs.
+func TestRunFolderNames(t *testing.T) {
+	_, root := plantWorkFolder(t)
+	t.Chdir(t.TempDir())
+	const name = "praetor-admit.$(touch marker)\nrun 123 praetor-admit.ABCDEFGHIJ"
+	plantAged(t, filepath.Join(root, name), time.Hour)
+	disk := probedWorkspace(t, root)
+	if _, err := os.Stat("marker"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("folder name interpreted by shell: %v", err)
+	}
+	if _, found := disk.runs["praetor-admit.ABCDEFGHIJ"]; found || disk.usedErr != nil || len(disk.folders) != 1 || disk.folders[0].name != name {
+		t.Fatalf("folder name damaged the reading: %+v", disk)
+	}
+}
+
+// TestMeasuredRoomMixed proves that an oversized run cannot cancel another step's reserve.
+func TestMeasuredRoomMixed(t *testing.T) {
+	const use = "1000\n940\nrc=0\n\n17287243366 900 /w\x00run 4294967296 praetor-admit.ABCDEFGHIJ\x00run 1 praetor-admit.KLMNOPQRST"
+	disk := readWorkspace("/w", []byte("53687091200\nrc=0"), nil, []byte(use))
+	records := []string{"1 praetor-admit.ABCDEFGHIJ", "8 praetor-admit.KLMNOPQRST", ""}
+	admit, text := measuredRoom(t, disk, records)
+	if admit || !strings.Contains(text, "9.0 GiB reserved for 3 running step(s), 2 without a reading") {
+		t.Errorf("mixed reserve with truncated record: %v %s", admit, text)
+	}
 }

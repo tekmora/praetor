@@ -143,7 +143,7 @@ func TestReadExecutors_FullLegacyArray(t *testing.T) {
 	entries := make([]string, maxExecutors)
 	for i := range entries {
 		entries[i] = fmt.Sprintf(`{"name":"e%d","ssh_host":"192.0.2.30","ssh_port":%d,"ssh_user":"runner","workspace_root":"/workspace",`+
-			`"cores":4,"memory_gib":8,"class":"cpu-offload","known_hosts":"192.0.2.30 ssh-ed25519 AAAA","workspace_gib":20}`, i, 22+i)
+			`"cores":4,"memory_gib":8,"class":"cpu-offload","known_hosts":"192.0.2.30 ssh-ed25519 AAAA","workspace_gib":20,"step_workspace_gib":1}`, i, 22+i)
 	}
 	file := filepath.Join(t.TempDir(), "full.json")
 	if err := os.WriteFile(file, []byte("["+strings.Join(entries, ",")+"]"), 0o600); err != nil {
@@ -438,5 +438,27 @@ func TestPinnedKnownHosts_CancelledDuringLookup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(runtimeDir, executorLeasesDir, "build-executor-0", "known_hosts")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pin file written after cancellation: %v", err)
+	}
+}
+
+// TestReadExecutorsStepWorkspace accepts a bounded size from either inventory and rejects explicit zero by name.
+func TestReadExecutorsStepWorkspace(t *testing.T) {
+	for _, value := range []string{"1", "1048576", "-1", "0", "1048577"} {
+		published := writeVariant(t, `"port": 22,`, `"port": 22, "stepWorkspaceGiB": `+value+",")
+		bare := filepath.Join(t.TempDir(), "bare.json")
+		raw := "[" + strings.TrimSuffix(testExecutor, "}") + `,"step_workspace_gib":` + value + "}]"
+		if err := os.WriteFile(bare, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{published, bare} {
+			_, err := ReadExecutors(path)
+			if value == "1" || value == "1048576" {
+				if err != nil {
+					t.Errorf("size %s: %v", value, err)
+				}
+			} else if err == nil || !strings.Contains(strings.ToLower(err.Error()), "step") {
+				t.Errorf("invalid size %s: %v", value, err)
+			}
+		}
 	}
 }

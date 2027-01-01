@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,8 +22,8 @@ import (
 const (
 	// workspaceFloorBytes is the least room a work folder needs by default: two Go test runs.
 	workspaceFloorBytes = 6 * gib
-	// stepWorkspaceBytes is held back for each step that already runs on an executor, for what it may still write.
-	stepWorkspaceBytes = 3 * gib
+	// Measured run folders held 0.13 to 0.48 GiB. Allow twice the largest, rounded up to a whole GiB.
+	stepWorkspaceBytes = gib
 	// usageMaxAge is the oldest reading of a work folder that admission still judges by.
 	usageMaxAge = 10 * time.Minute
 	// usageScanLimit bounds the du that reads a work folder. It runs on the executor beside the probe, so it may take far
@@ -43,9 +45,11 @@ var (
 // usageRefreshScript reads what the folders below "$1" hold, for the probe that started it and every later one. It writes
 // the result beside them: the time it began, rc=STATUS of du, the first complaint that is not a file that vanished while
 // du read, and then, each ended by NUL, "BYTES CHANGED PATH" for the whole folder and for its three largest folders.
+// Compact "run BYTES NAME" records from the same walk cover smaller runs too. Older readers skip the nonnumeric tag.
+// The count and name bounds keep the extra records below 26 KiB even for long workspace roots.
 // The probe that starts it opened the lock file as descriptor 9 and holds its lock, which this script and its du inherit:
 // the lock ends with the last of them, however they end, so none is left behind. Only its holder touches the work folder.
-const usageRefreshScript = `export LC_ALL=C
+var usageRefreshScript = `export LC_ALL=C
 state=$1/.praetor-admit-du work=$1/.praetor-admit-du.work tab=$(printf '\t')
 trap 'rm -rf -- "$work"' EXIT
 rm -rf -- "$work"
@@ -56,7 +60,10 @@ complaint=$(grep -v ': No such file or directory$' "$work/err" | head -n 1 | cut
 {
     printf '%s\n' "$start" "rc=$rc" "$complaint"
     grep -z -v -F -- "$tab$work" "$work/raw" | sort -z -rn | head -z -n 4 |
-        xargs -0 -r -n 1 sh -c 'b=${1%%"$0"*} p=${1#*"$0"}; printf "%s %s %s\000" "$b" "$(stat -c %Y -- "$p" 2>/dev/null)" "$p"' "$tab"
+        xargs -0 -r -n 1 sh -c 'b=${1%%"$0"*} p=${1#*"$0"}; printf "%s %s %s\000" "$b" "$(stat -c %Y -- "$p" 2>/dev/null)" "$p"' "$tab" || exit
+    grep -zF -- "$tab$1/praetor-admit." "$work/raw" |
+        sed -zEn 's|^([0-9]+)\t[^\t]*/(praetor-admit\.[A-Za-z0-9]{10,64})$|run \1 \2|p' |
+        head -z -n ` + strconv.Itoa(maxExecutorLeaseFiles) + `
 } >"$work/state" && mv -fT -- "$work/state" "$state"
 `
 
@@ -101,7 +108,10 @@ type workspaceReading struct {
 	freeErr, usedErr error
 	published        uint64 // the limit the executor publishes, in GiB, 0 when it publishes none
 	publishedErr     error
-	running          int           // steps of this workstation user that hold a lease on the executor
+	running          int    // steps of this workstation user that hold a lease on the executor
+	reserved         uint64 // bytes those steps may still write
+	unmeasured       int    // steps charged in full for lack of a usable reading
+	runs             map[string]uint64
 	age              time.Duration // of the reading of used and folders
 	folders          []folderUse   // the largest folders in the work folder, largest first
 }
@@ -195,12 +205,19 @@ func usageFault(age time.Duration, status, complaint string, found bool) error {
 	return nil
 }
 
-// readRecords reads the records "BYTES CHANGED PATH", each ended by NUL: the one of root is the total, the others are
-// the folders of the reading. The path is whatever stands before the NUL, line breaks included.
+// readRecords reads NUL-terminated totals, largest folders and compact run sizes. A partial last record gives no credit.
 func (r *workspaceReading) readRecords(root string, now int64, records []byte) (total uint64, found bool) {
+	r.runs = make(map[string]uint64)
+	records = records[:bytes.LastIndexByte(records, 0)+1]
 	for record := range bytes.SplitSeq(records, []byte{0}) {
 		size, rest, _ := bytes.Cut(record, []byte(" "))
 		changed, path, ok := bytes.Cut(rest, []byte(" "))
+		if string(size) == "run" {
+			if held, err := strconv.ParseUint(string(changed), 10, 64); ok && err == nil {
+				r.runs[string(path)] = held
+			}
+			continue
+		}
 		held, err := strconv.ParseUint(string(size), 10, 64)
 		if !ok || err != nil {
 			continue
@@ -209,13 +226,25 @@ func (r *workspaceReading) readRecords(root string, now int64, records []byte) (
 			total, found = held, true
 			continue
 		}
-		folder := folderUse{name: strings.TrimPrefix(string(path), root+"/"), bytes: held}
-		if since, ok := unixSeconds(changed); ok {
-			folder.age = secondsSince(now, since)
-		}
-		r.folders = append(r.folders, folder)
+		r.readLargeFolder(root, now, changed, string(path), held)
 	}
 	return total, found
+}
+
+// readLargeFolder also recovers the sizes available from older refresh scripts that kept only the largest three.
+func (r *workspaceReading) readLargeFolder(root string, now int64, changed []byte, path string, held uint64) {
+	name, below := strings.CutPrefix(path, root+"/")
+	if !below {
+		return
+	}
+	folder := folderUse{name: name, bytes: held}
+	if since, ok := unixSeconds(changed); ok {
+		folder.age = secondsSince(now, since)
+		if folder.kind() == "run folder" {
+			r.runs[name] = held
+		}
+	}
+	r.folders = append(r.folders, folder)
 }
 
 // unixSeconds reads a time of the executor, as date and stat write it.
@@ -297,16 +326,34 @@ func unreadUseNext(disk workspaceReading) string {
 	return "check the work folder on the executor"
 }
 
+// reserveStep charges a live lease for the part of its expected size missing from the same du reading as the total. The name of a run
+// folder is random and made for one run (folderName), so a reading that holds it was taken after the lease. No time is compared: the
+// lease is written by the clock of the workstation and the reading by the one of the executor.
+func (r *workspaceReading) reserveStep(expected uint64, name string) {
+	held, found := r.runs[name]
+	if !found || r.usedErr != nil {
+		r.unmeasured++
+		held = 0
+	}
+	r.reserved += expected - min(expected, held)
+	r.running++
+}
+
+// reservationText names the reserve, the running steps and how many of them have no measured run folder.
+func (r workspaceReading) reservationText() string {
+	return fmt.Sprintf("%.1f GiB reserved for %d running step(s), %d without a reading", gibs(r.reserved), r.running, r.unmeasured)
+}
+
 // shortDisk names a disk with less room than floor while du has given no reading: more use would only take room away, and a full
 // disk can be why there is none, so waiting for a reading is the wrong advice. It is "" for enough room and for any other fault.
 func shortDisk(limitGiB uint64, disk workspaceReading, floor uint64) string {
-	reserved := uint64(max(0, disk.running)) * stepWorkspaceBytes
-	room := disk.free - min(disk.free, reserved)
+	room := disk.free - min(disk.free, disk.reserved)
 	if limitGiB == 0 || disk.publishedErr != nil || disk.freeErr != nil || !errors.Is(disk.usedErr, errStillReading) || room >= floor {
 		return ""
 	}
-	return fmt.Sprintf("workspace room at most %.1f GiB < %.1f GiB floor (limit %.1f GiB, %.1f GiB free on its disk, %.1f GiB reserved for %d running step(s), use unread: %v); next: %s; %s",
-		gibs(room), gibs(floor), gibs(limitGiB*gib), gibs(disk.free), gibs(reserved), disk.running, disk.usedErr, clearNext(disk), disk.largest())
+	return fmt.Sprintf("workspace room at most %.1f GiB < %.1f GiB floor (limit %.1f GiB, %.1f GiB free on its disk, "+
+		"%s, use unread: %v); next: %s; %s", gibs(room), gibs(floor), gibs(limitGiB*gib), gibs(disk.free),
+		disk.reservationText(), disk.usedErr, clearNext(disk), disk.largest())
 }
 
 // unreadHold names the first figure of a work folder that could not be read, "" when there is none. The use is needed
@@ -346,10 +393,8 @@ func workspaceGate(declaredGiB uint64, disk workspaceReading, floor uint64) (boo
 		room = min(room, limit-min(limit, disk.used))
 		figures = fmt.Sprintf("used %.1f GiB of %.1f GiB limit, read %s ago", gibs(disk.used), gibs(limit), disk.age)
 	}
-	reserved := uint64(max(0, disk.running)) * stepWorkspaceBytes
-	room -= min(room, reserved)
-	figures = fmt.Sprintf("%s, %.1f GiB free on its disk, %.1f GiB reserved for %d running step(s)",
-		figures, gibs(disk.free), gibs(reserved), disk.running)
+	room -= min(room, disk.reserved)
+	figures = fmt.Sprintf("%s, %.1f GiB free on its disk, %s", figures, gibs(disk.free), disk.reservationText())
 	if room >= floor {
 		return true, fmt.Sprintf("workspace room %.1f GiB, floor %.1f GiB (%s)", gibs(room), gibs(floor), figures)
 	}
@@ -373,17 +418,115 @@ func (w RemoteWaiter) neverFits() error {
 	return errors.New(strings.Join(held, "; "))
 }
 
+// withRunLeases keeps the executor's private directory pinned from listing to the last record read or written.
+func withRunLeases(ctx context.Context, name string, visit func(*os.Root, []string) error) (resultErr error) {
+	dir, err := executorLeaseDir(ctx, name)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
+	locks, err := runLeaseNames(root)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return visit(root, locks)
+}
+
+// runLeaseNames bounds the listing even if the directory grows after the locked sweep has reaped stale locks.
+func runLeaseNames(root *os.Root) ([]string, error) {
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	const bound = 4 * maxExecutorLeaseFiles
+	entries, err := f.ReadDir(bound + 1)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	if len(entries) > bound {
+		return nil, ErrExecutorLeaseCap
+	}
+	var locks []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".lock") {
+			locks = append(locks, entry.Name())
+		}
+	}
+	if len(locks) > maxExecutorLeaseFiles {
+		return nil, ErrExecutorLeaseCap
+	}
+	return locks, nil
+}
+
+// readStepLease decodes "GiB BASENAME". Older clients publish empty locks without a size or a run name.
+func (r *workspaceReading) readStepLease(root *os.Root, name string) error {
+	data, err := util.ReadLimitedIn(root, name, 128)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		r.reserveStep(stepWorkspaceBytes, "")
+		return nil
+	}
+	size, folder, _ := bytes.Cut(data, []byte(" "))
+	expected, err := strconv.ParseUint(string(size), 10, 64)
+	if err != nil || expected == 0 || expected > maxExecutorMemoryGiB {
+		return fmt.Errorf("invalid step workspace lease %q", name)
+	}
+	r.reserveStep(expected*gib, string(folder))
+	return nil
+}
+
+// readRunLeases reads each live step's estimate while the lease directory is open.
+func (r *workspaceReading) readRunLeases(root *os.Root, locks []string) error {
+	for _, lock := range locks {
+		if err := r.readStepLease(root, lock); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// measureSteps retries when a lease appears or ends between the locked count and the reading of the records.
+func (r *workspaceReading) measureSteps(ctx context.Context, name string) error {
+	for range 3 {
+		r.running, r.reserved, r.unmeasured = 0, 0, 0
+		count, err := runningExecutorSteps(ctx, name)
+		if err != nil || count == 0 {
+			return err
+		}
+		err = withRunLeases(ctx, name, r.readRunLeases)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || r.running == count {
+			return err
+		}
+	}
+	return fmt.Errorf("executor %s: running leases changed during the reading", name)
+}
+
 // countRunningSteps adds to each reading the steps that hold a lease on its executor. It counts after the probe, so a
 // step admitted while the probe ran counts too. An executor whose count fails is skipped by name; only a count that fails
-// for every executor ends the wait, as the reservation would. A floor of 0 counts nothing.
+// for every executor ends the wait. A floor of 0 counts nothing.
 func (w RemoteWaiter) countRunningSteps(ctx context.Context, readings []executorReading) error {
 	if w.Policy.MinWorkspaceFreeBytes == 0 {
 		return nil
 	}
 	var failed []error
 	for i := 0; i < len(readings) && i < maxExecutors; i++ {
-		running, err := runningExecutorSteps(ctx, w.Executors[i].Name)
-		readings[i].disk.running, readings[i].leaseErr = running, err
+		err := readings[i].disk.measureSteps(ctx, w.Executors[i].Name)
+		readings[i].leaseErr = err
 		if err != nil && ctx.Err() == nil {
 			failed = append(failed, err)
 		}
