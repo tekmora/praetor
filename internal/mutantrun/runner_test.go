@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -524,6 +525,16 @@ func TestClassifyExecution_Limits(t *testing.T) {
 	}
 }
 
+// modeOf returns the mode of path.
+func modeOf(t *testing.T, path string) fs.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode()
+}
+
 // TestRemoveScratch_LeavesWhatLinksName proves that removing a folder that a command closed, its own top included, touches nothing a link
 // in it names: the folder outside keeps its file and its mode.
 func TestRemoveScratch_LeavesWhatLinksName(t *testing.T) {
@@ -545,15 +556,15 @@ func TestRemoveScratch_LeavesWhatLinksName(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	before := modeOf(t, outside) // Windows keeps one bit of the mode, so the folder is compared with itself
 	if err := removeScratch(filepath.Join(base, "case")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(base, "case")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the scratch folder is left: %v", err)
 	}
-	info, err := os.Stat(outside)
-	if err != nil || info.Mode().Perm() != 0o500 {
-		t.Errorf("the folder behind the link changed: %v %v", info, err)
+	if after := modeOf(t, outside); after != before {
+		t.Errorf("the folder behind the link changed: %v, was %v", after, before)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "kept")); err != nil {
 		t.Errorf("the file behind the link is gone: %v", err)
