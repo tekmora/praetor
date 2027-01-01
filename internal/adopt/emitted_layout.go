@@ -23,6 +23,8 @@ const (
 	yamlFoldIndent = "        "
 	// blackLineLimit is black's default line length.
 	blackLineLimit = 88
+	// pairItemIndent indents the items of a pair that takes a line for each.
+	pairItemIndent = "        "
 	// maxLayoutUnits bounds the words or literal units one value is laid out from (HISS-02).
 	maxLayoutUnits = 1 << 16
 )
@@ -200,23 +202,29 @@ func literalEnd(units []string, start, room int, words bool) int {
 	return rewindLetterWord(units, start, end)
 }
 
+// fitsPairLine reports whether the token stays one literal as an item of a pair that takes a line for each item.
+func (t pyToken) fitsPairLine() bool {
+	return len(pairItemIndent)+len(t.whole())+len(",") <= blackLineLimit
+}
+
 // pythonPairEntry lays out one two-item tuple of a list at four-space indentation the way
 // black does: one line when it fits, otherwise one item per line with a trailing comma.
 func pythonPairEntry(first, second pyToken) string {
 	if line := "    (" + first.whole() + ", " + second.whole() + "),"; len(line) <= blackLineLimit {
 		return line + "\n"
 	}
-	return "    (\n" + pythonItemLines("        ", first, ",") + pythonItemLines("        ", second, ",") + "    ),\n"
+	return "    (\n" + pythonItemLines(pairItemIndent, first, ",") + pythonItemLines(pairItemIndent, second, ",") + "    ),\n"
 }
 
 // pythonItemLines renders one item at indent followed by suffix: one line when it fits,
-// otherwise adjacent literals of one line each.
+// otherwise adjacent literals grouped in parentheses to keep collection items unambiguous.
 func pythonItemLines(indent string, item pyToken, suffix string) string {
 	if line := indent + item.whole() + suffix; len(line) <= blackLineLimit || item.kind == pyName {
 		return line + "\n"
 	}
-	literals := item.literals(blackLineLimit - len(indent) - len(suffix))
-	return indent + strings.Join(literals, "\n"+indent) + suffix + "\n"
+	continuation := indent + "    "
+	literals := item.literals(blackLineLimit - len(continuation))
+	return indent + "(\n" + continuation + strings.Join(literals, "\n"+continuation) + "\n" + indent + ")" + suffix + "\n"
 }
 
 // pythonAssignment lays out a module-level NAME = value. A value too long for one line is

@@ -1384,10 +1384,10 @@ def read_json_command(stream) -> str:
         raise ValueError(f"hook input exceeds {MAX_INPUT_BYTES} bytes")
     payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict):
-        raise ValueError("hook input must be an object")
+        raise TypeError("hook input must be an object")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
-        raise ValueError("tool_input must be an object")
+        raise TypeError("tool_input must be an object")
     command = tool_input.get("command")
     if not isinstance(command, str) or not command.strip():
         raise ValueError("tool_input.command must be nonempty text")
@@ -1410,7 +1410,7 @@ def main():
         try:
             cmd = read_json_command(sys.stdin.buffer)
             json_input = True
-        except (ValueError, OSError, RecursionError) as error:
+        except (TypeError, ValueError, OSError, RecursionError) as error:
             sys.stderr.write(f"[BLOCKED BY HISS] Invalid hook input: {error}\n")
             sys.exit(1)
     else:

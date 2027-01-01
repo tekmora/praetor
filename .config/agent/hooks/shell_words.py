@@ -6,30 +6,42 @@ Written by praetorctl adopt. The script refuses every command without this part.
 
 import re
 
+
+def split_words(text):
+    """The words of a list written as one text."""
+    return text.split()
+
+
 # A here-document is data only when every program that can receive its text reads it as data. The
 # lists name those programs. Any other name, a shell, a wrapper or a word that the reader cannot
 # tell, has the text read as commands. So has an interpreter: its program can start a shell, as
 # os.system does.
 DATA_PROGRAMS = frozenset(
-    "[ [[ : base64 break case cat cd chmod cmp column comm continue cp curl cut date dd diff done"
-    " echo egrep envsubst esac exit false fgrep fi file fmt fold for grep head hexdump install join"
-    " jq ln ls md5sum mkdir mv nl od paste pbcopy printf pwd return rev rg rm rmdir select set"
-    " sha1sum sha256sum sha512sum shift sleep sort stat tac tail tee test touch tr true uniq unset"
-    " wait wc wl-copy xclip xxd } declare export local readonly typeset"
-    " basename dirname mktemp readlink realpath".split()
+    split_words(
+        "[ [[ : base64 break case cat cd chmod cmp column comm continue cp curl cut date dd"
+        " diff done echo egrep envsubst esac exit false fgrep fi file fmt fold for grep head"
+        " hexdump install join jq ln ls md5sum mkdir mv nl od paste pbcopy printf pwd return"
+        " rev rg rm rmdir select set sha1sum sha256sum sha512sum shift sleep sort stat tac tail"
+        " tee test touch tr true uniq unset wait wc wl-copy xclip xxd } declare export local"
+        " readonly typeset basename dirname mktemp readlink realpath"
+    )
 )
 # git and gh read a document as data behind these subcommands alone: others run what they read.
 DATA_SUBCOMMANDS = {
     "git": frozenset(
-        "add am apply blame branch cat-file check-attr check-ignore checkout clone commit"
-        " commit-tree config describe diff fetch grep hash-object init interpret-trailers log"
-        " ls-files merge mktag notes patch-id pull push remote reset restore rev-list rev-parse"
-        " shortlog show stash status stripspace switch symbolic-ref tag update-index update-ref"
-        " worktree".split()
+        split_words(
+            "add am apply blame branch cat-file check-attr check-ignore checkout clone commit"
+            " commit-tree config describe diff fetch grep hash-object init interpret-trailers"
+            " log ls-files merge mktag notes patch-id pull push remote reset restore rev-list"
+            " rev-parse shortlog show stash status stripspace switch symbolic-ref tag"
+            " update-index update-ref worktree"
+        )
     ),
     "gh": frozenset(
-        "api auth cache gist issue label pr project release repo ruleset run search secret"
-        " variable workflow".split()
+        split_words(
+            "api auth cache gist issue label pr project release repo ruleset run search secret"
+            " variable workflow"
+        )
     ),
 }
 # Their program is no shell text: it is read a second time, with > and < as signs like others.
@@ -37,8 +49,10 @@ INTERPRETER = re.compile(r"(?:python|perl|ruby)[0-9.]*|node(?:js)?|bun|deno")
 # An option in front of the bare - that has an interpreter read its program from the input.
 STDIN_OPTION = re.compile(r"--?[^ \t\n-][^ \t\n]*")
 GLOBAL_VALUE_OPTIONS = frozenset(
-    "-C -c --git-dir --work-tree --namespace --config-env --attr-source"
-    " -R --repo --hostname".split()
+    split_words(
+        "-C -c --git-dir --work-tree --namespace --config-env --attr-source -R --repo"
+        " --hostname"
+    )
 )
 # Options with which a program of the lists runs another program over what it reads.
 RUNNING_OPTIONS = {
@@ -48,14 +62,14 @@ RUNNING_OPTIONS = {
     "sort": re.compile(r"--co"),
 }
 # -p stands there behind time.
-PREFIX_WORDS = frozenset("! -p { do elif else if then time until while".split())
+PREFIX_WORDS = frozenset(split_words("! -p { do elif else if then time until while"))
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # These open and close a construct. A document inside one, or piped into one, can reach any of
 # its commands, and every command then counts.
-OPENERS = frozenset("{ case for if select until while".split())
-CLOSERS = frozenset("} done esac fi".split())
+OPENERS = frozenset(split_words("{ case for if select until while"))
+CLOSERS = frozenset(split_words("} done esac fi"))
 # These move text in ways the reader does not follow, wherever they stand.
-REDIRECTORS = frozenset("alias coproc exec function hash".split())
+REDIRECTORS = frozenset(split_words("alias coproc exec function hash"))
 # A document inside a substitution is data only where the substitution is one whole operand of such
 # an option of git or gh. $_ would hand that operand to the next command.
 MESSAGE_OPTION = re.compile(r"-[A-Za-z]*m|--(?:message|body|notes|title)=?")
@@ -95,7 +109,7 @@ APPENDERS = frozenset(("parallel", "xargs"))
 # The words whose presence has the commands listed although no here-document waits.
 LISTED = ("parallel", "xargs", "eval", "alias")
 # Programs that print or search the words they get: "git commit" behind one of them runs nothing.
-TEXT_PROGRAMS = frozenset("echo egrep fgrep grep printf rg".split())
+TEXT_PROGRAMS = frozenset(split_words("echo egrep fgrep grep printf rg"))
 # xargs -I and -i put the input where the mark stands and append nothing, unless -n, -L or -l
 # take the place of that mode. -n1 keeps it.
 XARGS_REPLACE = re.compile(r"(?:-[0prtx]*[Ii]|--replace=?)(.*)")
@@ -112,7 +126,7 @@ TAKES_VALUE = re.compile(
     r"-[A-Za-z]*[mFCct]|--(?:message|file|reuse-message|reedit-message|author|date)"
 )
 # Editors that never run their input as commands, beside DATA_PROGRAMS.
-PLAIN_EDITORS = frozenset("code emacs nano nvim vi vim".split())
+PLAIN_EDITORS = frozenset(split_words("code emacs nano nvim vi vim"))
 # A word that sets the editor of git, without its quotes: a git setting, or a variable whose name
 # ends in EDITOR or VISUAL. EDITOR_SETTING names such a setting where the next word is its value.
 EDITOR_SET = re.compile(
@@ -122,7 +136,7 @@ EDITOR_SET = re.compile(
 EDITOR_SETTING = re.compile(r"(?i:(?:core|sequence)\.editor)")
 # Programs that run the text behind -c, and what can be the name of a file in such a text.
 SCRIPT_PROGRAMS = frozenset(
-    "ash bash busybox dash fish flock ksh mksh runuser script sh su zsh".split()
+    split_words("ash bash busybox dash fish flock ksh mksh runuser script sh su zsh")
 )
 SCRIPT_NAME = re.compile(r"[^ \t\n;&|()<>\x60=\x22\x27\\]+")
 # A message or a message file keeps the editor of commit, merge, notes and tag closed, unless
@@ -133,14 +147,16 @@ INVALID = "invalid shell command: "
 # Programs that hand their input to the program they start, each with the options that take a
 # value of their own, and those with a positional word in front of that program.
 WRAPPERS = {
-    "env": "-u --unset -C --chdir -a --argv0".split(),
-    "ionice": "-c --class -n --classdata -p --pid -P --pgid -u --uid".split(),
+    "env": split_words("-u --unset -C --chdir -a --argv0"),
+    "ionice": split_words("-c --class -n --classdata -p --pid -P --pgid -u --uid"),
     "nice": ["-n", "--adjustment"],
     "stdbuf": ["-i", "-o", "-e"],
     "time": ["-f", "--format", "-o", "--output"],
     "timeout": ["-k", "--kill-after", "-s", "--signal"],
 }
-WRAPPERS.update(dict.fromkeys("builtin chrt command nohup setsid taskset".split(), ()))
+WRAPPERS.update(
+    dict.fromkeys(split_words("builtin chrt command nohup setsid taskset"), ())
+)
 POSITIONAL_WRAPPERS = frozenset(("chrt", "taskset", "timeout"))
 # Arithmetic and tests hold no command: their signs are no redirections or list operators.
 ARITHMETIC = re.compile(r"\$?\(\([A-Za-z0-9_+*/% \t=<>!?:$-]*\)\)")

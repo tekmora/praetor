@@ -130,6 +130,10 @@ type scaffold struct {
 	content []byte      // payload written when the file is created
 	// verifiedExecutable requests the exact script mode: a verified checkpoint source, the commit-msg script.
 	verifiedExecutable bool
+	// executeAsRead adds execute bits where the file has read bits, when its owner may not run it: the interceptor and the engine
+	// launcher, whose other bits stay as the repository has them, also behind a linked folder of the repository. A script with a #!
+	// line and without that bit is a finding of linters (EXE001).
+	executeAsRead bool
 	// auditLocked marks a file whose bytes praetorctl audit compares with the scaffold: the
 	// managed asset families (managed_family.go) and the branch ruleset while the policy
 	// requires one (RulesetRequired). Audit fails until such a file holds the scaffold, so
@@ -219,6 +223,11 @@ func (s *adoptSession) scaffoldFile(ctx context.Context, sc scaffold) (scaffoldS
 	if err := s.writeScaffold(ctx, full, sc); err != nil {
 		return 0, err
 	}
+	if sc.executeAsRead && !s.opts.DryRun {
+		if _, err := s.restoreScaffoldMode(ctx, sc, sc.content); err != nil {
+			return 0, fmt.Errorf("mode of %s: %w", sc.rel, err)
+		}
+	}
 	s.planDryRunWrite(sc.rel, sc.content)
 	s.report.recordCreated(sc.rel, sc.created)
 	return scaffoldWritten, nil
@@ -254,6 +263,9 @@ func (s *adoptSession) refreshPriorScaffold(ctx context.Context, full string, sc
 // (reconcileManagedFamilyFile) use.
 func (s *adoptSession) replacePriorText(ctx context.Context, full string, actual []byte, crlf bool, sc scaffold, detail string) error {
 	content := []byte(util.RestoreLineEndings(string(sc.content), crlf))
+	if sc.executeAsRead && !ownerMayRun(full) {
+		detail += ", and made it executable"
+	}
 	if !s.opts.DryRun {
 		if err := s.publishPriorRefresh(ctx, full, actual, content, sc); err != nil {
 			return fmt.Errorf("refresh %s: %w", sc.rel, err)
@@ -281,9 +293,23 @@ func (s *adoptSession) publishPriorRefresh(ctx context.Context, full string, act
 	case sc.confined || sc.verifiedExecutable:
 		return contextopt.ReplaceSnapshotIn(ctx, s.repoPath, filepath.FromSlash(sc.rel), content, options)
 	case executable:
-		return s.publishInterceptorRefresh(ctx, full, content, sc, options)
+		if err := s.publishInterceptorRefresh(ctx, full, content, sc, options); err != nil {
+			return err
+		}
+		_, err := s.restoreScaffoldMode(ctx, sc, content)
+		return err
 	}
-	return contextopt.ReplaceSnapshot(ctx, full, content, options)
+	if err := contextopt.ReplaceSnapshot(ctx, full, content, options); err != nil {
+		return err
+	}
+	_, err := s.restoreScaffoldMode(ctx, sc, content) // the engine launcher; no other text file here has a mode to restore
+	return err
+}
+
+// ownerMayRun reports whether the file at path has the execute bit of its owner. A file it cannot read counts as one that has.
+func ownerMayRun(path string) bool {
+	info, err := os.Stat(path)
+	return err != nil || info.Mode().Perm()&0o100 != 0
 }
 
 // publishInterceptorRefresh replaces the interceptor with the reach the earlier write in place had: a symlink that stays inside
@@ -415,27 +441,70 @@ func (s *adoptSession) recordExistingScaffold(ctx context.Context, full string, 
 // verifyScaffoldMode repairs a matching executable script using its observed checkout bytes.
 // Windows has no POSIX execute bit to reconcile.
 func (s *adoptSession) verifyScaffoldMode(ctx context.Context, sc scaffold, actual []byte) (scaffoldState, error) {
-	if sc.verifiedExecutable {
-		changed, err := s.repairScaffoldMode(ctx, sc, actual)
-		if err != nil {
-			return 0, fmt.Errorf("verify mode of %s: %w", sc.rel, err)
-		}
-		if changed {
-			s.planDryRunWrite(sc.rel, actual)
-			s.report.recordReconciled(sc.rel, fmt.Sprintf("Restored file mode to %04o", sc.perm))
-			return scaffoldWritten, nil
-		}
+	mode, err := s.restoreScaffoldMode(ctx, sc, actual)
+	if err != nil {
+		return 0, fmt.Errorf("verify mode of %s: %w", sc.rel, err)
+	}
+	if mode != 0 {
+		s.planDryRunWrite(sc.rel, actual)
+		s.report.recordReconciled(sc.rel, fmt.Sprintf("Restored file mode to %04o", mode))
+		return scaffoldWritten, nil
 	}
 	s.report.recordReconciled(sc.rel, sc.verified)
 	return scaffoldIdentical, nil
 }
 
-// repairScaffoldMode pins the script's parent and serializes repairs with snapshot writers.
-func (s *adoptSession) repairScaffoldMode(ctx context.Context, sc scaffold, actual []byte) (changed bool, err error) {
+// restoreScaffoldMode gives the script of sc, which holds actual, the mode sc asks for, and returns that mode, 0 when nothing was
+// to change. An executeAsRead script that takes no mode change is kept and named in a warning: a hook runs it through its interpreter.
+func (s *adoptSession) restoreScaffoldMode(ctx context.Context, sc scaffold, actual []byte) (os.FileMode, error) {
+	root, rel := s.repoPath, sc.rel
+	if sc.executeAsRead {
+		var err error
+		if root, sc, err = s.executeAsRead(sc); err != nil {
+			return 0, err
+		}
+	} else if !sc.verifiedExecutable {
+		return 0, nil
+	}
+	changed, err := s.repairScaffoldMode(ctx, root, sc, actual)
+	if err != nil && sc.executeAsRead && ctx.Err() == nil {
+		s.report.addWarning("%s: starts with #! and could not be made executable: %v", rel, err)
+		return 0, nil
+	}
+	if err != nil || !changed {
+		return 0, err
+	}
+	return sc.perm, nil
+}
+
+// executeAsRead returns sc with the place behind links above the file and with the mode it gets: its own one when the owner may
+// run it, as with a link, and else with an execute bit for each read bit.
+func (s *adoptSession) executeAsRead(sc scaffold) (string, scaffold, error) {
+	full, err := repoFile(s.repoPath, sc.rel)
+	if err != nil {
+		return "", sc, err
+	}
+	root, rel, err := resolvedBelow(s.repoPath, full)
+	if err != nil {
+		return "", sc, err
+	}
+	info, err := os.Lstat(filepath.Join(root, rel))
+	if err != nil {
+		return "", sc, err
+	}
+	sc.rel, sc.perm = filepath.ToSlash(rel), info.Mode().Perm()
+	if sc.perm&0o100 == 0 {
+		sc.perm |= sc.perm & 0o444 >> 2
+	}
+	return root, sc, nil
+}
+
+// repairScaffoldMode pins the script's parent below root and serializes repairs with snapshot writers.
+func (s *adoptSession) repairScaffoldMode(ctx context.Context, root string, sc scaffold, actual []byte) (changed bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
 	rel := filepath.FromSlash(sc.rel)
-	dir, err := contextopt.OpenDirectoryIn(ctx, s.repoPath, filepath.Dir(rel))
+	dir, err := contextopt.OpenDirectoryIn(ctx, root, filepath.Dir(rel))
 	if err != nil {
 		return false, err
 	}
@@ -445,11 +514,11 @@ func (s *adoptSession) repairScaffoldMode(ctx context.Context, sc scaffold, actu
 	if err != nil {
 		return false, err
 	}
+	if before.Mode().Perm() == sc.perm {
+		return false, nil // executeAsRead leaves a link to the script its own mode, so it ends here
+	}
 	if !before.Mode().IsRegular() {
 		return false, errors.New("an executable scaffold must be a regular file")
-	}
-	if before.Mode().Perm() == sc.perm {
-		return false, nil
 	}
 	if s.opts.DryRun {
 		return true, nil
