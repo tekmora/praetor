@@ -1,0 +1,10 @@
+# HISS-11: a repository whose only workflow reads and checks has no artifact to attest.
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: make check

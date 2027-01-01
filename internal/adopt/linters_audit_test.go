@@ -598,7 +598,7 @@ func TestAuditDeclaredLinters_GitOpsIaC(t *testing.T) {
 			checkGitOpsIaC(t, policy, "      - "+tc.step+"\n", tc.hookCommand, tc.pass)
 		})
 	}
-	for _, guard := range []string{"if: false", "continue-on-error: true"} {
+	for _, guard := range []string{"if: false", "if: False", "continue-on-error: true"} {
 		for _, command := range []string{"trivy config .", trivyConfigRun} {
 			t.Run(guard+"/"+command, func(t *testing.T) {
 				job := "  scan:\n    " + guard + "\n    runs-on: ubuntu-latest\n    steps:\n      - run: " + command + "\n"

@@ -483,7 +483,7 @@ func checkWorkflowJob(data []byte, value, job string) error {
 		return fmt.Errorf("decode condition for workflow:%s: %w", value, err)
 	}
 	parsed, exists := spec.Jobs[job]
-	if !exists || !literalWorkflowJobPath(&document, job) || ghworkflow.NeverRuns(parsed.If) || strings.EqualFold(parsed.If, "false") {
+	if !exists || !literalWorkflowJobPath(&document, job) || !ghworkflow.CanRun(parsed.If) {
 		return fmt.Errorf("unresolved evidence pointer %q", "workflow:"+value)
 	}
 	return nil

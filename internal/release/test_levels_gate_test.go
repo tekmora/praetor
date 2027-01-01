@@ -303,7 +303,7 @@ func TestAuditTestLevels_Negative_JobWithIfFalseIsRefused(t *testing.T) {
 	repo := setupGoLibraryTempRepo(t)
 	writeTestRepoFile(t, repo, "client_integration_test.go", "package lib\n")
 	writeTestRepoFile(t, repo, ".github/workflows/ci.yml",
-		"name: CI\non: push\njobs:\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test -run TestUnit ./...\n  integration:\n    if: false\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test -run TestIntegration ./...\n")
+		"name: CI\non: push\njobs:\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test -run TestUnit ./...\n  integration:\n    if: False\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test -run TestIntegration ./...\n")
 	manifestYAML := `version: 1
 profiles:
   - library-client

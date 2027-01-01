@@ -126,7 +126,12 @@ func assertEarlierGoWorkflowReported(t *testing.T, root string) {
 	if err != nil {
 		t.Fatalf("read earlier Go CI fixture: %v", err)
 	}
-	writeFixtureFile(t, root, ".github/workflows/ci.yml", string(earlier))
+	// Its checkout keeps a token that nothing limits, which the supply-chain gate refuses (#1154). That is not what this case is about.
+	limited := strings.Replace(string(earlier), "\njobs:\n", "\npermissions:\n  contents: read\njobs:\n", 1)
+	if limited == string(earlier) {
+		t.Fatal("the earlier Go CI fixture has no jobs: line")
+	}
+	writeFixtureFile(t, root, ".github/workflows/ci.yml", limited)
 	mustContain(t, auditOffline(t, root), "[WARN] Workflow triggers (HISS-18): .github/workflows/ci.yml:", "runs on a draft pull request",
 		"reported, not enforced")
 }

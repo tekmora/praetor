@@ -33,6 +33,8 @@ func TestDisjointReleaseTags(t *testing.T) {
 		{"overlap", config, strings.Replace(workflow, "'v'", "'n'", 1), false},
 		{"case insensitive", config, strings.Replace(workflow, "'v'", "'N'", 1), false},
 		{"dispatch without guard", config, strings.Replace(workflow, "if:", "name:", 1), false},
+		{"guard as an expression", config, strings.Replace(workflow, "if: startsWith(needs.build.outputs.release_tag, 'v')", "if: ${{ startsWith(needs.build.outputs.release_tag, 'v') }}", 1), true},
+		{"guard as a text", config, strings.Replace(workflow, "if: startsWith(needs.build.outputs.release_tag, 'v')", "if: \"${{ startsWith(needs.build.outputs.release_tag, 'v') }} \"", 1), false},
 		{"wrong output", config, strings.Replace(workflow, "release_tag,", "stream,", 1), false},
 		{"additional publisher", config, workflow + "      - run: gh release create nucleus-v1\n", false},
 		{"disabled prefix", strings.Replace(config, "true", "false", 1), workflow, false},

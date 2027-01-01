@@ -265,8 +265,10 @@ read cannot open; the SLSA generator called by a branch or digest, since `slsa-v
 its provenance only from a tag; a reusable workflow called from a reusable workflow; and a
 reusable workflow of this repository whose attestation does not follow a build of its own job.
 
-A job or step whose `if:` is the literal `false` (or `${{ false }}`) never runs and counts for
-nothing; any other condition is read as running. A command an `echo` or `printf` prints does not
+A job or step whose `if:` holds on no run counts for nothing (`ghworkflow.CanRun`). The condition is
+evaluated as GitHub does it, with every context and function left open: `false`, `!true`, `0`, `1 == 2`
+and `false && github.actor` are false on every run, while `!false` and `'false'`, a text that is not
+empty, hold. What only a run decides is read as running, and so is a comparison of two different texts with letters beyond ASCII (`TestExpressionTruth_Decided`). A command an `echo` or `printf` prints does not
 run, so `echo cosign sign is todo` signs nothing (`TestMeasureProvenanceSkipsWhatNeverRuns`).
 Every workflow is measured, not only the ones a tag push starts, and the failure line names the
 one it read.
@@ -291,6 +293,42 @@ scans container image references (`internal/supplychain.ScanImageRefs`): in work
 `jobs.<id>.steps[].uses` starting with `docker://` count (`internal/ghworkflow.Parse`), `.invalid`
 registry hosts (RFC 2606) are ignored, and `@NAME@` substitution tokens or unparseable workflows
 are reported as unresolvable (`[INFO]`).
+
+### A repository without artifacts
+
+Provenance, a signature and an SBOM say something about an artifact. Where no workflow can publish one,
+the gate says so and passes, and no exception is needed (`internal/forge.MeasureArtifactPublishers`):
+
+```text
+[PASS] Supply chain (HISS-11): not applicable: no artifacts. No workflow has a right, a secret or a step to publish ...
+```
+
+The first workflow that could publish brings the whole declaration back. Each of these counts as one:
+
+- a job with `write-all`, or one that may write anything but `actions`, `checks`, `discussions`, `issues`, `pull-requests`,
+  `repository-projects`, `security-events` or `statuses`
+- a job without a `permissions:` key, its own or the workflow's, whose token an expression, a called
+  workflow or an action outside a short list (checkout, the `setup-` actions, cache, the artifact
+  actions) is given; a checkout without `persist-credentials: false` keeps the token for every script
+  behind it, so it counts as well
+- a secret other than `GITHUB_TOKEN`, also one passed to a called workflow, and `secrets: inherit`
+- a step that publishes a release, signs in at a registry or pushes to one
+- a workflow or a job with `release` or `publish` in its name, and a workflow that a release starts
+- a GoReleaser configuration, and the pipeline of another CI system, which this gate does not read
+- whatever it cannot decide, such as a permission that an expression fills in
+
+A job whose condition is the literal `false` counts for nothing here, and so does such a step when it runs a script or one of the actions on
+the list above. Any other action in it still counts: it can have a `pre:` part, which runs at the start of the job whatever the step says.
+Every other condition counts as one that can hold. A workflow
+of another repository that is called without secrets and with a token that may only read has nothing to publish with either: an environment
+secret that the caller does not pass is empty there
+([GitHub, reusing workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)).
+
+The failure names the first five of them. To keep a repository without artifacts clear of the
+requirement, give each workflow a `permissions:` key with `contents: read`. What a person publishes by
+hand is not in the files, and neither is a sign-in that a self-hosted runner keeps itself or a
+credential that is handed over as no secret: in a variable, an input or the payload of a dispatch
+(`TestMeasureArtifactPublishers_CouldPublish` in `internal/forge/artifact_publishers_test.go`).
 
 ### Declaring a gap
 
@@ -320,13 +358,13 @@ gate prints the declared and measured values with the entry's reason and expiry 
 ```
 
 An expired entry fails like a missing one, naming its expiry. An entry for another workflow than
-the one the measurement read, or one with no gap left to excuse, is stale and fails until it is
+the one the measurement read, one with no gap left to excuse, or one in a repository that publishes no artifact is stale and fails until it is
 removed (`TestAuditSupplyChainRefusesExpiredStaleAndMalformedEntries` in
 `internal/adopt/supply_chain_audit_test.go`).
 
 `praetorctl adopt` records such an entry in the `.standards.yaml` it creates when the policy
-declares more than the repository's workflows reach, which is the case for a fresh repository
-under the default facet `security:high`: its reason names the shortfalls and this guide, it
+declares more than the repository's workflows reach and one of them could publish an artifact, as a
+release workflow without provenance under the default facet `security:high` does: its reason names the shortfalls and this guide, it
 expires 90 days after the adoption, and the adoption report says so on the `.standards.yaml`
 line. A first audit then passes with the gap printed instead of failing
 (`TestAdoptThenAuditDeclaresTheSupplyChainGap` in

@@ -174,6 +174,8 @@ func TestSBOMWorkflowSkipsWhatNeverRuns(t *testing.T) {
 		"a generator an echo prints":  {sbomJob("      - run: echo syft dir:. -o spdx-json=sbom.spdx.json\n"), false},
 		"a step with if: false":       {sbomJob("      - if: false\n        " + syft), false},
 		"a job with if: ${{ false }}": {"on: push\njobs:\n  sbom:\n    if: ${{ false }}\n    runs-on: ubuntu-latest\n    steps:\n      - " + syft, false},
+		"a step with if: 0":           {sbomJob("      - if: 0\n        " + syft), false},
+		"a job with if: False":        {"on: push\njobs:\n  sbom:\n    if: False\n    runs-on: ubuntu-latest\n    steps:\n      - " + syft, false},
 		"a generator after an echo":   {sbomJob("      - run: echo cataloguing; syft dir:. -o spdx-json=sbom.spdx.json\n"), true},
 		"a condition that may hold":   {sbomJob("      - if: github.event_name == 'push'\n        " + syft), true},
 	}

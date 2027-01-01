@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-// PlannedReleaseWorkflow (#1259). Positive: a repository whose workflows write no provenance
-// plans the release workflow adoption records. Negative: once a workflow writes provenance,
-// nothing is planned. Boundary: the planned path is the one newSupplyChainException writes.
+// PlannedReleaseWorkflow (#1259). Positive: a repository with a workflow that can publish and none that writes
+// provenance plans the release workflow adoption records. Negative: nothing is planned where nothing can be
+// published (#1154), and once a workflow writes provenance. Boundary: the planned path is the one newSupplyChainException writes.
 func TestPlannedReleaseWorkflow(t *testing.T) {
 	root := t.TempDir()
 	write := func(rel, body string) {
@@ -28,6 +28,10 @@ func TestPlannedReleaseWorkflow(t *testing.T) {
 		}
 	}
 	write(".github/workflows/ci.yml", "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make test\n")
+	if planned, err := PlannedReleaseWorkflow(context.Background(), root); err != nil || planned != "" {
+		t.Fatalf("planned = %q, %v where nothing can be published", planned, err)
+	}
+	write(".github/workflows/images.yml", "on: push\npermissions:\n  packages: write\njobs:\n  images:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make images\n")
 	planned, err := PlannedReleaseWorkflow(context.Background(), root)
 	if err != nil {
 		t.Fatalf("PlannedReleaseWorkflow: %v", err)

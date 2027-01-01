@@ -207,8 +207,8 @@ type exceptionTargets struct {
 // auditExceptionTargets fails every path entry whose file does not exist below rootDir and every
 // glob entry that matches no repository file, naming the entry, the missing target and, when the
 // entry has also expired, its expiry. A tool entry names no file and is not checked. The one
-// planned file is a live HISS-11 entry naming the release workflow adoption records while no
-// workflow writes provenance (adopt.PlannedReleaseWorkflow): it is not stale, so a live one
+// planned file is a live HISS-11 entry naming the release workflow adoption records while a workflow
+// can publish an artifact and none writes provenance (adopt.PlannedReleaseWorkflow): it is not stale, so a live one
 // passes with a line saying so and an expired one is left to the HISS-11 gate, which fails it by
 // its expiry. Once a workflow writes provenance it fails like any stale entry.
 func auditExceptionTargets(ctx context.Context, entries []config.Exception, rootDir string, today time.Time) error {

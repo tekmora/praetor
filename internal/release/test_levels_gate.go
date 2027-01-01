@@ -673,7 +673,7 @@ func workflowJobForLevel(b resolvedLevelBinding, wf ghworkflow.Spec, auxScripts 
 	for i := 0; i < len(jobIDs) && i < maxWorkflowJobs; i++ {
 		id := jobIDs[i]
 		job := wf.Jobs[id]
-		if ghworkflow.NeverRuns(job.If) || advisoryContinueOnError(job.ContinueOnError) {
+		if !ghworkflow.CanRun(job.If) || advisoryContinueOnError(job.ContinueOnError) {
 			continue
 		}
 		if jobMatchesLevel(b, id, job, auxScripts) {
@@ -736,7 +736,7 @@ func runnableStepsText(job ghworkflow.Job, auxScripts string) string {
 	var b strings.Builder
 	for i := 0; i < len(job.Steps) && i < 64; i++ {
 		step := job.Steps[i]
-		if ghworkflow.NeverRuns(step.If) || advisoryContinueOnError(step.ContinueOnError) {
+		if !ghworkflow.CanRun(step.If) || advisoryContinueOnError(step.ContinueOnError) {
 			continue
 		}
 		run := strings.TrimSpace(step.Run)

@@ -48,6 +48,9 @@ type SupplyChainOptions struct {
 // with the entry's reason and expiry and passes. An expired entry fails like a missing one, and
 // an entry with no gap to excuse is stale and fails until it is removed (AGENTS.md rule 14).
 //
+// The declaration is about artifacts. Where no workflow can publish one (forge.MeasureArtifactPublishers) the gate says so and passes, and the
+// first workflow that could brings the whole requirement back (#1154). What the files do not decide counts as one that could.
+//
 // The measurement reads files and no forge: a pass says so, because a workflow that can
 // attest is not proof that a published release carries a valid attestation.
 func AuditSupplyChain(ctx context.Context, opts SupplyChainOptions) (string, error) {
@@ -84,7 +87,30 @@ func auditSupplyChainWorkflows(ctx context.Context, opts SupplyChainOptions, ent
 		}
 		return supplyChainPass(declared, gap), nil
 	}
+	if len(gap.Publishers) == 0 {
+		if unused := unusedSupplyChainEntries(entries, usedByImages); len(unused) > 0 {
+			return "", errors.New(staleSupplyChainEntries(unused, "the repository publishes no artifact"))
+		}
+		return supplyChainNotApplicable(declared), nil
+	}
 	return judgeSupplyChainGap(gap, entries, usedByImages, opts.Today)
+}
+
+// supplyChainNotApplicable is the [PASS] line of a repository without anything to publish with: what it declares, and what was not seen.
+func supplyChainNotApplicable(declared config.SupplyChainPolicy) string {
+	parts := make([]string, 0, 3)
+	if declared.SLSALevel > 0 {
+		parts = append(parts, fmt.Sprintf("SLSA Build Level %d", declared.SLSALevel))
+	}
+	if declared.EnforceCosign {
+		parts = append(parts, "cosign signing")
+	}
+	if declared.RequireSBOM {
+		parts = append(parts, "an SBOM")
+	}
+	return "[PASS] " + supplyChainGate + ": not applicable: no artifacts. No workflow has a right, a secret or a step to publish a release, a package or " +
+		"an image with. What the policy declares (" + strings.Join(parts, ", ") + ") applies as soon as one has. Read from the " +
+		"workflow files: what a person publishes by hand, or a self-hosted runner with a sign-in of its own, is not seen."
 }
 
 func unusedSupplyChainEntries(entries []config.Exception, used map[int]bool) []config.Exception {
@@ -105,11 +131,12 @@ func declaresSupplyChain(declared config.SupplyChainPolicy) bool {
 
 // supplyChainGap is what the workflow files of a repository measure against the supply chain
 // its policy declares: the measurement, the first workflow that generates an SBOM ("" when none
-// does or none is required), and each declaration the measurement falls short of.
+// does or none is required), each declaration the measurement falls short of, and, when there is one, what could publish an artifact.
 type supplyChainGap struct {
 	Measured   forge.ProvenanceMeasurement
 	SBOM       string
 	Shortfalls []supplyChainShortfall
+	Publishers []string
 }
 
 // supplyChainShortfall is one declaration the measurement falls short of: summary names it in a
@@ -133,6 +160,11 @@ func measureSupplyChainGap(ctx context.Context, root string, declared config.Sup
 		}
 	}
 	gap.Shortfalls = supplyChainShortfalls(declared, gap.Measured, gap.SBOM)
+	if len(gap.Shortfalls) > 0 {
+		if gap.Publishers, err = forge.MeasureArtifactPublishers(ctx, root); err != nil {
+			return supplyChainGap{}, fmt.Errorf("[FAIL] %s: cannot tell what the workflows publish: %w", supplyChainGate, err)
+		}
+	}
 	return gap, nil
 }
 
@@ -203,12 +235,25 @@ func judgeSupplyChainGap(gap supplyChainGap, entries []config.Exception, usedByI
 	if live != nil {
 		return "", errors.New(staleLine[0])
 	}
-	lines := make([]string, 0, len(gap.Shortfalls)+2)
+	lines := make([]string, 0, len(gap.Shortfalls)+3)
 	for index := 0; index < len(gap.Shortfalls); index++ {
 		lines = append(lines, "[FAIL] "+supplyChainGate+": "+gap.Shortfalls[index].detail)
 	}
-	lines = append(lines, unexcusedSupplyChainGap(gap, expired))
+	lines = append(lines, publishersLine(gap.Publishers), unexcusedSupplyChainGap(gap, expired))
 	return "", errors.New(strings.Join(append(lines, staleLine...), "\n"))
+}
+
+// maxPublishersReported bounds the publishers one line names.
+const maxPublishersReported = 5
+
+// publishersLine says why the declaration applies to the repository.
+func publishersLine(publishers []string) string {
+	named := publishers[:min(len(publishers), maxPublishersReported)]
+	line := "[INFO] " + supplyChainGate + ": the declaration applies, since this could publish an artifact: " + strings.Join(named, "; ")
+	if more := len(publishers) - len(named); more > 0 {
+		line += fmt.Sprintf("; and %d more", more)
+	}
+	return line + ". A repository without any such job needs no provenance (" + supplyChainGuide + ")."
 }
 
 // selectSupplyChainEntries sorts the HISS-11 entries against gap: the last live one that names

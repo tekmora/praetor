@@ -250,8 +250,8 @@ func baseTemplateInventory() map[string][]templateInventoryEntry {
 	return map[string][]templateInventoryEntry{
 		"flutter/analysis_options.yaml.tmpl": {},
 		"flutter/ci-flutter.yml.tmpl": {
-			{20, 786, 843, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1"},
-			{36, 1367, 1431, "subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.23.0"},
+			{23, 817, 874, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1"},
+			{39, 1398, 1462, "subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.23.0"},
 		},
 		"go/.golangci.yml.tmpl": {},
 		"go/ci-go.yml.tmpl": {
@@ -271,12 +271,12 @@ func baseTemplateInventory() map[string][]templateInventoryEntry {
 			{45, 2101, 2160, "actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0"},
 		},
 		"node/ci-node.yml.tmpl": {
-			{33, 1848, 1905, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1"},
-			{49, 2459, 2518, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
-			{77, 3510, 3569, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
-			{109, 4684, 4742, "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0"},
-			{112, 4874, 4933, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
-			{133, 5639, 5698, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
+			{38, 2028, 2085, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1"},
+			{54, 2639, 2698, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
+			{82, 3690, 3749, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
+			{114, 4864, 4922, "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0"},
+			{117, 5054, 5113, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
+			{138, 5819, 5878, "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0"},
 		},
 		"osimage/.yamllint.yml.tmpl": {},
 		"rust/ci-rust-library.yml.tmpl": {

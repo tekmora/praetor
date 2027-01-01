@@ -94,7 +94,7 @@ func TestAuditExceptionTargets_Boundaries(t *testing.T) {
 }
 
 // Boundary (#1259, decision office-general-engine-1259-hiss11): the HISS-11 entry adoption
-// records for the release workflow still to be added passes while no workflow writes
+// records for the release workflow still to be added passes while a workflow can publish and none writes
 // provenance, saying it is planned and naming its expiry; expired, it is left to the HISS-11 gate
 // (TestAdoptThenAuditDeclaresTheSupplyChainGap). Another missing HISS-11 path fails, and once a
 // provenance workflow is planted the planned entry fails like any stale one.
@@ -102,6 +102,11 @@ func TestAuditExceptionTargets_PlannedReleaseWorkflow(t *testing.T) {
 	root := exceptionTargetRoot(t)
 	writeFixtureFile(t, root, ".github/workflows/ci.yml", fixtureNativeWorkflow(""))
 	planned := liveEntry(config.ExceptionRuleSupplyChain, ".github/workflows/release.yml", "")
+	// #1154: where no workflow can publish an artifact, no release workflow is planned either.
+	_, err := judgeTargets(t, root, planned)
+	mustErrContain(t, err, "(rule HISS-11, .github/workflows/release.yml) names the path .github/workflows/release.yml, which matches no file")
+
+	writeFixtureFile(t, root, ".github/workflows/images.yml", unsignedReleaseWorkflow)
 	out, err := judgeTargets(t, root, planned)
 	if err != nil {
 		t.Fatalf("the planned release workflow failed while no workflow writes provenance: %v\n%s", err, out)

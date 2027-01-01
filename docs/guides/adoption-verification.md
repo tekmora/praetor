@@ -829,8 +829,8 @@ With `adoption.decline: [labels]` adoption writes none, and both audits pass wit
 every AGENTS.md operational rule an enforcement class (`ci-gate`, `hook`, `review-gate`,
 `guidance` or `staged`) and evidence pointers, and checks that each pointer resolves (`internal/ruleregistry/audit.go`): `test:` to a
 Go test function, `hook:` to a lefthook hook command, `make:` to a literal Makefile rule as described below,
-`workflow:` to a workflow job whose `if:` condition is not literal `false` (`false` or
-`${{ false }}`, `ghworkflow.NeverRuns` in `internal/ghworkflow/ghworkflow.go`), `gate:` to a stage
+`workflow:` to a workflow job whose `if:` condition can hold (not `false` or another one that is false on every run,
+`ghworkflow.CanRun` in `internal/ghworkflow/condition.go`), `gate:` to a stage
 of `praetorctl gate run`, and `forge:` to a closed branch protection setting:
 `required_signatures`, `linear_history`, `required_reviews` or `required_checks`. An unknown
 setting fails like an unknown pointer kind. The stage names come from `gating.StageNames()`, which
