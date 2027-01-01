@@ -94,15 +94,20 @@ func (s *adoptSession) plannedHookActivation(ctx context.Context) (hookActivatio
 	return hooksLefthook, nil
 }
 
-// lefthookRunnable reports whether `lefthook version` runs, the same binary resolution
-// activateGitHooks's `lefthook install` goes through (util.RunCommand). A missing binary, or
-// one that fails, is no lefthook pipeline. The probe runs in the temporary directory, so it
-// reads no repository configuration.
+// lefthookRunnable reports whether `lefthook version` runs. A missing binary, or one that fails,
+// is no lefthook pipeline.
 func lefthookRunnable(ctx context.Context) bool {
+	_, err := lefthookVersion(ctx)
+	return err == nil
+}
+
+// lefthookVersion is what `lefthook version` prints, the same binary resolution
+// activateGitHooks's `lefthook install` goes through (util.RunCommand). The probe runs in the
+// temporary directory, so it reads no repository configuration.
+func lefthookVersion(ctx context.Context) (string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, lefthookProbeTimeout)
 	defer cancel()
-	_, err := util.RunCommand(probeCtx, os.TempDir(), "lefthook", "version")
-	return err == nil
+	return util.RunCommand(probeCtx, os.TempDir(), "lefthook", "version")
 }
 
 // plannedLefthookOwned predicts whether reconcileGitHooks leaves praetor's rendering in

@@ -104,7 +104,9 @@ func initGitFixture(t *testing.T, dir string, initArgs ...string) []string {
 		t.Skipf("git not available: %v", err)
 	}
 	env := testsupport.HermeticGitEnv(t)
-	writeFixtureFile(t, dir, "lefthook.yml", "pre-commit:\n  commands: {}\n")
+	writeFixtureFile(t, dir, "lefthook.yml", "pre-commit:\n  commands:\n"+
+		"    context-check:\n      run: praetorctl compile-context --verify\n"+
+		"    hiss-audit:\n      run: praetorctl audit --offline\n")
 	initCmd := append([]string{"init", "-q", "-b", "main"}, initArgs...)
 	for _, args := range [][]string{initCmd, {"add", "-A"}, {"commit", "-q", "-m", "fixture"}} {
 		if out, err := runFixtureGit(t, dir, env, args...); err != nil {

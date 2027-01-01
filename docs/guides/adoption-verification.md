@@ -2793,7 +2793,8 @@ Malformed or oversized command metadata now fails before any adoption writes.
   (`TestAdopt_Positive_ForceRewritesCRLFCurrentLefthookAndActivates`,
   `TestAdopt_Boundary_CRLFCurrentLefthookKeptWithoutForceAndInDryRun`).
 - Every other configuration is the repository's and is never replaced, `--force` included,
-  nor activated: the audit checks only that `lefthook.yml` exists. That covers a copy with
+  nor activated; the audit judges what it runs
+  ([what lefthook.yml has to run](git-hooks.md#what-lefthookyml-has-to-run)). That covers a copy with
   mixed line endings, which is no checkout, a file that does not parse, and a file behind a
   symlink, whose target is left as it is
   (`TestAdopt_Negative_ForeignLefthookKeptWithAndWithoutForce`,

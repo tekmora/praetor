@@ -1,9 +1,11 @@
-// Package lefthookconfig reads the jobs of a parsed lefthook configuration, in either syntax
-// lefthook accepts for a hook: the commands and scripts maps, or the jobs list. Adoption
-// compares an existing lefthook.yml with the one it generates through it
-// (internal/adopt/lefthook_identity.go), and the flavor audit checks through it that a
-// configuration runs the jobs a flavor claims (internal/flavor/lefthook_setting.go), so both
-// name and read a job the same way.
+// Package lefthookconfig reads a lefthook configuration: the jobs of a parsed one, in either
+// syntax lefthook accepts for a hook (the commands and scripts maps, or the jobs list), and the
+// files lefthook reads for a repository, each on its own (Load).
+// Adoption compares an existing lefthook.yml with the one it generates through it
+// (internal/adopt/lefthook_identity.go), the flavor audit checks through it that a
+// configuration runs the jobs a flavor claims (internal/flavor/lefthook_setting.go), and the
+// audit reads through it which commands a hook starts (internal/adopt/lefthook_governance.go),
+// so all of them name and read a job the same way.
 package lefthookconfig
 
 import (

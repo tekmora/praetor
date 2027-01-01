@@ -89,6 +89,7 @@ The binaries link every module `go.mod` requires.
 
 | Module | Version | License | Copyright |
 | :-- | :-- | :-- | :-- |
+| `github.com/go-viper/mapstructure/v2` | v2.6.0 | MIT | `Copyright (c) 2013 Mitchell Hashimoto` |
 | `github.com/pelletier/go-toml/v2` | v2.4.3 | MIT | `Copyright (c) 2021 - 2023 Thomas Pelletier` |
 | `github.com/santhosh-tekuri/jsonschema/v6` | v6.0.3 | Apache-2.0 | none stated in the upstream `LICENSE` |
 | `github.com/yuin/goldmark` | v1.8.8 | MIT | `Copyright (c) 2019 Yusuke Inuzuka` |
@@ -96,6 +97,40 @@ The binaries link every module `go.mod` requires.
 | `golang.org/x/text` | v0.42.0 | BSD-3-Clause | `Copyright 2009 The Go Authors` |
 
 <!-- REUSE-IgnoreEnd -->
+
+### mapstructure v2 license (Go decoder of maps into structs; pronounced map-structure)
+
+Verbatim from `LICENSE` in the module.
+
+<!-- SPDX-SnippetBegin -->
+<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-SnippetCopyrightText: 2013 Mitchell Hashimoto -->
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2013 Mitchell Hashimoto
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+<!-- SPDX-SnippetEnd -->
 
 ### go-toml v2 license (Go TOML library; pronounced go tee-oh-em-el)
 
@@ -663,6 +698,42 @@ are as the lock records them, copyright lines as each package's license file sta
 | `@devcontainers/cli` | 0.89.0 | MIT | `Copyright (c) Microsoft Corporation.` |
 
 <!-- REUSE-IgnoreEnd -->
+
+## Vendored lefthook schema
+
+The binaries embed `schema.json` of lefthook 2.2.2 (`evilmartians/lefthook`), unchanged, as
+`internal/lefthookconfig/upstream/lefthook.schema.json` (`internal/lefthookconfig/form.go`). The
+audit judges the hooks of a `lefthook.yml` with it.
+
+<!-- SPDX-SnippetBegin -->
+<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-SnippetCopyrightText: 2019 Arkweid -->
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2019 Arkweid
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+<!-- SPDX-SnippetEnd -->
 
 ## Vendored client schemas
 

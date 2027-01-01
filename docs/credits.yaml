@@ -249,6 +249,19 @@ entries:
       - "go.mod"
     packages:
       - "go:github.com/pelletier/go-toml/v2"
+  - name: "mapstructure (Go decoder of maps into structs; pronounced map-structure)"
+    url: "https://github.com/go-viper/mapstructure"
+    detail: "(`github.com/go-viper/mapstructure/v2` v2.6.0)"
+    section: "shipped"
+    kind: "dependency"
+    relation: "shipped"
+    license: "MIT"
+    notice: "© 2013 Mitchell Hashimoto"
+    use: "Decodes a lefthook configuration with the types lefthook uses, so the audit tells whether lefthook can load it"
+    paths:
+      - "go.mod"
+    packages:
+      - "go:github.com/go-viper/mapstructure/v2"
   - name: "go-yaml v3"
     url: "https://github.com/yaml/go-yaml"
     detail: "(`go.yaml.in/yaml/v3` v3.0.5)"
@@ -1595,8 +1608,9 @@ entries:
     kind: "tool"
     relation: "used by CI"
     license: "MIT"
-    use: "Git hooks; CI and the cloud session bootstrap build the tool of `tools/lefthook/go.mod`"
+    use: "Git hooks; CI and the cloud session bootstrap build the tool of `tools/lefthook/go.mod`, and the audit judges a hook with its `schema.json`, embedded unchanged"
     paths:
+      - "internal/lefthookconfig/upstream/lefthook.schema.json"
       - "lefthook.yml"
       - ".github/actions/test-toolchain/action.yml"
       - "tools/lefthook/go.mod"

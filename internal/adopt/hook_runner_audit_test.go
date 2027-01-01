@@ -43,8 +43,9 @@ func hookRunnerRepo(t *testing.T, lefthook bool, preCommit string) (string, stri
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	root := filepath.Join(t.TempDir(), "repo")
 	initTestGit(t, root)
+	mustWrite(t, filepath.Join(root, filepath.FromSlash(engineLauncherFile)), engineLauncherScript)
 	if lefthook {
-		mustWrite(t, filepath.Join(root, lefthookFile), "pre-commit:\n  commands: {}\n")
+		mustWrite(t, filepath.Join(root, lefthookFile), governanceJobs)
 	}
 	if preCommit != "" {
 		mustWrite(t, filepath.Join(root, preCommitConfigFile), preCommit)

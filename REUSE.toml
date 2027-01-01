@@ -86,6 +86,12 @@ SPDX-License-Identifier = "MIT"
 # names the source, pin and licence of each). Like the tables above, each must stay after the "**"
 # table. manifest.json sits beside them and stays EUPL-1.2.
 [[annotations]]
+path = ["internal/lefthookconfig/upstream/lefthook.schema.json"]
+precedence = "override"
+SPDX-FileCopyrightText = "2019 Arkweid"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
 path = ["internal/clientschema/upstream/claude/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "SchemaStore contributors"

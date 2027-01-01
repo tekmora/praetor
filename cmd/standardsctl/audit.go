@@ -924,7 +924,11 @@ func auditGitHooks(ctx context.Context, manifest *config.Manifest, rootDir strin
 	}
 
 	if os.Getenv("CI") == "true" || os.Getenv("GITHUB_ACTIONS") == "true" {
-		fmt.Printf("[PASS] CI environment detected: %s configuration %s verified (local hook installation skipped).\n", hooks.Runner, hooks.File)
+		if hooks.Unverified {
+			fmt.Println(hooks.Line)
+			return nil
+		}
+		fmt.Printf("[PASS] CI environment detected: %s configuration %s verified%s (local hook installation skipped).\n", hooks.Runner, hooks.File, hooks.Detail)
 		return nil
 	}
 

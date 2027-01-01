@@ -12,6 +12,7 @@ require (
 )
 
 require (
+	github.com/go-viper/mapstructure/v2 v2.6.0 // indirect
 	github.com/yuin/goldmark v1.8.8 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/text v0.42.0 // indirect

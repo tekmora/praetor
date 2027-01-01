@@ -854,8 +854,8 @@ func TestAdopt_Positive_ForceKeepsRepositoryConfiguration(t *testing.T) {
 	if contains(rep.CreatedFiles, ".config/labels.yaml") || mustRead(t, filepath.Join(repoPath, ".config", "labels.yaml")) != labels {
 		t.Errorf("--force must keep the existing label taxonomy, got created=%v", rep.CreatedFiles)
 	}
-	// The audit checks only that lefthook.yml exists, so --force keeps a configuration that is no
-	// Praetor rendering, reports it, and does not activate it (#502).
+	// --force keeps a configuration that is no Praetor rendering, reports it, and does not
+	// activate it (#502).
 	assertLefthookKept(t, repoPath, rep, custom)
 }
 

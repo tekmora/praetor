@@ -736,7 +736,8 @@ An existing `lefthook.yml` is classified before anything is installed (`classify
   whose `security` job ran `govulncheck ./...`, so a Go repository gets the vulnerability gate on a
   plain run (`TestAdopt_Boundary_PlainGovulncheckMigratesWithoutForce`).
 - **Any other file** is the repository's. It is kept byte for byte, `--force` included, and not
-  activated: the audit checks only that `lefthook.yml` exists, so `--force` has nothing to restore.
+  activated. The audit judges what the kept file runs
+  ([the hook runner the audit accepts](#the-hook-runner-the-audit-accepts)).
   The skip names the generated jobs the file lacks and the jobs it adds, or says the file does not
   parse as a YAML mapping. A file that extends `.config/lefthook/praetor.yml` is reported as the
   canonical policy instead. Beside a kept file adoption writes only the checkpoint files that
@@ -778,11 +779,11 @@ two things in a Git checkout: a hook runner's configuration, and a `pre-commit` 
 runner installed. Both checks live in `internal/adopt/hook_runner_audit.go`:
 
 - `AuditGitHookConfig` checks the configuration. `praetorctl audit` and `standards_audit` both
-  run it. It accepts `lefthook.yml`. Without `lefthook.yml`, it accepts a
-  `.pre-commit-config.yaml` that runs both praetor commands (see below).
+  run it. It judges [lefthook's main configuration](#what-lefthookyml-has-to-run) as verified,
+  unverified or missing, and accepts a `.pre-commit-config.yaml` that runs both praetor commands (see below).
 - `AuditInstalledGitHook` checks the installed hook. Only `praetorctl audit` runs it, and not in
   CI, which installs no hooks. In CI the audit prints the runner and the configuration file it
-  verified instead.
+  verified instead, or the warning about one it could not verify.
 
 An absent `pre-commit` hook fails with `[FAIL] hooks-not-installed:`, followed by the
 hook path and activation advice. The id is `HooksNotInstalledRuleID` in
@@ -839,8 +840,8 @@ The audit recognises a hook by the marker its runner uses to recognise its own f
 
 | Runner | Marker | Configuration the runner reads |
 | --- | --- | --- |
-| Lefthook | the `LEFTHOOK` fingerprint Lefthook 2.1.14 checks for (`isLefthookFile`), together with its template's last line, `call_lefthook run "pre-commit"` | `lefthook.yml` |
-| Praetor's fallback hook, which adoption writes when lefthook cannot install | `# praetor-managed pre-commit hook` (`fallbackPreCommitMarker` in `internal/adopt/hooks.go`) | `lefthook.yml` |
+| Lefthook | the `LEFTHOOK` fingerprint Lefthook 2.1.14 checks for (`isLefthookFile`), together with its template's last line, `call_lefthook run "pre-commit"` | `lefthook.yml`, or another main name lefthook loads |
+| Praetor's fallback hook, which adoption writes when lefthook cannot install | `# praetor-managed pre-commit hook` (`fallbackPreCommitMarker` in `internal/adopt/hooks.go`) | none: it runs the two commands itself (`buildFallbackPreCommitScript`). The audit judges lefthook's main configuration beside it, see below |
 | The pre-commit framework | an ID the framework counts as its own hook's: the `# ID:` line pre-commit 4.6.2 writes, or an earlier template's (`is_our_script` in `pre_commit/commands/install_uninstall.py`) | `.pre-commit-config.yaml`, which must be the file the hook passes as `--config` |
 
 The hook must also be runnable by git's own rule (`is_executable` in git's `run-command.c`).
@@ -851,10 +852,168 @@ fails: install the hook with a runner (`lefthook install`, `praetorctl adopt` or
 `pre-commit install`).
 
 When both configurations exist, the installed hook decides which one is checked. Lefthook's hook
-and the fallback hook are checked against `lefthook.yml`, and `.pre-commit-config.yaml` is not
-read. The framework's hook is checked against `.pre-commit-config.yaml`, even though
-`lefthook.yml` exists. `standards_audit` and CI read no hook, so for them `lefthook.yml` alone
-satisfies the gate.
+is judged by what `lefthook.yml` runs, and `.pre-commit-config.yaml` is not read. The fallback
+hook runs both commands itself. `praetorctl audit` judges `lefthook.yml` beside it all the same,
+because Lefthook's hook takes its place once Lefthook can install one. The framework's hook
+is checked against `.pre-commit-config.yaml`, even though `lefthook.yml` exists.
+`standards_audit` and CI read no hook. For them a verified `lefthook.yml` passes; beside any
+other one a `.pre-commit-config.yaml` that runs both commands passes and is named; without that
+the `lefthook.yml` verdict stands.
+
+### What lefthook.yml has to run
+
+The contract: `praetorctl compile-context --verify` and `praetorctl audit` each have a
+`pre-commit` job of their own, as the generated file gives them. The audit reads no shell, so it
+answers one of three ways (`judgeLefthook` in
+[`internal/adopt/lefthook_governance.go`](https://github.com/tekmora/praetor/blob/main/internal/adopt/lefthook_governance.go)):
+
+| Verdict | When | Audit |
+| --- | --- | --- |
+| verified, `[PASS]` | each command has a job in the form below, or the canonical policy below runs both | passes |
+| missing, `[FAIL]` | no job names the command, as described below | fails |
+| unverified, `[WARN]` | everything else | passes, exit 0 |
+
+#### The verified form
+
+Only the main configuration says anything under `pre-commit`, and it is YAML or plain JSON. It is
+the file lefthook loads: `lefthook.yml`, or without it `.lefthook.yml`, a `lefthook.yml` in
+`.config/`, or one of their `.yaml` and `.json` names. Each command has a job of its own:
+
+```yaml
+pre-commit:
+  commands:
+    context-check:
+      run: sh .config/lefthook/engine.sh compile-context --verify
+    hiss-audit:
+      run: sh .config/lefthook/engine.sh audit --offline
+```
+
+- The `run` line is one engine call: `sh` or `bash` with `.config/lefthook/engine.sh`, or
+  `praetorctl` or `standardsctl` by name, with `compile-context --verify` or `audit`
+  (`--offline` allowed). Comment lines, a trailing comment, one closing `;` and redirections to
+  descriptor 1 or 2 or to `/dev/null` may stand beside it.
+- The job holds only `name`, `run`, `fail_text`, `priority`, `tags`, `skip: false` and
+  `only: true`; the hook only `commands`, `jobs`, `scripts`, `parallel`, `piped`, `follow`,
+  `exclude_tags`, `fail_on_changes`, `fail_on_changes_diff`, `skip: false` and `only: true`.
+- A group has no `run` or `script` key and holds only `name`, `priority`, `tags` and `group`,
+  and the group itself only `jobs`, `parallel` and `piped`. It has a name where `exclude_tags` names
+  a group by its number, such as `group (0)`.
+- The checkout holds the launcher of a Praetor release, where a run line starts it.
+- Lefthook does not refuse the hook. It fails every hook under a `min_version` above its own
+  version or in another format; the audit asks the `lefthook` on `PATH` for its version, and
+  takes 2.2.2 where none answers. It fails a hook with a job, a skipped one too, that is not one
+  run line, one script or one group with jobs, and a hook that is `parallel` and `piped`.
+- Lefthook can read every value: the audit decodes each hook and the settings of each file as
+  lefthook does. One value it refuses, in any hook, fails every hook. A section with a name of its
+  own is a hook when one of the files gives it `commands`, `scripts` or `jobs`.
+- Each part of a hook has the form that lefthook's own schema documents, the one `lefthook validate`
+  judges with: `jobs` is a list of mappings, `commands` a mapping, `fail_on_changes` one of its
+  eight values. A key without a value, a text in the `jobs` list beside a job, a text for `skip` or
+  `only`, and one plain value in the place of another, such as a number as a tag, are forms that
+  lefthook reads as they stand, so they alone cost no hook its verified state, a job left with
+  nothing to run apart. What a `skip` or
+  `only` says still counts on the job, group or hook of a governance command: a condition such as
+  `skip: merge` warns (`limits` in `internal/lefthookconfig/active.go`), `skip: true` and
+  `only: false` switch the command off, and a key without a value changes nothing. A `timeout`
+  without a unit is no such form: it counts nanoseconds. The pattern in a `ref` of `skip` and `only` is not checked.
+- The hook holds at most 512 jobs and 2048 entries, and groups at most 16 deep.
+
+#### No job names the command
+
+A command is missing where no `pre-commit` job names it, and only where all of this holds:
+
+- every file is read, no file but the main one says anything under `pre-commit`, a main file in
+  JSONC or TOML says nothing there either, and no file holds `remotes`, `rc`, `lefthook`, a `hooks`
+  mapping, from which lefthook fills its own settings as well, or a setting that lefthook's schema does
+  not know. Every other setting of lefthook 2.2.2, such as
+  `$schema`, `output` or `source_dir`, and `skip_output` of lefthook 1, leaves jobs as they are;
+- every `pre-commit` job that may start is one command of `gofmt`, `goimports`, `golangci-lint`,
+  `go build`, `fmt`, `mod`, `test` or `vet`, `prettier`, `eslint`, `biome`, `tsc`, `ruff`,
+  `black`, `mypy`, `pytest`, `cargo clippy`, `fmt` or `test`, `shellcheck`, `shfmt`, `yamllint`,
+  `actionlint`, `markdownlint`, `codespell`, `gitleaks` or `typos` (`engineFreeTools`). The line
+  holds no shell operator or variable, no option that hands the tool a program to start (`-exec`,
+  `-toolexec`, `-vettool`, `-extld`, `-shellcheck`, `-pyflakes`, `--python-executable`, `--config` of
+  `cargo`), and names no
+  `templates` entry; lefthook's file placeholders and a closing `&& git add` are allowed;
+- nothing else in the hook runs: no group, script, `setup`, `files`, `root`, `env`, `args` or
+  condition command, and no key or shape the audit does not read.
+
+What a listed tool runs itself is not looked at. A repository whose `go test` job runs a test
+that calls `praetorctl` fails too: give each call a job of its own.
+
+A hook that runs nothing is missing both commands, so an empty or comment-only `lefthook.yml`
+fails (#1077).
+
+#### What a verdict advises
+
+A warning or refusal names a step in one case: one file is the whole configuration, and the audit
+verifies that file with the jobs the step adds (`internal/adopt/lefthook_repair.go`). The step is
+always the same: add the named jobs, with the named run lines, to `pre-commit.commands` of that
+file. The run line starts the launcher where the checkout holds one, else `praetorctl`. In a `piped`
+hook a job in front of them that fails still blocks the commit before they run. A refusal
+also names `adoption.decline` for a repository that owns its hooks.
+
+One file is the whole configuration when there is no `lefthook-local` file, no second main file
+such as `.lefthook.yml` beside `lefthook.yml`, no `.pre-commit-config.yaml`, no `extends` or
+`remotes` key, no other setting that hides jobs, and no YAML anchor or merge key in the file.
+
+Every other line names the command, the hook, each file in play and this section, and no step.
+Lefthook combines several files by rules of its own, so what a change in one of them does depends
+on the others. These are the ways to the verified form:
+
+- Give each command its job in the main file, in YAML or plain JSON, and let no other file say
+  anything under `pre-commit`. Run `lefthook dump` before and after the change and compare: every
+  job that ran before has to be there with the same settings.
+- A `skip`, `only`, `exclude` or `files` on the hook holds for the new jobs too. Put it on the
+  jobs that need it.
+- `rc`, `lefthook`, `remotes`, `hooks`, a setting the audit does not know and an `extends` entry outside
+  the repository keep the warning: the audit cannot see what they run.
+- For the canonical policy, let no other file say anything under `pre-push`, and copy the scripts
+  the line names from this release. The copy replaces your own changes in them, so compare first.
+- `praetorctl adopt` renews an unedited file of an earlier release and replaces its run lines.
+- A repository that owns its hooks lists `git-hooks` under `adoption.decline`.
+
+A line names every file read, and at most four reasons and 120 characters of a text from the
+configuration.
+
+#### Everything else
+
+A warning, which names what stands in the way. Among others: a job that calls the command with a
+filter, a condition or other arguments; a redirection to a descriptor other than 1 and 2; a
+script, a task runner, a wrapper or two calls in one line; a value that lefthook cannot read, such
+as `parallel: bad`; a hook with more than 512 jobs or 2048 list
+entries; another file that sets `pre-commit`, also when it only adds a formatter; a file that cannot
+be read; a `lefthook-local` file that runs something where there is neither a main
+configuration nor a `.pre-commit-config.yaml`; and an unedited file of an earlier release, which
+`praetorctl adopt` renews. The warning says nothing about whether the command runs. Remote
+configurations are not read, and `LEFTHOOK_CONFIG` and `LEFTHOOK_EXCLUDE` are neither read nor
+reported.
+
+#### The canonical policy
+
+A configuration whose `pre-push` starts `pushed-checks.sh` with `runner: sh` and
+`use_stdin: true`, as the vendored
+[`.config/lefthook/praetor.yml`](https://github.com/cordanaLLM/praetor/blob/main/.config/lefthook/README.md)
+does, is verified when that script, `python.sh`, `hooks.py` and the modules it imports
+(`checks.py`, `common.py`, `common_gitenv.py`, `common_process.py`, `common_session.py`,
+`common_tools.py`, `privacy.py`, `toolchain.py`) hold the text of the running release, with LF or
+CRLF line endings, no other file sets `pre-push`, and the command guard is in place. Otherwise it is
+unverified and the line names the file, or what filters, conditions or hides the job.
+
+The script starts the command guard first, `.config/agent/hooks/block_evasion.py`. Without that file
+every push ends there, and so it does without `shell_words.py` beside a guard that names this part. A
+part with a text that no Praetor release wrote may stop the push, and the audit does not judge what a
+guard of your own decides.
+
+A `pre-push/pushed-checks.sh` of your own in another folder that lefthook reads (`source_dir`,
+`source_dir_local`, `.lefthook`, `.lefthook-local`, `.config/lefthook-local`) runs beside the canonical
+one. A folder of that name in one of these places leaves the policy unverified, because lefthook does
+not run the script then. The canonical policy is not the same gate as a `pre-commit` job: it runs at
+pre-push and follows the diff. `audit` runs when the push touches Go packages or governance files of a repository with `.standards.yaml`, and never for a
+`checkpoint/` branch. `compile-context --verify` runs when the push touches agent context.
+
+An adopter whose vendored copy is older gets a warning that names the scripts that differ.
+`praetorctl adopt` does not write them.
 
 A `.pre-commit-config.yaml` counts when its `repo: local` hooks run
 `praetorctl compile-context --verify` and `praetorctl audit` at the `pre-commit` stage. Either
@@ -894,6 +1053,9 @@ that adoption refuses the same values with the same finding as the audit that fo
 `internal/adopt/precommit_config_audit_test.go`
 covers the configuration rules. It also checks the hooks that `lefthook install` and
 `pre-commit install` write, wherever those tools are on `PATH`.
+`internal/adopt/lefthook_repair_test.go` covers what a verdict advises: each step is written into
+its file, verified, and run before and after with the `lefthook` on `PATH`; every other state
+names its files and no step.
 `TestAudit_Boundary_HooksGate` and `TestAudit_Positive_PreCommitFrameworkRunner` in
 `cmd/standardsctl/audit_cmd_test.go` and `TestServerAuditHookRunner_PreCommitFramework` in
 `cmd/standards-mcp/audit_decline_test.go` run the same rules through both audits.

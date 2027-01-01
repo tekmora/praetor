@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/cordanaLLM/praetor/internal/config"
+	"github.com/cordanaLLM/praetor/internal/lefthookconfig"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -76,19 +77,25 @@ type GitHookConfig struct {
 	// Declined is set when adoption.decline lists git-hooks: the repository owns its hooks, so
 	// neither a configuration nor an installed hook is required.
 	Declined bool
-	// File is the runner configuration verified, lefthook.yml or .pre-commit-config.yaml, and
-	// Runner the runner it configures. Both are empty when Declined is set.
+	// Unverified is set when Line warns that the audit cannot confirm that the configuration runs
+	// both commands.
+	Unverified bool
+	// Detail is what Line adds behind "verified", such as the scope of the canonical policy.
+	Detail string
+	// File is the runner configuration judged, lefthook's main one or .pre-commit-config.yaml,
+	// and Runner the runner it configures. Both are empty when Declined is set.
 	File   string
 	Runner string
 }
 
 // AuditGitHookConfig is the hook configuration gate the CLI and MCP audits share, for a Git
-// checkout. A declined git-hooks step passes with the decline named. Otherwise lefthook.yml
-// passes, unless its commit-msg job runs a script that is not there (auditCommitMessageScript);
-// without it, a .pre-commit-config.yaml that runs praetorctl compile-context --verify and
-// praetorctl audit as local pre-commit hooks passes for the pre-commit framework. Which of the two
-// the checkout runs is decided by the installed hook (AuditInstalledGitHook), which this gate
-// does not read: with both files present lefthook.yml satisfies it.
+// checkout. A declined git-hooks step passes with the decline named. Otherwise the hook runner's
+// configuration is judged for praetorctl compile-context --verify and praetorctl audit:
+// lefthook's main configuration, lefthook.yml or another of its names (judgeLefthook), which
+// passes, warns or fails, or a .pre-commit-config.yaml that runs both as local pre-commit hooks.
+// Which of the two the checkout runs is decided by the installed hook (AuditInstalledGitHook),
+// which this gate does not read: with both files present either one that runs both commands
+// satisfies it. A commit-msg job whose script is not there fails first (auditCommitMessageScript).
 func AuditGitHookConfig(ctx context.Context, manifest *config.Manifest, rootDir string) (GitHookConfig, error) {
 	verdict, err := AuditDecline(manifest, "git-hooks")
 	if err != nil {
@@ -97,26 +104,74 @@ func AuditGitHookConfig(ctx context.Context, manifest *config.Manifest, rootDir 
 	if verdict.Declined {
 		return GitHookConfig{Line: verdict.Line("Git hooks (" + lefthookFile + " and its activation)"), Declined: true}, nil
 	}
-	if fileExists(filepath.Join(rootDir, lefthookFile)) {
-		if err := auditCommitMessageScript(rootDir); err != nil {
-			return GitHookConfig{}, fmt.Errorf("[FAIL] %w", err)
+	main, found, err := lefthookconfig.FindMain(rootDir)
+	if err != nil {
+		return GitHookConfig{}, fmt.Errorf("[FAIL] Git hook audit failed: %w", err)
+	}
+	if err := auditCommitMessageScript(rootDir); err != nil {
+		return GitHookConfig{}, fmt.Errorf("[FAIL] %w", err)
+	}
+	if found {
+		return auditLefthookFirst(ctx, rootDir, main)
+	}
+	return auditWithoutMain(ctx, rootDir)
+}
+
+// auditWithoutMain judges a checkout without a lefthook main configuration: by the pre-commit
+// framework's configuration where there is one, else by a local lefthook file, which lefthook
+// then runs alone. One whose hook may run the commands warns.
+func auditWithoutMain(ctx context.Context, rootDir string) (GitHookConfig, error) {
+	if fileExists(filepath.Join(rootDir, preCommitConfigFile)) {
+		if err := auditPreCommitConfig(ctx, rootDir); err != nil {
+			return GitHookConfig{}, fmt.Errorf("[FAIL] %s configuration is missing from repository root, and %w", lefthookFile, err)
 		}
-		return GitHookConfig{
-			Line: "[PASS] Git hook configuration " + lefthookFile + " verified.",
-			File: lefthookFile, Runner: string(runnerLefthook),
-		}, nil
+		return preCommitHookConfigVerdict("."), nil
 	}
-	if !fileExists(filepath.Join(rootDir, preCommitConfigFile)) {
-		return GitHookConfig{}, errors.New("[FAIL] " + lefthookFile + " configuration is missing from repository root, and no " +
-			preCommitConfigFile + " names the pre-commit framework as the hook runner")
+	local, found, err := lefthookconfig.FindLocal(rootDir)
+	if err != nil {
+		return GitHookConfig{}, fmt.Errorf("[FAIL] Git hook audit failed: %w", err)
 	}
-	if err := auditPreCommitConfig(ctx, rootDir); err != nil {
-		return GitHookConfig{}, fmt.Errorf("[FAIL] %s configuration is missing from repository root, and %w", lefthookFile, err)
+	if found {
+		if accepted, err := auditLefthookFirst(ctx, rootDir, local); err == nil {
+			return accepted, nil
+		}
 	}
+	return GitHookConfig{}, errors.New("[FAIL] " + lefthookFile + " configuration is missing from repository root, and no " +
+		preCommitConfigFile + " names the pre-commit framework as the hook runner")
+}
+
+// auditLefthookFirst judges a checkout holding the lefthook configuration main. One the audit cannot verify is
+// still accepted beside a .pre-commit-config.yaml that runs both commands, and the line says so;
+// the installed hook decides which of the two runs.
+func auditLefthookFirst(ctx context.Context, rootDir, main string) (GitHookConfig, error) {
+	verdict, err := judgeLefthook(ctx, rootDir)
+	if err != nil {
+		return GitHookConfig{}, fmt.Errorf("[FAIL] Git hook audit failed: %w", err)
+	}
+	accepted := GitHookConfig{File: main, Runner: string(runnerLefthook)}
+	switch {
+	case verdict.level == verdictVerified:
+		accepted.Line = "[PASS] Git hook configuration " + main + " verified" + verdict.detail + "."
+		accepted.Detail = verdict.detail
+	case fileExists(filepath.Join(rootDir, preCommitConfigFile)) && auditPreCommitConfig(ctx, rootDir) == nil:
+		return preCommitHookConfigVerdict("; " + main + " is not verified to run both, which counts only " +
+			"where lefthook is not the installed runner."), nil
+	case verdict.level == verdictUnverified:
+		accepted.Line, accepted.Unverified = "[WARN] Git hook configuration "+main+" unverified: "+
+			verdict.detail+". "+verdict.advice+".", true
+	default:
+		return GitHookConfig{}, errors.New("[FAIL] Git hook configuration: " + verdict.detail + ". " + verdict.advice)
+	}
+	return accepted, nil
+}
+
+// preCommitHookConfigVerdict is the accepted pre-commit framework configuration, its line ended
+// by end.
+func preCommitHookConfigVerdict(end string) GitHookConfig {
 	return GitHookConfig{
-		Line: "[PASS] Git hook configuration " + preCommitConfigFile + " (" + string(runnerPreCommit) + ") verified.",
-		File: preCommitConfigFile, Runner: string(runnerPreCommit),
-	}, nil
+		Line:   "[PASS] Git hook configuration " + preCommitConfigFile + " (" + string(runnerPreCommit) + ") verified" + end,
+		Detail: strings.TrimSuffix(end, "."), File: preCommitConfigFile, Runner: string(runnerPreCommit),
+	}
 }
 
 // AuditInstalledGitHook verifies the pre-commit hook in the directory git consults for rootDir
@@ -124,8 +179,10 @@ func AuditGitHookConfig(ctx context.Context, manifest *config.Manifest, rootDir 
 // hooks directory <git-common-dir>/hooks (auditHooksPath, #61). The hook must be one a known
 // runner wrote: Lefthook's, Praetor's fallback hook, or the pre-commit framework's. It must be
 // runnable as git decides it (hookRunnable), and the configuration its runner reads must be
-// present: lefthook.yml for Lefthook and the fallback hook, and for the framework a
-// .pre-commit-config.yaml that runs both praetor commands. The verdict line names the runner found.
+// present: a lefthook main configuration for Lefthook and the fallback hook, and for the
+// framework a .pre-commit-config.yaml that runs both praetor commands. Lefthook's configuration is judged
+// too (judgeLefthook); the fallback hook runs both commands itself. The verdict line names the
+// runner found.
 func AuditInstalledGitHook(ctx context.Context, rootDir string) (string, error) {
 	hooksDir, err := ResolveGitHooksDir(ctx, rootDir)
 	if err != nil {
@@ -151,7 +208,30 @@ func AuditInstalledGitHook(ctx context.Context, rootDir string) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("[FAIL] Pre-commit hook %s was written by %s, but %w", hookPath, runner, err)
 	}
+	if runner == runnerLefthook {
+		return installedLefthookLine(ctx, rootDir, hookPath, configFile)
+	}
 	return fmt.Sprintf("[PASS] Local Git hooks (%s via %s, %s) verified active.", hookPath, runner, configFile), nil
+}
+
+// installedLefthookLine is the verdict line of an installed lefthook hook, by what the
+// configuration it reads is judged to run.
+func installedLefthookLine(ctx context.Context, rootDir, hookPath, main string) (string, error) {
+	verdict, err := judgeLefthook(ctx, rootDir)
+	if err != nil {
+		return "", fmt.Errorf("[FAIL] Git hook audit failed: %w", err)
+	}
+	switch verdict.level {
+	case verdictVerified:
+		return fmt.Sprintf("[PASS] Local Git hooks (%s via %s, %s%s) verified active.", hookPath, runnerLefthook,
+			main, verdict.detail), nil
+	case verdictUnverified:
+		return fmt.Sprintf("[WARN] Local Git hooks (%s via %s) installed; %s unverified: %s. %s.", hookPath, runnerLefthook,
+			main, verdict.detail, verdict.advice), nil
+	default:
+		return "", fmt.Errorf("[FAIL] Pre-commit hook %s was written by %s, but %s. %s", hookPath, runnerLefthook, verdict.detail,
+			verdict.advice)
+	}
 }
 
 // readInstalledHook stats and reads the hook at hookPath, following a link as git does.
@@ -228,10 +308,14 @@ func hookRunnable(info os.FileInfo, data []byte, goos string) error {
 // runs both praetor commands.
 func runnerConfiguration(ctx context.Context, rootDir string, runner hookRunner, data []byte) (string, error) {
 	if runner != runnerPreCommit {
-		if !fileExists(filepath.Join(rootDir, lefthookFile)) {
-			return "", errors.New(lefthookFile + " is missing from the repository root")
+		name, found, err := lefthookconfig.FindMain(rootDir)
+		if err == nil && !found && runner == runnerLefthook {
+			name, found, err = lefthookconfig.FindLocal(rootDir)
 		}
-		return lefthookFile, nil
+		if err == nil && !found {
+			err = errors.New(lefthookFile + " is missing from the repository root")
+		}
+		return name, err
 	}
 	if configured := preCommitHookConfig(data); configured != preCommitConfigFile {
 		return "", fmt.Errorf("the hook reads %q, not %s; reinstall it with 'pre-commit install'", configured, preCommitConfigFile)
@@ -300,10 +384,28 @@ type preCommitConfigHook struct {
 	Stages []string `yaml:"stages"`
 }
 
-// preCommitRequirement is one praetor command the framework's configuration must run.
+// preCommitRequirement is one praetor command the hook configuration must run. The lefthook
+// gate also asks for the word that names it and the one argument the generated hooks may add to
+// it.
 type preCommitRequirement struct {
-	label string
-	runs  func(args []string) bool
+	label      string
+	runs       func(args []string) bool
+	word, flag string
+}
+
+// runLine is the run line of a verified job for the command, in a checkout of whose launcher
+// launcherDoubt says launcher.
+func (r preCommitRequirement) runLine(launcher string) string {
+	args := r.word + " " + r.flag
+	if launcher == "" {
+		return lefthookGovernedCommand(args)
+	}
+	return util.PraetorCLI + " " + args
+}
+
+// plain reports whether args are the requirement's command with no argument beyond its flag.
+func (r preCommitRequirement) plain(args []string) bool {
+	return r.runs(args) && args[0] == r.word && (len(args) == 1 || len(args) == 2 && args[1] == r.flag)
 }
 
 // preCommitRequirements are the commands every praetor pre-commit hook runs
@@ -311,10 +413,10 @@ type preCommitRequirement struct {
 var preCommitRequirements = [...]preCommitRequirement{
 	{label: util.PraetorCLI + " compile-context --verify", runs: func(args []string) bool {
 		return len(args) > 0 && args[0] == "compile-context" && slices.ContainsFunc(args[1:], isVerifyFlag)
-	}},
+	}, word: "compile-context", flag: "--verify"},
 	{label: util.PraetorCLI + " audit", runs: func(args []string) bool {
 		return len(args) > 0 && args[0] == "audit"
-	}},
+	}, word: "audit", flag: "--offline"},
 }
 
 // auditPreCommitConfig reads .pre-commit-config.yaml below rootDir with the repository's YAML

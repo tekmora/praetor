@@ -208,6 +208,8 @@ cmd/standards-mcp/testdata/*.golden.json text eol=lf
 # their bytes must reach every checkout exactly as upstream published them: no line-ending
 # conversion, and no whitespace check on an upstream file that ends in a blank line.
 internal/clientschema/upstream/** -text -whitespace
+# The same holds for the lefthook schema, which a test compares with the one of the pinned module.
+internal/lefthookconfig/upstream/** -text -whitespace
 
 # The console fixtures are validated byte for byte by tools/schemacheck/console_test.go and regenerated
 # by generate.py; a CRLF checkout would change them on Windows trees.

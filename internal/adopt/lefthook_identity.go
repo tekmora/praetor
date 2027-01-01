@@ -308,8 +308,8 @@ func (s *adoptSession) lefthookShape(ctx context.Context) (lefthookShape, error)
 // (lefthookShape.otherReuse) or the other tool module govulncheck switch
 // (lefthookShape.otherToolGovuln) is migrated, neither needing --force. Every other
 // configuration is the repository's and is kept, --force included, and not activated, because
-// the audit checks only that the file exists and replacing it would drop whatever the
-// repository composed in (#502). The reason says why: a configuration that extends the
+// replacing it would drop whatever the repository composed in (#502); the audit judges what it
+// runs (judgeLefthook). The reason says why: a configuration that extends the
 // canonical policy names that policy; one that does not parse as a YAML mapping says so; any
 // other names the generated jobs it lacks and the jobs it adds, so an operator can merge them
 // by hand.

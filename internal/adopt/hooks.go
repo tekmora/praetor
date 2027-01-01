@@ -1926,7 +1926,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 
 // priorEvasionHookDigests are the digests (priorRendering) of every interceptor rendering a
 // Praetor release wrote at evasionHookFile, keyed to what produced them; the current rendering
-// is one of them. Audit does not read the interceptor, so --force keeps an edited copy: these
+// is one of them. Audit does not compare the interceptor with them, so --force keeps an edited copy: these
 // texts are what adoption refreshes to the current rendering without --force, in the file's own
 // consistent line-ending style. testdata/evasion reproduces each digest, and
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering

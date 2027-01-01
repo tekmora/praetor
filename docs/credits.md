@@ -119,6 +119,7 @@ The `adhd-format` skill and `social-text`, which inherits from it, are adapted f
 | :-- | :-- | :-- | :-- |
 | [Go](https://go.dev) standard library and runtime | Statically linked into every binary | dependency, shipped | BSD-3-Clause, © 2009 The Go Authors |
 | [go-toml v2 (Go TOML parser; pronounced go tee-oh-em-el)](https://github.com/pelletier/go-toml) (`github.com/pelletier/go-toml/v2` v2.4.3) | Parses Cargo.toml, pyproject.toml, REUSE.toml and other TOML configuration | dependency, shipped | MIT, © 2021–2023 Thomas Pelletier |
+| [mapstructure (Go decoder of maps into structs; pronounced map-structure)](https://github.com/go-viper/mapstructure) (`github.com/go-viper/mapstructure/v2` v2.6.0) | Decodes a lefthook configuration with the types lefthook uses, so the audit tells whether lefthook can load it | dependency, shipped | MIT, © 2013 Mitchell Hashimoto |
 | [go-yaml v3](https://github.com/yaml/go-yaml) (`go.yaml.in/yaml/v3` v3.0.5) | YAML decoding and encoding | dependency, shipped | MIT AND Apache-2.0, MIT for the files ported from libyaml, © 2006–2011 Kirill Simonov; Apache-2.0 for the rest, © 2011–2019 Canonical Ltd |
 | [goldmark](https://github.com/yuin/goldmark) (`github.com/yuin/goldmark` v1.8.8) | Finds the marker line in the body of a planned issue, by the blocks of CommonMark | dependency, shipped | MIT, © 2019 Yusuke Inuzuka |
 | [SchemaStore Claude Code settings schema](https://github.com/SchemaStore/schemastore) (`claude-code-settings.json` at commit `ce64da2`) | Checks the Claude Code settings and hook files Praetor renders; vendored byte-identical under `internal/clientschema/upstream/` and used at build and test time only (the binaries carry the generated types, not the schema files) (docs/guides/client-schemas.md) | vendored file, vendored | Apache-2.0, © SchemaStore contributors |
@@ -295,7 +296,7 @@ outside a manifest. None of them ships in the binaries.
 
 | Project | Use | Kind and relation | License |
 | :-- | :-- | :-- | :-- |
-| [Lefthook](https://github.com/evilmartians/lefthook) | Git hooks; CI and the cloud session bootstrap build the tool of `tools/lefthook/go.mod` | tool, used by CI | MIT |
+| [Lefthook](https://github.com/evilmartians/lefthook) | Git hooks; CI and the cloud session bootstrap build the tool of `tools/lefthook/go.mod`, and the audit judges a hook with its `schema.json`, embedded unchanged | tool, used by CI | MIT |
 | [GoReleaser](https://goreleaser.com) | Release archives, the container image and checksums | tool, used by CI | MIT |
 | [golangci-lint](https://golangci-lint.run) | Go linting: `make lint` runs the tool of `tools/lint/go.mod`; the pre-push hook still runs its latest release (#1416) | tool, used by CI | GPL-3.0-only, the upstream LICENSE is the GPL version 3 text, with no notice granting later versions |
 | [gosec](https://github.com/securego/gosec) | Go security scan, a tool of `tools/go/go.mod` | tool, used by CI | Apache-2.0 |
