@@ -62,6 +62,9 @@ func (r Runner) Command(ctx context.Context, spec Spec) (Invocation, error) {
 	if err != nil {
 		return Invocation{}, err
 	}
+	if len(spec.SocketMasks) > 0 {
+		return Invocation{}, errors.New("sandbox socket masks are found by the runner and cannot be given")
+	}
 	spec = r.completeSpec(spec)
 	spec.SocketMasks, err = discoverSocketMasks(spec)
 	if err != nil {

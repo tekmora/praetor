@@ -40,6 +40,7 @@ func DefaultLimits() Limits {
 // Environment is explicit; PassEnvironment copies only named variables from the builder's input.
 // Commands run with no inherited environment. The zero network mode disables networking. Runner
 // prepares DNS for egress; pure Build callers must supply a generated DNSConfig.
+// SocketMasks belongs to Build. Runner finds the sockets of the host itself and refuses a list of the caller.
 // HasLib64 reports whether /usr/lib64 exists on the host. When nil, the host is inspected.
 type Spec struct {
 	Workspace          string
@@ -226,7 +227,11 @@ func hostReadOnlyFilesystemArguments(spec Spec, limits Limits) []string {
 // validateSpec refuses a bad command, a missing bwrap, bad network settings, unclean paths, reserved mounts and bad socket masks before the
 // caller builds any argument.
 func validateSpec(s Spec, b Binaries) error {
-	if err := validateCommand(s.Command); err != nil {
+	words := MaxCommandWords
+	if s.HostReadOnly {
+		words += StartWords
+	}
+	if err := validateCommand(s.Command, words); err != nil {
 		return err
 	}
 	if !absolutePath(b.Bwrap) {
@@ -338,9 +343,18 @@ func validateBindTarget(target string) error {
 	return nil
 }
 
-func validateCommand(command []string) error {
-	if len(command) == 0 || command[0] == "" || len(command) > 256 {
-		return errors.New("sandbox requires a command of 1..256 arguments")
+const (
+	// MaxCommandWords bounds the command of a caller.
+	MaxCommandWords = 256
+	// StartWords is how many words internal/mutantrun puts in front of the command of a case to prove that the box started it. A box with the
+	// host read-only, which only that lane has, takes them beside MaxCommandWords.
+	StartWords = 5
+)
+
+// validateCommand refuses an empty command, one of more than limit words and a NUL byte.
+func validateCommand(command []string, limit int) error {
+	if len(command) == 0 || command[0] == "" || len(command) > limit {
+		return fmt.Errorf("sandbox requires a command of 1..%d arguments", limit)
 	}
 	for i := 0; i < len(command); i++ {
 		if strings.ContainsRune(command[i], 0) {

@@ -167,6 +167,7 @@ summary: total=2 killed=2 survived=0 timeout=0 invalid=0 limit=0 box_failure=0
 | `0` | `mutantrun.ExitOK` | Every case ran inside the verified box and was `killed`. |
 | `1` | `mutantrun.ExitFailed` | At least one case `survived`, hit `timeout`, was `invalid` or `limit`, had a `box_failure`, or an unchanged control command did not exit `0`. |
 | `97` | `mutantrun.ExitNoBox` | Sandbox unavailable, start probe failed, or a control command or the first case found no box to start in. |
+| `128` + signal | none | A signal such as `SIGTERM` ended the run (`143`), so there is no result. |
 
 ## Pre-tool hook guard against unboxed private runners
 

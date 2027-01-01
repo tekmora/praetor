@@ -263,3 +263,28 @@ func TestSocketMaskCandidate(t *testing.T) {
 		}
 	}
 }
+
+// Planted: the runner replaced a list of socket masks that its caller gave, a wrong one included, without a word. Negative: the lanes with
+// their own root take no start words beside their 256.
+func TestRunner_RefusesWhatItWouldReplace(t *testing.T) {
+	spec, err := LaneProfile("mutant", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Workspace, spec.Command, spec.SocketMasks = t.TempDir(), []string{"true"}, []SocketMask{"not/absolute"}
+	runner := Runner{GOOS: "linux", Lookup: func(name string) (string, error) { return "/usr/bin/" + name, nil }}
+	if _, err := runner.Command(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "socket masks are found by the runner") {
+		t.Errorf("masks of the caller: %v", err)
+	}
+	repair, err := LaneProfile("repair", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repair.Workspace = "/tmp/repair"
+	for words, fits := range map[int]bool{MaxCommandWords: true, MaxCommandWords + 1: false} {
+		repair.Command = slices.Repeat([]string{"w"}, words)
+		if _, err := Build(repair, testBinaries(), nil); (err == nil) != fits {
+			t.Errorf("repair lane with %d words: %v", words, err)
+		}
+	}
+}

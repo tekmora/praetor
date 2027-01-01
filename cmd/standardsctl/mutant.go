@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cordanaLLM/praetor/internal/mutantrun"
+	"github.com/cordanaLLM/praetor/internal/util"
 )
 
 const mutantUsage = "usage: praetorctl mutant run --spec FILE --repo DIR [--json]"
@@ -52,19 +54,21 @@ type mutantRunFlags struct {
 // parseMutantRunFlags reads --spec, --repo and --json. A help word prints the usage; a positional argument, a missing spec and an empty
 // repository folder are refused.
 func parseMutantRunFlags(args []string, stdout, stderr io.Writer) (mutantRunFlags, error) {
-	if slices.ContainsFunc(args, isHelpToken) {
-		if _, err := fmt.Fprintln(stdout, mutantUsage); err != nil {
-			return mutantRunFlags{}, fmt.Errorf("write mutant usage: %w", err)
-		}
-		return mutantRunFlags{}, flag.ErrHelp
-	}
 	fs := flag.NewFlagSet("mutant run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {} // the usage goes to stdout below, and a wrong flag is named by its error
 	var opts mutantRunFlags
 	fs.StringVar(&opts.specPath, "spec", "", "Path to mutant specification JSON (required)")
 	fs.StringVar(&opts.repoDir, "repo", ".", "Repository root directory")
 	fs.BoolVar(&opts.asJSON, "json", false, "Emit mutant report as JSON")
 	rest, err := parseInterspersed(fs, args)
+	// The parser knows which word is the value of a flag, so a folder named help is no call for help.
+	if errors.Is(err, flag.ErrHelp) || (err == nil && slices.ContainsFunc(rest, isHelpToken)) {
+		if _, err := fmt.Fprintln(stdout, mutantUsage); err != nil {
+			return mutantRunFlags{}, fmt.Errorf("write mutant usage: %w", err)
+		}
+		return mutantRunFlags{}, flag.ErrHelp
+	}
 	if err != nil {
 		return mutantRunFlags{}, fmt.Errorf("mutant run flags: %w", err)
 	}
@@ -81,7 +85,7 @@ func parseMutantRunFlags(args []string, stdout, stderr io.Writer) (mutantRunFlag
 }
 
 // executeMutantRun loads the spec, runs it within a time budget that grows with the number of cases and writes the report. A run that
-// leaves a mutant alive or fails returns exit status 1, and a missing box status 97.
+// leaves a mutant alive or fails returns exit status 1, a missing box status 97, and a signal 128 and its number.
 func executeMutantRun(args []string, runner mutantrun.Runner, stdout, stderr io.Writer) error {
 	opts, err := parseMutantRunFlags(args, stdout, stderr)
 	if err != nil {
@@ -100,11 +104,7 @@ func executeMutantRun(args []string, runner mutantrun.Runner, stdout, stderr io.
 		if len(report.Cases) > 0 { // the results stand, a scratch folder stayed
 			err = errors.Join(err, mutantrun.WriteReport(stderr, report, false))
 		}
-		code := mutantrun.ExitFailed
-		if errors.Is(err, mutantrun.ErrNoBox) {
-			code = mutantrun.ExitNoBox
-		}
-		return reportMutantError(stdout, stderr, opts.asJSON, code, err)
+		return reportMutantError(stdout, stderr, opts.asJSON, mutantFailureCode(ctx, err), err)
 	}
 	if err := mutantrun.WriteReport(stdout, report, opts.asJSON); err != nil {
 		return err
@@ -113,6 +113,19 @@ func executeMutantRun(args []string, runner mutantrun.Runner, stdout, stderr io.
 		return exitStatusError{code: report.ExitCode}
 	}
 	return nil
+}
+
+// mutantFailureCode is the exit status of a run that ended without a report: 128 and the number of the signal that ended it, 97 without a
+// box, and else 1.
+func mutantFailureCode(ctx context.Context, err error) int {
+	var interrupted *util.SignalError
+	switch {
+	case errors.As(context.Cause(ctx), &interrupted):
+		return interrupted.ExitCode()
+	case errors.Is(err, mutantrun.ErrNoBox):
+		return mutantrun.ExitNoBox
+	}
+	return mutantrun.ExitFailed
 }
 
 type mutantErrorEnvelope struct {

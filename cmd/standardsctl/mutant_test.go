@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/mutantrun"
@@ -218,5 +219,38 @@ func assertMutantCLINoBoxAndEscape(t *testing.T) {
 	err = executeMutantRun([]string{"--spec", escapeSpec, "--repo", escapeRepo}, noBoxRunner, &stdout, &stderr)
 	if code := commandExitCode(&stderr, err); code != mutantrun.ExitFailed {
 		t.Fatalf("escape spec exit = %d, want 1", code)
+	}
+}
+
+// Planted: a folder or spec named help printed the usage and ended with 0, and no case ran. A help word in the place of an argument still
+// asks for the usage, behind other flags too.
+func TestParseMutantRunFlags_HelpAsAValue(t *testing.T) {
+	for _, args := range [][]string{{"--spec", "help", "--repo", "help"}, {"--spec=help", "--repo=help"}, {"--repo", "-h", "--spec", "help"}} {
+		opts, err := parseMutantRunFlags(args, &bytes.Buffer{}, &bytes.Buffer{})
+		if err != nil || opts.specPath != "help" || (opts.repoDir != "help" && opts.repoDir != "-h") {
+			t.Errorf("%v: %+v, %v", args, opts, err)
+		}
+	}
+	for _, args := range [][]string{{"help"}, {"--spec", "cases.json", "--help"}, {"--json", "-h"}, {"--spec", "cases.json", "help"}} {
+		var stdout, stderr bytes.Buffer
+		if _, err := parseMutantRunFlags(args, &stdout, &stderr); !errors.Is(err, flag.ErrHelp) || stdout.String() != mutantUsage+"\n" || stderr.Len() != 0 {
+			t.Errorf("%v: %v, stdout %q, stderr %q", args, err, stdout.String(), stderr.String())
+		}
+	}
+}
+
+// Planted: a run that SIGTERM ended had exit status 1, the one of a living mutant. Negative: a missing box and another failure keep theirs.
+func TestMutantFailureCode_SignalKeepsItsStatus(t *testing.T) {
+	stopped, cancel := context.WithCancelCause(t.Context())
+	cancel(&util.SignalError{Signal: syscall.SIGTERM})
+	for _, tc := range []struct {
+		ctx  context.Context
+		err  error
+		want int
+	}{{stopped, context.Canceled, 143}, {stopped, mutantrun.ErrNoBox, 143}, {t.Context(), mutantrun.ErrNoBox, 97}, {t.Context(), context.Canceled, 1}} {
+		err := reportMutantError(&bytes.Buffer{}, &bytes.Buffer{}, false, mutantFailureCode(tc.ctx, tc.err), tc.err)
+		if got := commandExitCode(&bytes.Buffer{}, interruptedError(tc.ctx, err)); got != tc.want {
+			t.Errorf("%v: exit status %d, want %d", tc.err, got, tc.want)
+		}
 	}
 }

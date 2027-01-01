@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Status classifies the outcome of one mutation case.
@@ -125,7 +128,7 @@ func formatCaseLine(c CaseResult) string {
 
 // formatReasonLine joins status, case name, file and an optional suffix, and appends the reason flattened to one line.
 func formatReasonLine(status string, c CaseResult, suffix string) string {
-	line := fmt.Sprintf("%s %s %s", status, c.Name, c.File)
+	line := fmt.Sprintf("%s %s %s", status, c.Name, printedPath(c.File))
 	if suffix != "" {
 		line += " " + suffix
 	}
@@ -133,6 +136,14 @@ func formatReasonLine(status string, c CaseResult, suffix string) string {
 		line += ": " + reason
 	}
 	return line
+}
+
+// printedPath returns path as it is, or quoted when a sign in it does not print, such as a line break. The JSON report keeps the path.
+func printedPath(path string) string {
+	if strings.ContainsFunc(path, func(r rune) bool { return r == utf8.RuneError || !unicode.IsPrint(r) }) {
+		return strconv.Quote(path)
+	}
+	return path
 }
 
 // singleLine replaces line breaks and tabs with blanks and trims the result.

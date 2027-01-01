@@ -300,7 +300,11 @@ func applyMutation(caseDir string, c Case) (string, error) {
 	if c.Old == c.New {
 		return "old and new text are identical", nil
 	}
-	nativeRel := filepath.FromSlash(c.File)
+	rel, err := cleanRelativePath(c.File, false) // the same spelling as the check of the repository reads
+	if err != nil {
+		return "", fmt.Errorf("mutant target: %w", err)
+	}
+	nativeRel := filepath.FromSlash(rel)
 	confined, err := util.ConfinePath(caseDir, nativeRel)
 	if err != nil {
 		return "", fmt.Errorf("confine mutant target %q: %w", c.File, err)

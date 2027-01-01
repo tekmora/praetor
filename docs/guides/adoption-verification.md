@@ -1740,7 +1740,8 @@ counts pipeline calls for every help spelling and position.
 
 `praetorctl agent sandbox [render [--part full|network|namespaces]] [--lane NAME] [--allow-loopback-port N] [--workspace DIR] [--read-only] -- COMMAND [ARGS...]`
 mounts the selected host directory (the current directory by default) at `/workspace`
-and runs the command there. The workspace is writable unless `--read-only` is set.
+and runs the command there. The `mutant` lane has no `/workspace`: it mounts the directory at its
+own absolute path and runs the command in it. The workspace is writable unless `--read-only` is set.
 Arguments after `--`, including `--help`, belong to the command.
 
 The Linux profile in `internal/sandbox` is shared with repair verification. It uses

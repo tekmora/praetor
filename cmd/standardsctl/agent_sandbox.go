@@ -33,7 +33,7 @@ func parseAgentSandboxOptions(args []string, render bool) (sandbox.Spec, string,
 	}
 	flags := flag.NewFlagSet("agent sandbox", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	workspace := flags.String("workspace", ".", "host directory mounted at /workspace")
+	workspace := flags.String("workspace", ".", "host directory mounted at /workspace, in the mutant lane at its own path")
 	lane := flags.String("lane", "repair", "sandbox lane: repair, mutant, agy, codex, local")
 	var ports loopbackPorts
 	flags.Var(&ports, "allow-loopback-port", "allowed host-loopback TCP port (repeatable, local lane only)")

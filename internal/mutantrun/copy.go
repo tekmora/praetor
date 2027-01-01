@@ -21,7 +21,23 @@ const (
 	maxCopyBytes     = 512 << 20
 )
 
-type copyBudget struct{ remaining int64 }
+// copyBudget is what the copy of one case may still write, and the paths it has written: one path may be named and lie below another one.
+type copyBudget struct {
+	remaining int64
+	done      map[string]bool
+}
+
+// first reports whether rel was not copied before, and notes it.
+func (b *copyBudget) first(rel string) bool {
+	if b.done[rel] {
+		return false
+	}
+	if b.done == nil {
+		b.done = make(map[string]bool)
+	}
+	b.done[rel] = true
+	return true
+}
 
 // consume takes size bytes from the remaining copy budget and refuses a size beyond what is left, which leaves the budget as it is.
 func (b *copyBudget) consume(size int) error {
@@ -84,7 +100,11 @@ func resolveRepositoryDir(repoDir string) (string, error) {
 
 // verifyCaseTargetFile refuses a mutant case whose file leaves the repository, is missing, is a symlink or is no regular file.
 func verifyCaseTargetFile(absRepo string, c Case) error {
-	confined, err := util.ConfinePath(absRepo, filepath.FromSlash(c.File))
+	rel, err := cleanRelativePath(c.File, false)
+	if err != nil {
+		return fmt.Errorf("mutant case %q file: %w", c.Name, err)
+	}
+	confined, err := util.ConfinePath(absRepo, filepath.FromSlash(rel))
 	if err != nil {
 		return fmt.Errorf("mutant case %q file %q: %w", c.Name, c.File, err)
 	}
@@ -236,8 +256,12 @@ func copyOneTree(ctx context.Context, absRepo, scratchDir, rawRel string, budget
 	return nil
 }
 
-// copyOneEntry copies one file or symlink, or creates one directory and returns its children for the walk.
+// copyOneEntry copies one file or symlink, or creates one directory and returns its children for the walk. What was copied before, with all
+// below it, is left as it is.
 func copyOneEntry(absRepo, scratchDir, rel string, budget *copyBudget) ([]treeEntry, error) {
+	if !budget.first(rel) {
+		return nil, nil
+	}
 	srcPath, err := util.ConfinePath(absRepo, filepath.FromSlash(rel))
 	if err != nil {
 		return nil, fmt.Errorf("confine source %q: %w", rel, err)
