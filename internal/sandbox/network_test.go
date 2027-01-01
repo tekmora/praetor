@@ -12,12 +12,13 @@ import (
 	"testing"
 )
 
+// TestLaneProfile proves the limits and network mode of each lane, and that unknown or differently cased names are refused.
 func TestLaneProfile(t *testing.T) {
-	want := map[string]NetworkMode{"repair": NetworkNone, "agy": NetworkEgress, "codex": NetworkEgress, "local": NetworkLoopback}
-	for _, lane := range []string{"repair", "agy", "codex", "local"} {
+	want := map[string]NetworkMode{"repair": NetworkNone, "mutant": NetworkNone, "agy": NetworkEgress, "codex": NetworkEgress, "local": NetworkLoopback}
+	for _, lane := range []string{"repair", "mutant", "agy", "codex", "local"} {
 		t.Run(lane, func(t *testing.T) { assertLaneProfile(t, lane, want[lane]) })
 	}
-	for _, lane := range []string{"", "unknown", "host", "AGY"} {
+	for _, lane := range []string{"", "unknown", "host", "AGY", "MUTANT"} {
 		if _, err := LaneProfile(lane, nil); err == nil {
 			t.Fatalf("accepted lane %q", lane)
 		}
@@ -30,17 +31,22 @@ func TestLaneProfile(t *testing.T) {
 func assertLaneProfile(t *testing.T, lane string, want NetworkMode) {
 	t.Helper()
 	spec, err := laneProfile(lane, nil, Identity{UID: 1000, GID: 1000})
-	if err != nil || spec.Limits != DefaultLimits() || spec.Network != want {
+	if err != nil || !matchesLaneDefaults(spec, lane, want) {
 		t.Fatalf("laneProfile = %+v, %v", spec, err)
 	}
 	hostSpec, err := LaneProfile(lane, nil)
-	if os.Getuid() < 0 && lane != "repair" {
+	if os.Getuid() < 0 && want != NetworkNone {
 		assertUnavailable(t, err, "POSIX user ids")
 		return
 	}
-	if err != nil || hostSpec.Limits != DefaultLimits() || hostSpec.Network != want {
+	if err != nil || !matchesLaneDefaults(hostSpec, lane, want) {
 		t.Fatalf("LaneProfile = %+v, %v", hostSpec, err)
 	}
+}
+
+// matchesLaneDefaults reports whether spec has the default limits and the wanted network, and is host read-only for the mutant lane alone.
+func matchesLaneDefaults(spec Spec, lane string, want NetworkMode) bool {
+	return spec.Limits == DefaultLimits() && spec.Network == want && spec.HostReadOnly == (lane == "mutant")
 }
 
 func TestLaneProfileIdentity(t *testing.T) {
@@ -110,6 +116,8 @@ func assertNegativeLaneIdentity(t *testing.T, uid, gid int) {
 	}
 }
 
+// TestLaneProfilePorts proves that the local lane takes up to 8 ports in 1..65535, and that bad ports and ports for another lane are
+// refused.
 func TestLaneProfilePorts(t *testing.T) {
 	for _, ports := range [][]int{nil, {1}, {65535}, {1, 2, 3, 4, 5, 6, 7, 65535}} {
 		spec, err := laneProfile("local", ports, Identity{UID: 1000, GID: 1000})
@@ -122,7 +130,7 @@ func TestLaneProfilePorts(t *testing.T) {
 			t.Fatalf("accepted ports %v", ports)
 		}
 	}
-	for _, lane := range []string{"repair", "agy", "codex"} {
+	for _, lane := range []string{"repair", "mutant", "agy", "codex"} {
 		if _, err := LaneProfile(lane, []int{4011}); err == nil {
 			t.Fatalf("accepted ports for %s", lane)
 		}
@@ -150,8 +158,10 @@ func assertArgSequence(t *testing.T, args, want []string) {
 	}
 }
 
+// TestSandboxNetworkArgv proves that repair and mutant unshare everything without pasta, and that the other lanes run behind pasta with no
+// forward unless a port is named.
 func TestSandboxNetworkArgv(t *testing.T) {
-	for _, lane := range []string{"repair", "agy", "codex", "local"} {
+	for _, lane := range []string{"repair", "mutant", "agy", "codex", "local"} {
 		t.Run(lane, func(t *testing.T) {
 			spec := networkSpec(t, lane, nil)
 			binaries := testBinaries()
@@ -160,10 +170,10 @@ func TestSandboxNetworkArgv(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if lane == "repair" {
+			if lane == "repair" || lane == "mutant" {
 				assertArgSequence(t, inv.Args, []string{"--unshare-all"})
 				if slices.Contains(inv.Args, binaries.Pasta) || slices.Contains(inv.Args, "--share-net") {
-					t.Fatal("repair gained network")
+					t.Fatalf("%s gained network", lane)
 				}
 				return
 			}

@@ -43,11 +43,18 @@ func LaneProfile(lane string, ports []int) (Spec, error) {
 	return spec, nil
 }
 
+// laneProfile builds the limits, network mode, identity and mutant environment of a lane, and refuses an unknown lane or ports that the
+// lane does not take.
 func laneProfile(lane string, ports []int, id Identity) (Spec, error) {
 	spec := Spec{Limits: DefaultLimits()}
 	switch lane {
 	case "repair":
 		spec.Network = NetworkNone
+	case "mutant":
+		spec.Network = NetworkNone
+		spec.HostReadOnly = true
+		spec.Environment = []Variable{{Name: "GOCACHE", Value: "/tmp/go-cache"}, {Name: "GOTMPDIR", Value: "/tmp"}}
+		spec.PassEnvironment = []string{"PATH", "HOME", "LANG"}
 	case "agy", "codex":
 		spec.Network = NetworkEgress
 	case "local":

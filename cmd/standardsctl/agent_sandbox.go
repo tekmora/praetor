@@ -20,6 +20,8 @@ func parseAgentSandbox(args []string) (sandbox.Spec, error) {
 	return spec, err
 }
 
+// parseAgentSandboxOptions reads the `agent sandbox` flags and the command behind -- into a spec and the part to render. It refuses an
+// unknown lane or part, stray words, ports the lane does not take and, except in a partial render, a missing command.
 func parseAgentSandboxOptions(args []string, render bool) (sandbox.Spec, string, error) {
 	separator := slices.Index(args, "--")
 	if separator < 0 {
@@ -31,8 +33,8 @@ func parseAgentSandboxOptions(args []string, render bool) (sandbox.Spec, string,
 	}
 	flags := flag.NewFlagSet("agent sandbox", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	workspace := flags.String("workspace", ".", "host directory mounted at /workspace")
-	lane := flags.String("lane", "repair", "sandbox lane: repair, agy, codex, local")
+	workspace := flags.String("workspace", ".", "host directory mounted at /workspace, in the mutant lane at its own path")
+	lane := flags.String("lane", "repair", "sandbox lane: repair, mutant, agy, codex, local")
 	var ports loopbackPorts
 	flags.Var(&ports, "allow-loopback-port", "allowed host-loopback TCP port (repeatable, local lane only)")
 	readOnly := flags.Bool("read-only", false, "mount workspace read-only")

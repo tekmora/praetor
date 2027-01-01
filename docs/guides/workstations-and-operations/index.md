@@ -20,3 +20,5 @@ Read [Workstation install and status](../workstation-update.md) first.
   `prepare` stages of `praetorctl operational sync`.
 - [Admission for heavy local steps](../admission.md): `praetorctl admit`, which holds a heavy
   step until the host has memory, swap and load headroom and runs it in its own systemd scope.
+- [Boxed mutant runner](../mutant-runner.md): `praetorctl mutant run`, which evaluates
+  exact-string mutation cases in scratch workspaces inside a read-only Linux sandbox.

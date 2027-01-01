@@ -193,7 +193,7 @@ func runNetworkProbe(t *testing.T, b Binaries, spec Spec, host string, port int,
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	var stdout bytes.Buffer
-	stderr := &tailWriter{limit: 4096}
+	stderr := &util.TailBuffer{Limit: 4096}
 	err = util.RunCommandPassthrough(ctx, "", b.Prlimit, nil, &stdout, stderr, inv.Args[start+1:]...)
 	if err != nil {
 		t.Fatalf("network probe: %v\n%s\n%s", err, stdout.String(), stderr.String())

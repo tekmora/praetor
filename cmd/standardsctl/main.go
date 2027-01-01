@@ -117,6 +117,7 @@ func printCoreCommands() {
 	fmt.Println("  decisions          Export ADR decisions or run the pinned AsDecided MCP server")
 	fmt.Println("  security govuln    Run govulncheck at symbol level and judge its findings against the OpenVEX document")
 	fmt.Println("  go                 Run module vet or local tests with loopback namespace isolation")
+	fmt.Println("  mutant             Run exact-string mutation cases in a read-only Linux sandbox")
 	fmt.Println("  seo audit          Audit a built docs site: page-head JSON-LD, sitemaps, robots.txt")
 	fmt.Println("  sentinel           Inspect workstation RAM/disk health and model headroom")
 	fmt.Println("  skills             Fetch, verify, and manage pinned upstream skills (pin-sync, pin-verify)")
@@ -207,6 +208,8 @@ func needsSignalRootContext(command string, args []string) bool {
 		return len(args) > 0 && args[0] == "serve"
 	case "gate":
 		return len(args) > 0 && args[0] == "run"
+	case "mutant":
+		return len(args) > 0 && args[0] == "run"
 	case "agent":
 		return agentNeedsSignalRootContext(args)
 	default:
@@ -280,6 +283,7 @@ func coreCommandTable() map[string]commandFunc {
 		"sync":                     runSync,
 		"security":                 runSecurity,
 		"go":                       runGo,
+		"mutant":                   runMutant,
 		"seo":                      runSEO,
 		"sentinel":                 runSentinel,
 		"skills":                   runSkills,

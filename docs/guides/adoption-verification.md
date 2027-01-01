@@ -1744,18 +1744,23 @@ counts pipeline calls for every help spelling and position.
 
 `praetorctl agent sandbox [render [--part full|network|namespaces]] [--lane NAME] [--allow-loopback-port N] [--workspace DIR] [--read-only] -- COMMAND [ARGS...]`
 mounts the selected host directory (the current directory by default) at `/workspace`
-and runs the command there. The workspace is writable unless `--read-only` is set.
+and runs the command there. The `mutant` lane has no `/workspace`: it mounts the directory at its
+own absolute path and runs the command in it. The workspace is writable unless `--read-only` is set.
 Arguments after `--`, including `--help`, belong to the command.
 
 The Linux profile in `internal/sandbox` is shared with repair verification. It uses
-bubblewrap namespaces, a read-only `/usr`, a private `/proc` and `/dev`, and a
-1 GiB temporary `/tmp`. The command starts with a clean environment; the CLI
-passes no host variables. `sandbox.LaneProfile` selects the same resource defaults
-and network policy for every caller:
+bubblewrap namespaces, a read-only `/usr` or host root as selected by the lane, a private
+`/proc` and `/dev`, and a 1 GiB temporary filesystem. Every lane uses the declared defaults:
+4 GiB memory and address-space limits, 256 MiB file limit, 128 tasks, 200% CPU quota,
+120 CPU seconds and 256 open files. `praetorctl mutant run` raises the CPU seconds to twice the timeout of
+a case where that is more. The command starts with a clean environment; each lane
+explicitly declares the variables it passes. `sandbox.LaneProfile` selects the lane-specific
+resource, filesystem and network policy:
 
 | Lane | Network policy |
 | --- | --- |
 | `repair` (default) | No network, including host loopback; bubblewrap uses `--unshare-all`. |
+| `mutant` | No network; the host root is read-only, the case workspace is the only persistent writable bind, `/tmp`, `/var/tmp` and `/run` are fresh 1 GiB tmpfs mounts, and only `PATH`, `HOME`, `LANG`, `GOCACHE=/tmp/go-cache` and `GOTMPDIR=/tmp` are passed. Pre-existing host Unix sockets outside those tmpfs mounts and the workspace are masked with `/dev/null`. |
 | `agy`, `codex` | Internet egress through pasta, with no inbound or outbound port forwards and no host-loopback or gateway mapping. |
 | `local` | Only caller-listed host-loopback TCP ports, with no external route. Repeat `--allow-loopback-port N` for up to eight ports in 1..65535. An empty list allows none. |
 

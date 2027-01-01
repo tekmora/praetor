@@ -50,19 +50,28 @@ type Runner struct {
 	startLimits [2]time.Duration
 }
 
+const maxSandboxTimeout = 10 * time.Minute
+
 // Command validates the workspace and runtime before returning a contained argv.
 // It never returns an invocation of the requested command directly.
 func (r Runner) Command(ctx context.Context, spec Spec) (Invocation, error) {
 	if ctx == nil {
 		return Invocation{}, errors.New("sandbox command requires a context")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, maxSandboxTimeout)
 	defer cancel()
 	binaries, err := r.resolve(spec.Network)
 	if err != nil {
 		return Invocation{}, err
 	}
+	if len(spec.SocketMasks) > 0 {
+		return Invocation{}, errors.New("sandbox socket masks are found by the runner and cannot be given")
+	}
 	spec = r.completeSpec(spec)
+	spec.SocketMasks, err = discoverSocketMasks(spec)
+	if err != nil {
+		return Invocation{}, err
+	}
 	spec.DNS, err = r.prepareDNS(ctx, spec.Network)
 	if err != nil {
 		return Invocation{}, err
@@ -106,32 +115,6 @@ func (r Runner) verifyRuntime(ctx context.Context, binaries Binaries) error {
 
 const maxExecutionStderrBytes = 4096
 
-type tailWriter struct {
-	limit int
-	buf   []byte
-}
-
-func (w *tailWriter) Write(p []byte) (int, error) {
-	if w.limit <= 0 {
-		return len(p), nil
-	}
-	if len(p) >= w.limit {
-		w.buf = append(w.buf[:0], p[len(p)-w.limit:]...)
-		return len(p), nil
-	}
-	overflow := len(w.buf) + len(p) - w.limit
-	if overflow > 0 {
-		copy(w.buf, w.buf[overflow:])
-		w.buf = w.buf[:len(w.buf)-overflow]
-	}
-	w.buf = append(w.buf, p...)
-	return len(p), nil
-}
-
-func (w *tailWriter) String() string {
-	return string(w.buf)
-}
-
 func executionError(err error, stderr string) error {
 	diagnostic := strings.TrimSpace(stderr)
 	if diagnostic != "" {
@@ -146,7 +129,7 @@ func (r Runner) Run(ctx context.Context, spec Spec, stdin io.Reader, stdout, std
 	if ctx == nil {
 		return errors.New("sandbox run requires a context")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, maxSandboxTimeout)
 	defer cancel()
 	invocation, err := r.Command(ctx, spec)
 	if err != nil {
@@ -156,7 +139,7 @@ func (r Runner) Run(ctx context.Context, spec Spec, stdin io.Reader, stdout, std
 	if err != nil {
 		return fmt.Errorf("sandbox manager environment: %w", err)
 	}
-	tail := &tailWriter{limit: maxExecutionStderrBytes}
+	tail := &util.TailBuffer{Limit: maxExecutionStderrBytes}
 	combinedStderr := io.Writer(tail)
 	if stderr != nil {
 		combinedStderr = io.MultiWriter(stderr, tail)
