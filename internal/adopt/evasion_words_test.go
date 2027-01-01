@@ -97,7 +97,7 @@ print(" ".join(k for k in older if k not in newer or newer[k] != older[k]))
 `
 
 // A script takes the part of its own number, whatever release wrote it. So two parts of one number say the same: no name of the older one is
-// gone or has another value. Every text a release wrote stands in the fixtures, apart from the current one.
+// gone or has another value. Every text a release wrote stands in the fixtures, apart from the current one. One of another number is only recorded.
 func TestInterceptorPartNumber(t *testing.T) {
 	python, number := testsupport.PythonInterpreter(t), evasionWordsNumber(evasionShellWords)
 	if !strings.Contains(evasionWordsLoader, "WORDS_LOADED = PART == "+strings.TrimPrefix(number, "PART = ")) {
@@ -110,12 +110,15 @@ func TestInterceptorPartNumber(t *testing.T) {
 	current := filepath.Join(t.TempDir(), "shell_words.py")
 	mustWrite(t, current, evasionShellWords)
 	for _, path := range older {
-		if text := mustRead(t, path); !isPriorRendering([]byte(text), priorEvasionWordsDigests) || evasionWordsNumber(text) != number {
-			t.Errorf("%s: not recorded, or of another number than %q", path, number)
+		text := mustRead(t, path)
+		if !isPriorRendering([]byte(text), priorEvasionWordsDigests) {
+			t.Errorf("%s: not recorded", path)
+		}
+		if evasionWordsNumber(text) != number {
 			continue
 		}
 		older := filepath.Join(t.TempDir(), "shell_words.py")
-		mustWrite(t, older, mustRead(t, path))
+		mustWrite(t, older, text)
 		out, err := util.RunCommand(t.Context(), ".", python, "-I", "-B", "-c", samePartValues, older, current)
 		if err != nil || strings.TrimSpace(out) != "" {
 			t.Errorf("%s: a new number is due, other values for %s, %v", path, strings.TrimSpace(out), err)

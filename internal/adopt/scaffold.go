@@ -134,6 +134,8 @@ type scaffold struct {
 	// launcher, whose other bits stay as the repository has them, also behind a linked folder of the repository. A script with a #!
 	// line and without that bit is a finding of linters (EXE001).
 	executeAsRead bool
+	// formerMode is the mode an executeAsRead script had before its text was replaced, 0 when it was not.
+	formerMode os.FileMode
 	// auditLocked marks a file whose bytes praetorctl audit compares with the scaffold: the
 	// managed asset families (managed_family.go) and the branch ruleset while the policy
 	// requires one (RulesetRequired). Audit fails until such a file holds the scaffold, so
@@ -229,6 +231,9 @@ func (s *adoptSession) scaffoldFile(ctx context.Context, sc scaffold) (scaffoldS
 		}
 	}
 	s.planDryRunWrite(sc.rel, sc.content)
+	if sc.executeAsRead {
+		sc.created += " (executable)"
+	}
 	s.report.recordCreated(sc.rel, sc.created)
 	return scaffoldWritten, nil
 }
@@ -263,13 +268,15 @@ func (s *adoptSession) refreshPriorScaffold(ctx context.Context, full string, sc
 // (reconcileManagedFamilyFile) use.
 func (s *adoptSession) replacePriorText(ctx context.Context, full string, actual []byte, crlf bool, sc scaffold, detail string) error {
 	content := []byte(util.RestoreLineEndings(string(sc.content), crlf))
-	if sc.executeAsRead && !ownerMayRun(full) {
-		detail += ", and made it executable"
-	}
+	gains := sc.executeAsRead && !s.mayRun(full, content)
 	if !s.opts.DryRun {
 		if err := s.publishPriorRefresh(ctx, full, actual, content, sc); err != nil {
 			return fmt.Errorf("refresh %s: %w", sc.rel, err)
 		}
+		gains = gains && s.mayRun(full, content) // a change of the mode that was refused is a warning
+	}
+	if gains {
+		detail += ", and made it executable"
 	}
 	s.planDryRunWrite(sc.rel, content)
 	s.report.recordReconciled(sc.rel, detail)
@@ -299,17 +306,21 @@ func (s *adoptSession) publishPriorRefresh(ctx context.Context, full string, act
 		_, err := s.restoreScaffoldMode(ctx, sc, content)
 		return err
 	}
+	if info, err := os.Stat(full); err == nil && sc.executeAsRead {
+		sc.formerMode = info.Mode().Perm() // the writer below takes every execute bit of the engine launcher
+	}
 	if err := contextopt.ReplaceSnapshot(ctx, full, content, options); err != nil {
 		return err
 	}
-	_, err := s.restoreScaffoldMode(ctx, sc, content) // the engine launcher; no other text file here has a mode to restore
+	_, err := s.restoreScaffoldMode(ctx, sc, content)
 	return err
 }
 
-// ownerMayRun reports whether the file at path has the execute bit of its owner. A file it cannot read counts as one that has.
-func ownerMayRun(path string) bool {
+// mayRun reports whether the script at path, which holds text, can be run as hookRunnable judges it: by the execute bit of its owner, and on
+// Windows, which has none, by its #! line. A file it cannot look at counts as one that can.
+func (s *adoptSession) mayRun(path string, text []byte) bool {
 	info, err := os.Stat(path)
-	return err != nil || info.Mode().Perm()&0o100 != 0
+	return err != nil || hookRunnable(info, text, cmp.Or(s.goos, runtime.GOOS)) == nil
 }
 
 // publishInterceptorRefresh replaces the interceptor with the reach the earlier write in place had: a symlink that stays inside
@@ -459,104 +470,101 @@ func (s *adoptSession) verifyScaffoldMode(ctx context.Context, sc scaffold, actu
 func (s *adoptSession) restoreScaffoldMode(ctx context.Context, sc scaffold, actual []byte) (os.FileMode, error) {
 	root, rel := s.repoPath, sc.rel
 	if sc.executeAsRead {
-		var err error
-		if root, sc, err = s.executeAsRead(sc); err != nil {
+		full, err := repoFile(s.repoPath, rel)
+		if err != nil {
+			return 0, err
+		}
+		if root, sc.rel, err = resolvedBelow(s.repoPath, full); err != nil {
 			return 0, err
 		}
 	} else if !sc.verifiedExecutable {
 		return 0, nil
 	}
-	changed, err := s.repairScaffoldMode(ctx, root, sc, actual)
+	mode, err := s.repairScaffoldMode(ctx, root, sc, actual)
 	if err != nil && sc.executeAsRead && ctx.Err() == nil {
 		s.report.addWarning("%s: starts with #! and could not be made executable: %v", rel, err)
 		return 0, nil
 	}
-	if err != nil || !changed {
-		return 0, err
-	}
-	return sc.perm, nil
+	return mode, err
 }
 
-// executeAsRead returns sc with the place behind links above the file and with the mode it gets: its own one when the owner may
-// run it, as with a link, and else with an execute bit for each read bit.
-func (s *adoptSession) executeAsRead(sc scaffold) (string, scaffold, error) {
-	full, err := repoFile(s.repoPath, sc.rel)
-	if err != nil {
-		return "", sc, err
+// scriptMode returns the mode the script of sc gets that has now. An executeAsRead script keeps its own one when the owner may run it, as a
+// link does, and else gets an execute bit for each read bit. After a refresh its own one is that of the file the refresh replaced, up to
+// 0755, unless somebody changed the mode since.
+func (sc scaffold) scriptMode(now os.FileMode) os.FileMode {
+	if !sc.executeAsRead {
+		return sc.perm
 	}
-	root, rel, err := resolvedBelow(s.repoPath, full)
-	if err != nil {
-		return "", sc, err
+	if sc.formerMode != 0 && now == sc.formerMode&snapshotModeBits {
+		now = sc.formerMode & execPerm
 	}
-	info, err := os.Lstat(filepath.Join(root, rel))
-	if err != nil {
-		return "", sc, err
+	if now&0o100 == 0 {
+		now |= now & 0o444 >> 2
 	}
-	sc.rel, sc.perm = filepath.ToSlash(rel), info.Mode().Perm()
-	if sc.perm&0o100 == 0 {
-		sc.perm |= sc.perm & 0o444 >> 2
-	}
-	return root, sc, nil
+	return now
 }
 
-// repairScaffoldMode pins the script's parent below root and serializes repairs with snapshot writers.
-func (s *adoptSession) repairScaffoldMode(ctx context.Context, root string, sc scaffold, actual []byte) (changed bool, err error) {
+// repairScaffoldMode pins the script's parent below root and serializes repairs with snapshot writers. It returns the mode it set, or would
+// set in a dry run, and 0 when nothing was to change.
+func (s *adoptSession) repairScaffoldMode(ctx context.Context, root string, sc scaffold, actual []byte) (mode os.FileMode, err error) {
 	ctx, cancel := context.WithTimeout(ctx, contextopt.MaxDuration)
 	defer cancel()
 	rel := filepath.FromSlash(sc.rel)
 	dir, err := contextopt.OpenDirectoryIn(ctx, root, filepath.Dir(rel))
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer func() { err = errors.Join(err, dir.Close()) }()
 	name := filepath.Base(rel)
 	before, err := dir.Lstat(name)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	if before.Mode().Perm() == sc.perm {
-		return false, nil // executeAsRead leaves a link to the script its own mode, so it ends here
+	if mode = sc.scriptMode(before.Mode().Perm()); before.Mode().Perm() == mode {
+		return 0, nil // a link to the script has every bit, so it ends here
 	}
 	if !before.Mode().IsRegular() {
-		return false, errors.New("an executable scaffold must be a regular file")
+		return 0, errors.New("an executable scaffold must be a regular file")
 	}
 	if s.opts.DryRun {
-		return true, nil
+		return mode, nil
 	}
 	unlock, err := contextopt.LockDirectory(ctx, dir)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
 	// A FIFO swapped in after Lstat must not block the open.
 	file, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
-	return true, chmodVerifiedScript(ctx, file, before, actual, sc.perm)
+	return chmodVerifiedScript(ctx, file, before, actual, sc.scriptMode)
 }
 
-// chmodVerifiedScript compares the exact checkout bytes and changes only the descriptor it read.
-func chmodVerifiedScript(ctx context.Context, file *os.File, before os.FileInfo, actual []byte, mode os.FileMode) error {
-	opened, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(before, opened) {
-		return errors.New("checkpoint script changed while opening")
-	}
+// chmodVerifiedScript compares the exact checkout bytes and changes only the descriptor it read, to what wanted makes of the mode the file has
+// by then: somebody may have changed it since before. It returns that mode.
+func chmodVerifiedScript(ctx context.Context, file *os.File, before os.FileInfo, actual []byte, wanted func(now os.FileMode) os.FileMode) (os.FileMode, error) {
 	data, err := io.ReadAll(io.LimitReader(file, int64(len(actual))+1))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !bytes.Equal(data, actual) {
-		return errors.New("checkpoint script changed before mode repair")
+		return 0, errors.New("checkpoint script changed before mode repair")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
-	return file.Chmod(mode)
+	opened, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !os.SameFile(before, opened) {
+		return 0, errors.New("checkpoint script changed while opening")
+	}
+	mode := wanted(opened.Mode().Perm())
+	return mode, file.Chmod(mode)
 }
 
 // replaceScaffold overwrites the drifted file at full, which held actual, with sc.content under

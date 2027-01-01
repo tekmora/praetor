@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -107,15 +108,80 @@ func TestScriptMode_Boundary_EarlierLauncher(t *testing.T) {
 	digest := fixtureDigest(t, "planted earlier launcher", []byte(earlier))
 	priorEngineLauncherDigests[digest] = "planted"
 	t.Cleanup(func() { delete(priorEngineLauncherDigests, digest) })
-	for mode, want := range map[os.FileMode]os.FileMode{0o644: 0o755, 0o444: 0o555, 0o600: 0o700, 0o640: 0o750} {
+	// Planted: 0744 and 0754 ended at 0755, since the writer takes every execute bit and the mode was read behind it.
+	for mode, want := range map[os.FileMode]os.FileMode{0o644: 0o755, 0o444: 0o555, 0o600: 0o700, 0o640: 0o750, 0o744: 0o744, 0o754: 0o754, 0o775: 0o755} {
 		s := plantScript(t, engineLauncherFile, earlier, mode)
 		err := reconcileEngineLauncher(t.Context(), s)
 		text := mustRead(t, filepath.Join(s.repoPath, filepath.FromSlash(engineLauncherFile)))
 		if got := scriptMode(t, s.repoPath, engineLauncherFile); err != nil || got != want || text != engineLauncherScript {
 			t.Errorf("%04o became %04o, want %04o, refreshed %t: %v", mode, got, want, text == engineLauncherScript, err)
 		}
-		if said := fmt.Sprintf("%+v", s.report.ActionDetails); !strings.Contains(said, "and made it executable") {
-			t.Errorf("%04o: the report does not name the mode: %s", mode, said)
+		if said := fmt.Sprintf("%+v", s.report.ActionDetails); strings.Contains(said, "and made it executable") != (mode&0o100 == 0) {
+			t.Errorf("%04o: what the report says of the mode: %s", mode, said)
+		}
+	}
+}
+
+// The mode is made from the one the script has under the lock. Planted: a right that somebody took away behind the first lookup came back.
+func TestScriptMode_MadeFromThePresentOne(t *testing.T) {
+	current, refreshed := scaffold{executeAsRead: true}, scaffold{executeAsRead: true, formerMode: 0o744}
+	for name, tc := range map[string]struct {
+		sc        scaffold
+		now, want os.FileMode
+	}{
+		"current text":                      {current, 0o644, 0o755},
+		"current text, rights taken away":   {current, 0o600, 0o700},
+		"owner may run it":                  {current, 0o744, 0o744},
+		"refreshed":                         {refreshed, 0o644, 0o744},
+		"refreshed, rights taken away":      {refreshed, 0o600, 0o700},
+		"another script has the mode of sc": {scaffold{perm: execPerm}, 0o600, execPerm},
+	} {
+		if got := tc.sc.scriptMode(tc.now); got != tc.want {
+			t.Errorf("%s: %04o, want %04o", name, got, tc.want)
+		}
+	}
+}
+
+// Planted: on Windows, which has no execute bit, a refreshed script counted as one that had just been made executable.
+func TestMayRun_Platforms(t *testing.T) {
+	for _, tc := range []struct {
+		goos, text string
+		mode       os.FileMode
+		want       bool
+	}{
+		{"windows", engineLauncherScript, 0o644, true}, {"windows", "echo\n", 0o755, false},
+		{"linux", engineLauncherScript, 0o644, false}, {"linux", engineLauncherScript, 0o744, true},
+	} {
+		if runtime.GOOS == "windows" && tc.goos != "windows" {
+			continue // a file here has no execute bit to read
+		}
+		s := plantScript(t, engineLauncherFile, tc.text, tc.mode)
+		s.goos = tc.goos
+		if got := s.mayRun(filepath.Join(s.repoPath, filepath.FromSlash(engineLauncherFile)), []byte(tc.text)); got != tc.want {
+			t.Errorf("%s, %04o, %.9q: %t", tc.goos, tc.mode, tc.text, got)
+		}
+	}
+	if s := plantScript(t, engineLauncherFile, "", filePerm); !s.mayRun(filepath.Join(s.repoPath, "absent"), nil) {
+		t.Error("an absent file counts as one that lacks the bit")
+	}
+}
+
+// Planted: the plan of a new script did not say that it is executable.
+func TestEmittedScripts_PlanNamesTheExecuteBit(t *testing.T) {
+	skipWithoutModes(t)
+	for rel, script := range scriptsWithMode(t) {
+		if rel == commitMessageScriptFile {
+			continue // its mode is exact, and its text says what installs it
+		}
+		for _, dry := range []bool{true, false} {
+			s := plantScript(t, rel, "", filePerm)
+			s.opts.DryRun = dry
+			if err := script.step(t, s); err != nil {
+				t.Fatal(err)
+			}
+			if said := fmt.Sprintf("%+v", s.report.ActionDetails); !strings.Contains(said, "(executable)") {
+				t.Errorf("%s, dry run %t: %s", rel, dry, said)
+			}
 		}
 	}
 }

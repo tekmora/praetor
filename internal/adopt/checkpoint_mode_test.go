@@ -210,8 +210,9 @@ func TestCheckpointModePinnedDescriptor(t *testing.T) {
 	if err := os.Chmod(path, filePerm); err != nil {
 		t.Fatal(err)
 	}
-	if err := chmodVerifiedScript(t.Context(), file, before, []byte(current), execPerm); err != nil {
-		t.Fatal(err)
+	wanted := func(os.FileMode) os.FileMode { return execPerm }
+	if mode, err := chmodVerifiedScript(t.Context(), file, before, []byte(current), wanted); err != nil || mode != execPerm {
+		t.Fatalf("mode %04o, %v", mode, err)
 	}
 	assertCheckpointFile(t, root, "script.moved", current, execPerm)
 	assertCheckpointFile(t, root, "script", "replacement", filePerm)
