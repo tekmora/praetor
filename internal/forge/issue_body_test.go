@@ -106,7 +106,8 @@ func TestGitHubDriver_GetIssueEditIssueBody_Boundary(t *testing.T) {
 	}
 }
 
-// GetIssue tells an issue that is gone from a number that is no issue, and neither from a read the forge refuses.
+// GetIssue tells an issue that is gone from a number that is no issue, and neither from a read the forge refuses or an answer that names no
+// issue at all.
 func TestGitHubDriver_GetIssue_NamesWhatIsMissing(t *testing.T) {
 	answers := map[string]struct {
 		status int
@@ -115,12 +116,14 @@ func TestGitHubDriver_GetIssue_NamesWhatIsMissing(t *testing.T) {
 		"5": {http.StatusForbidden, map[string]any{"message": "no"}}, "7": {http.StatusOK, map[string]any{"number": 7, "pull_request": map[string]string{"url": "u"}}},
 		"8": {http.StatusOK, map[string]any{"number": 9}}, "10": {http.StatusNotFound, map[string]any{"message": "Not Found"}},
 		"11": {http.StatusGone, map[string]any{"message": "This issue was deleted"}},
+		"12": {http.StatusOK, map[string]any{}}, "13": {http.StatusOK, nil}, "14": {http.StatusOK, map[string]any{"number": -14}},
 	}
 	gh, _ := newFakeForge(t, func(w http.ResponseWriter, r *http.Request, _ int) {
 		answer := answers[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]
 		writeJSON(t, w, answer.status, answer.body)
 	})
-	for number, want := range map[int][2]bool{5: {false, false}, 7: {false, true}, 8: {false, true}, 10: {true, false}, 11: {true, false}} {
+	for number, want := range map[int][2]bool{5: {false, false}, 7: {false, true}, 8: {false, true}, 10: {true, false}, 11: {true, false},
+		12: {false, false}, 13: {false, false}, 14: {false, false}} {
 		_, err := gh.GetIssue(t.Context(), number)
 		if got := [2]bool{errors.Is(err, ErrIssueGone), errors.Is(err, ErrNotAnIssue)}; err == nil || got != want {
 			t.Errorf("GetIssue(%d): %v is gone and no issue %v, want %v", number, err, got, want)

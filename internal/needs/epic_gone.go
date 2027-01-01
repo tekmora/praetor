@@ -200,14 +200,15 @@ func (p taskPlace) owns(ref forge.IssueRef) bool {
 	return name == "" || strings.EqualFold(name, p.repo) || (ref.Owner == "" && strings.EqualFold(name, path.Base(p.repo)))
 }
 
-// dependenciesOf returns the issues of the epic's repository that a line names behind Depends-On, a list with commas included.
+// dependenciesOf returns the issues of the epic's repository that a line names behind Depends-On, a list with commas included. It reads the
+// whole list: goneIssues refuses a long one, and it can only count what it is given.
 func (p taskPlace) dependenciesOf(line string) (numbers []int) {
 	line = p.shortened(line)
 	at := dependencyTag.FindStringIndex(line)
 	if at == nil {
 		return nil
 	}
-	for _, part := range strings.SplitN(line[at[1]:], ",", forge.MaxDependenciesLimit) {
+	for _, part := range strings.Split(line[at[1]:], ",") {
 		for _, ref := range forge.ParseIssueDependencies("Depends-On:" + part) {
 			if p.owns(ref) {
 				numbers = append(numbers, ref.Number)

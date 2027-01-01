@@ -327,6 +327,30 @@ func TestGoneIssues_Bounds(t *testing.T) {
 	}
 }
 
+// Planted: a list of dependencies was cut at a hundred, so the ones behind were neither looked up nor refused. Boundary: a list of a hundred is
+// looked up, and one that names an issue twice counts it once.
+func TestGoneIssues_LongDependencyList(t *testing.T) {
+	f := &fakeForge{}
+	batch, err := forge.PrepareIssueBatch(t.Context(), f, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := make([]string, 0, maxGoneLookups+2)
+	for number := range maxGoneLookups {
+		list = append(list, fmt.Sprintf("#%d", 5001+number))
+	}
+	list = append(list, "#5001")
+	line := "Depends-On: " + strings.Join(list, ", ") + "\n"
+	if gone, err := goneIssues(t.Context(), f, batch, ownPlace.named(line)); err != nil || len(gone) != maxGoneLookups {
+		t.Errorf("%d gone, %v", len(gone), err)
+	}
+	line = "Depends-On: " + strings.Join(append(list, "#6000"), ", ") + "\n"
+	numbers := ownPlace.named(line)
+	if _, err := goneIssues(t.Context(), f, batch, numbers); !errors.Is(err, errStaleReference) || !slices.Contains(numbers, 6000) {
+		t.Errorf("one more behind the hundredth: %d numbers, %v", len(numbers), err)
+	}
+}
+
 // The task items the program reads as children are the ones it names, in each form forge.ParseTaskItems takes. Negative: another repository, a
 // number later in the text, no number, and a line in a comment.
 func TestTaskPlace_ChildNumbersAreTheTaskItems(t *testing.T) {

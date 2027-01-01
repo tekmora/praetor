@@ -974,6 +974,9 @@ func (g *GitHubDriver) GetIssue(ctx context.Context, number int) (IssueSpec, err
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return IssueSpec{}, fmt.Errorf("failed parsing issue #%d (raw: %q): %w", number, util.BodyPreview(body), err)
 	}
+	if raw.Number <= 0 {
+		return IssueSpec{}, fmt.Errorf("reading issue #%d: the answer names no issue: %s", number, util.BodyPreview(body))
+	}
 	if raw.Number != number || raw.PullRequest != nil {
 		return IssueSpec{}, fmt.Errorf("issue #%d reads back as #%d (pull request: %t): %w", number, raw.Number, raw.PullRequest != nil, ErrNotAnIssue)
 	}
