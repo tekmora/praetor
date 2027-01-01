@@ -201,7 +201,7 @@ func TestGeneratePreMigrationEpic_Boundary_NoActiveMilestone(t *testing.T) {
 func TestWithChildTaskLines_Boundary_QuotedSlotLine(t *testing.T) {
 	const quoted = "```\n- [ ] **Task 1**: quoted\n```\n"
 	links := []epicChildLink{{slot: 1, number: 101}, {slot: 2, number: 102}}
-	got, changed, err := withChildTaskLines(quoted+"- [x] **Task 1**: Real\n- [ ] **Task 2**: Two\n", links)
+	got, changed, err := withChildTaskLines(quoted+"- [x] **Task 1**: Real\n- [ ] **Task 2**: Two\n", links, nil)
 	if want := quoted + "- [x] #101\n- [ ] #102\n"; err != nil || !changed || got != want {
 		t.Errorf("%q, %v, %v; want %q", got, changed, err, want)
 	}
@@ -214,7 +214,7 @@ func TestWithChildTaskLines_Boundary_BoundCountsNewLines(t *testing.T) {
 		body.WriteString("- [ ] #" + itoa(1000+number) + "\n")
 	}
 	body.WriteString("- [ ] **Task 1**: One more\n")
-	if _, _, err := withChildTaskLines(body.String(), []epicChildLink{{slot: 1, number: 101}}); err == nil {
+	if _, _, err := withChildTaskLines(body.String(), []epicChildLink{{slot: 1, number: 101}}, nil); err == nil {
 		t.Error("a body with more children than any later publish can read was accepted")
 	}
 }

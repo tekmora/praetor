@@ -91,11 +91,7 @@ func readIssueMarkers(body string) (identity string, hidden []string) {
 	for block := issueBody.Parse(text.NewReader(source)).FirstChild(); block != nil; block = block.NextSibling() {
 		switch block := block.(type) {
 		case *ast.HTMLBlock:
-			lines := block.Lines()
-			if block.HasClosure() {
-				lines.Append(block.ClosureLine)
-			}
-			for _, found := range markersOf(lines, source) {
+			for _, found := range markersOf(htmlLines(block), source) {
 				identity = found
 			}
 		case *ast.FencedCodeBlock:
@@ -105,6 +101,78 @@ func readIssueMarkers(body string) (identity string, hidden []string) {
 		}
 	}
 	return identity, hidden
+}
+
+// htmlLines returns the lines of an HTML block with the closing one, which the parser keeps apart.
+func htmlLines(block *ast.HTMLBlock) *text.Segments {
+	lines := block.Lines()
+	if block.HasClosure() {
+		lines.Append(block.ClosureLine)
+	}
+	return lines
+}
+
+// fencedLines returns the lines of a fenced code block with the words behind the mark that opens it, which the forge does not show as text.
+func fencedLines(block *ast.FencedCodeBlock) *text.Segments {
+	lines := block.Lines()
+	if block.Info != nil {
+		lines.Append(block.Info.Segment)
+	}
+	return lines
+}
+
+// rawBlocks returns the lines of each code block and HTML block of a body, at any depth. The walk is by hand and not by recursion: open holds the
+// blocks that are still to be read.
+func rawBlocks(source []byte) (raw []*text.Segments) {
+	for open := []ast.Node{issueBody.Parse(text.NewReader(source))}; len(open) > 0; open = open[1:] {
+		for block := open[0].FirstChild(); block != nil && block.Type() != ast.TypeInline; block = block.NextSibling() {
+			switch kind := block.(type) {
+			case *ast.HTMLBlock:
+				raw = append(raw, htmlLines(kind))
+			case *ast.FencedCodeBlock:
+				raw = append(raw, fencedLines(kind))
+			case *ast.CodeBlock:
+				raw = append(raw, block.Lines())
+			default:
+				open = append(open, block)
+			}
+		}
+	}
+	return raw
+}
+
+// NestedTooDeep reports whether a line of body opens more than 100 quotes and list items. PlainLines reads none of such a body.
+func NestedTooDeep(body string) bool { return nestedTooDeep.MatchString(body) }
+
+// PlainLines returns the lines of an issue body that the forge shows as text of its own: outside code blocks and raw HTML, comments included,
+// at any depth of a list or a quote. A body that is nested too deeply to be parsed has none. Each line counts, however long the body is: a line
+// that was left out would be taken for one that names nothing.
+func PlainLines(body string) []int {
+	if NestedTooDeep(body) {
+		return nil
+	}
+	starts, plain := []int{0}, []int(nil)
+	for i := range len(body) {
+		if body[i] == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	hidden := make([]bool, len(starts))
+	for _, lines := range rawBlocks([]byte(body)) {
+		for i := range lines.Len() {
+			at, found := slices.BinarySearch(starts, lines.At(i).Start)
+			if !found {
+				at-- // the line of a block in a list or a quote starts behind its first column
+			}
+			hidden[at] = true
+		}
+	}
+	for i := range hidden {
+		if !hidden[i] {
+			plain = append(plain, i)
+		}
+	}
+	return plain
 }
 
 // markersOf returns the identities of the marker lines among lines, those that start in the first column.

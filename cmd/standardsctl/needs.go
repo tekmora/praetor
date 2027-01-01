@@ -519,16 +519,26 @@ func publishEpicToForge(ctx context.Context, f epicFlags, epic *needs.PreMigrati
 
 	fmt.Printf("[INFO] Publishing Pre-Migration Epic to %s/%s...\n", owner, repo)
 	parentRes, childResults, err := needs.PublishPreMigrationEpic(ctx, ghDriver, epic)
+	printPublishedEpic(owner+"/"+repo, parentRes, childResults, len(epic.ChildIssues), err)
 	if err != nil {
 		return fmt.Errorf("failed to publish epic to %s/%s: %w", owner, repo, err)
 	}
-
-	target := owner + "/" + repo
-	fmt.Printf("[PASS] Parent Epic: %s\n", describeEpicIssue(target, parentRes))
-	for i, c := range childResults {
-		fmt.Printf("       Task %d/%d: %s\n", i+1, len(childResults), describeEpicIssue(target, c))
-	}
 	return nil
+}
+
+// printPublishedEpic names every issue the forge has now, also beside an error: the publish may have created some of them.
+func printPublishedEpic(target string, parent *forge.IssueUpsertResult, children []*forge.IssueUpsertResult, planned int, err error) {
+	if parent == nil {
+		return
+	}
+	mark := "[PASS]"
+	if err != nil {
+		mark = "[WARN]"
+	}
+	fmt.Printf("%s Parent Epic: %s\n", mark, describeEpicIssue(target, parent))
+	for i, c := range children {
+		fmt.Printf("       Task %d/%d: %s\n", i+1, planned, describeEpicIssue(target, c))
+	}
 }
 
 // resolveForgeAuthToken resolves the forge token from the flag, the environment, or the

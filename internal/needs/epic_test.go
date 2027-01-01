@@ -1,6 +1,7 @@
 package needs
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,10 @@ type fakeForge struct {
 	editErr  error
 	// meanwhile edits the inventory in front of each GetIssue.
 	meanwhile func([]forge.IssueSpec)
+	pulls     map[int]bool  // numbers of pull requests, which GetIssue refuses
+	lookupErr error         // of GetIssue for a number it does not hold, in place of ErrIssueGone
+	unread    map[int]error // what GetIssue answers for a number
+	lookups   []int         // every number GetIssue was asked for
 	// onCreate edits the inventory behind each CreateIssue.
 	onCreate func([]forge.IssueSpec)
 }
@@ -60,15 +65,22 @@ func (f *fakeForge) EditIssueBody(_ context.Context, number int, body string) er
 
 // GetIssue returns the issue as the inventory holds it now. meanwhile, when set, edits the inventory first, as a person could.
 func (f *fakeForge) GetIssue(_ context.Context, number int) (forge.IssueSpec, error) {
+	f.lookups = append(f.lookups, number)
 	if f.meanwhile != nil {
 		f.meanwhile(f.existing)
+	}
+	if err := f.unread[number]; err != nil {
+		return forge.IssueSpec{}, err
 	}
 	for i := range f.existing {
 		if f.existing[i].ID == number {
 			return f.existing[i], nil
 		}
 	}
-	return forge.IssueSpec{}, fmt.Errorf("fake forge: issue #%d does not exist", number)
+	if f.pulls[number] {
+		return forge.IssueSpec{}, fmt.Errorf("fake forge: #%d: %w", number, forge.ErrNotAnIssue)
+	}
+	return forge.IssueSpec{}, fmt.Errorf("fake forge: #%d: %w", number, cmp.Or(f.lookupErr, forge.ErrIssueGone))
 }
 
 func (f *fakeForge) Name() string                       { return "fake" }
