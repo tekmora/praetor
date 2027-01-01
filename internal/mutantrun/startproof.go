@@ -13,9 +13,14 @@ import (
 const (
 	maxOutputBytes = 64 << 10
 	boxStartName   = "praetor-mutant-start"
-	// boxStartScript is the first thing that runs in the box. It writes the token to standard error and then becomes the command, so the
-	// token stands in front of all the command prints. It is no file, so the case folder holds nothing but the copy.
-	boxStartScript = `printf '%s\n' "$1" >&2 && shift && exec "$@"`
+	// boxStartScript is the first thing that runs in the box. It writes the token to standard error and then starts the command, so the
+	// token stands in front of all the command prints. It is no file, so the case folder holds nothing but the copy. The command gets a
+	// session of its own: the box starts it in the process group of its init, 1, which a test that signals its own group must not name. It
+	// is a child of the shell and leads no process group, so that no setsid has to fork for it and the shell sees its exit code: the one of
+	// BusyBox knows no --wait. The exit behind it keeps the shell from becoming the command, which could lead a group. It does not run in the
+	// background, where a shell has it ignore SIGINT and SIGQUIT. A box without setsid writes no token, so it is a box that did not start and
+	// no killed case.
+	boxStartScript = `setsid true && printf '%s\n' "$1" >&2 && shift && { setsid -- "$@"; exit "$?"; }`
 )
 
 type boxStartError struct {
@@ -46,7 +51,7 @@ func newStartProof() (startProof, error) {
 	return startProof{token: boxStartName + "-" + hex.EncodeToString(raw)}, nil
 }
 
-// command wraps command in a shell that writes the token on standard error and then replaces itself with the command.
+// command wraps command in a shell that writes the token on standard error, starts the command and ends with its exit code.
 func (p startProof) command(command []string) []string {
 	return append([]string{"/bin/sh", "-c", boxStartScript, boxStartName, p.token}, command...)
 }

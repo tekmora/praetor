@@ -5,6 +5,7 @@
 package sandbox
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -286,5 +287,36 @@ func TestRunner_RefusesWhatItWouldReplace(t *testing.T) {
 		if _, err := Build(repair, testBinaries(), nil); (err == nil) != fits {
 			t.Errorf("repair lane with %d words: %v", words, err)
 		}
+	}
+}
+
+// Devices: a named node is bound behind the private /dev of the box (positive), a name that is no clean path below it, repeats or covers a
+// node of the box is refused (negative), and so is one more than the bound or a device of another lane (boundary).
+func TestMutantLaneDevices(t *testing.T) {
+	spec := Spec{HostReadOnly: true, Workspace: "/work/case", Command: []string{"true"}, Devices: []string{"/dev/kvm", "/dev/dri/renderD128"}}
+	invocation, err := Build(spec, testBinaries(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Join(invocation.Args, " ")
+	if !strings.Contains(line, "--dev /dev ") || strings.Index(line, "--dev-bind /dev/kvm /dev/kvm --dev-bind /dev/dri/renderD128 /dev/dri/renderD128") < strings.Index(line, "--dev /dev ") {
+		t.Errorf("arguments: %s", line)
+	}
+	full := make([]string, MaxDevices+1)
+	for i := range full {
+		full[i] = fmt.Sprintf("/dev/node%d", i)
+	}
+	if err := ValidateDevices(full[:MaxDevices]); err != nil {
+		t.Errorf("%d devices: %v", MaxDevices, err)
+	}
+	for _, devices := range [][]string{{"/dev"}, {"/dev/"}, {"/dev/../etc/shadow"}, {"/dev/dri/"}, {"dev/kvm"}, {"/etc/passwd"}, {""}, {"/dev/null"}, {"/dev/pts/3"},
+		{"/dev/shm/x"}, {"/dev/kvm\x00"}, {"/dev/kvm", "/dev/kvm"}, full} {
+		if err := ValidateDevices(devices); err == nil {
+			t.Errorf("%q passes", devices)
+		}
+	}
+	spec.HostReadOnly = false
+	if _, err := Build(spec, testBinaries(), nil); err == nil || !strings.Contains(err.Error(), "host-read-only") {
+		t.Errorf("device of another lane: %v", err)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/cordanaLLM/praetor/internal/sandbox"
 )
 
 // Status classifies the outcome of one mutation case.
@@ -53,9 +55,10 @@ type Summary struct {
 	BoxFailure int `json:"box_failure"`
 }
 
-// Report is the complete result of a boxed mutation run.
+// Report is the complete result of a boxed mutation run. Devices are the nodes of the host that every command had.
 type Report struct {
 	ExitCode int          `json:"exit_code"`
+	Devices  []string     `json:"devices,omitempty"`
 	Summary  Summary      `json:"summary"`
 	Cases    []CaseResult `json:"cases"`
 }
@@ -93,6 +96,11 @@ func WriteReport(w io.Writer, report Report, asJSON bool) error {
 			return fmt.Errorf("encode mutant report JSON: %w", err)
 		}
 		return nil
+	}
+	for i := 0; i < len(report.Devices) && i < sandbox.MaxDevices; i++ {
+		if _, err := fmt.Fprintln(w, "device", printedPath(report.Devices[i])); err != nil {
+			return fmt.Errorf("write mutant device line: %w", err)
+		}
 	}
 	for i := 0; i < len(report.Cases) && i < MaxCases; i++ {
 		if _, err := fmt.Fprintln(w, formatCaseLine(report.Cases[i])); err != nil {

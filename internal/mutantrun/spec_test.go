@@ -6,14 +6,19 @@ package mutantrun
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/cordanaLLM/praetor/internal/sandbox"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
@@ -314,5 +319,94 @@ func assertReportJSONAndWriterErrors(t *testing.T, rep Report) {
 		if err := WriteReport(failingReportWriter{}, rep, asJSON); err == nil {
 			t.Fatalf("WriteReport(asJSON=%v) ignored writer failure", asJSON)
 		}
+	}
+}
+
+// A device of the specification is a character node that exists: a missing node, a folder, a link and a file are refused before anything
+// runs, and so is a block device, through which a mutated command could write to a disk.
+func TestCheckDevices(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the box needs Linux, and device nodes have other names here")
+	}
+	dir := t.TempDir()
+	file, link := filepath.Join(dir, "file"), filepath.Join(dir, "link")
+	if err := errors.Join(os.WriteFile(file, nil, 0o600), os.Symlink("/dev/null", link)); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDevices([]string{"/dev/null", "/dev/zero"}); err != nil {
+		t.Errorf("character nodes: %v", err)
+	}
+	for _, device := range append(blockDevices(t), filepath.Join(dir, "absent"), dir, file, link) {
+		if err := checkDevices([]string{"/dev/null", device}); err == nil || !strings.Contains(err.Error(), "devices[1]") {
+			t.Errorf("%s: %v", device, err)
+		}
+	}
+}
+
+// blockDevices returns one disk of this host, or none where it shows none.
+func blockDevices(t *testing.T) []string {
+	t.Helper()
+	blocks, err := filepath.Glob("/sys/class/block/*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, block := range blocks {
+		if device := filepath.Join("/dev", filepath.Base(block)); fileThere(device) {
+			return []string{device}
+		}
+	}
+	t.Log("this host shows no block device, so none is tried")
+	return nil
+}
+
+// fileThere reports whether path names anything.
+func fileThere(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// A node that the box has of its own is refused with the file, before the host is looked at.
+func TestDecodeSpec_Negative_OwnDevice(t *testing.T) {
+	if _, err := DecodeSpec([]byte(`{"copy":["."],"devices":["/dev/null"],"timeout_seconds":5,"cases":[{"name":"a","file":"x","old":"a","new":"b","command":["true"]}]}`)); err == nil || !strings.Contains(err.Error(), "mutant spec devices") {
+		t.Errorf("a node the box has of its own: %v", err)
+	}
+}
+
+// Both forms of the report name each device, and a run without one names none.
+func TestWriteReportDevices(t *testing.T) {
+	report := summarizeCases([]CaseResult{{Name: "a", File: "x", Status: StatusKilled, ExitCode: 1}})
+	for _, devices := range [][]string{nil, {"/dev/kvm", "/dev/fuse"}} {
+		report.Devices = devices
+		var text, asJSON strings.Builder
+		if err := errors.Join(WriteReport(&text, report, false), WriteReport(&asJSON, report, true)); err != nil {
+			t.Fatal(err)
+		}
+		if named := strings.HasPrefix(text.String(), "device /dev/kvm\ndevice /dev/fuse\nkilled a"); named != (len(devices) > 0) {
+			t.Errorf("text with %v: %q", devices, text.String())
+		}
+		if named := strings.Contains(asJSON.String(), `"devices":["/dev/kvm","/dev/fuse"]`); named != (len(devices) > 0) || strings.Contains(asJSON.String(), "devices") != named {
+			t.Errorf("JSON with %v: %s", devices, asJSON.String())
+		}
+	}
+}
+
+// Planted: the check of the host's nodes stood in no path a test ran, and neither did the way of the names into the box.
+func TestRunnerDevices(t *testing.T) {
+	runner, _ := newRecordingRunner(t, "procs=2\nns=pid:[4026539001]\noutside=refused\n", nil)
+	spec := validSpecFixture()
+	spec.Devices = []string{"/dev/praetor-absent"}
+	if _, err := runner.Run(t.Context(), createFixtureRepo(t), spec); err == nil || !strings.Contains(err.Error(), "mutant spec devices[0]") {
+		t.Errorf("absent node: %v", err)
+	}
+	var bound []string
+	runner.runSandbox = func(_ context.Context, box sandbox.Spec, _, _ io.Writer) error {
+		bound = box.Devices
+		return errors.New("no box")
+	}
+	if _, _, _, err := runner.executeCaseCommand(t.Context(), t.TempDir(), []string{"true"}, spec); err == nil || !slices.Equal(bound, spec.Devices) {
+		t.Errorf("the box got %q, %v", bound, err)
+	}
+	if got := withDevices(spec.Devices); got != ` with devices ["/dev/praetor-absent"]` || withDevices(nil) != "" {
+		t.Errorf("devices in an error: %q", got)
 	}
 }

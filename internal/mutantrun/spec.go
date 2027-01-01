@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/cordanaLLM/praetor/internal/sandbox"
 	"github.com/cordanaLLM/praetor/internal/strictjson"
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -41,9 +42,11 @@ const (
 	maxSpecJSONDepth = 32
 )
 
-// Spec declares the copied repository paths, per-command timeout and mutation cases.
+// Spec declares the copied repository paths, per-command timeout and mutation cases. Devices names the device nodes of the host that the
+// commands need, none by default.
 type Spec struct {
 	Copy           []string `json:"copy"`
+	Devices        []string `json:"devices,omitempty"`
 	TimeoutSeconds int      `json:"timeout_seconds"`
 	Cases          []Case   `json:"cases"`
 }
@@ -95,6 +98,9 @@ func ValidateSpec(spec Spec) error {
 	if spec.TimeoutSeconds < MinTimeoutSeconds || spec.TimeoutSeconds > MaxTimeoutSeconds {
 		return fmt.Errorf("mutant spec timeout_seconds %d out of bounds (%d..%d)",
 			spec.TimeoutSeconds, MinTimeoutSeconds, MaxTimeoutSeconds)
+	}
+	if err := sandbox.ValidateDevices(spec.Devices); err != nil {
+		return fmt.Errorf("mutant spec devices: %w", err)
 	}
 	cleanedCopy, err := validateCopyList(spec.Copy)
 	if err != nil {

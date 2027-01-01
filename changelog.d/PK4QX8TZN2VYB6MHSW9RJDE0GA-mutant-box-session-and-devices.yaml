@@ -1,0 +1,2 @@
+type: added
+title: Start each command of `praetorctl mutant run` in a session of its own, so a test can signal its process group, and let the run file name single device nodes in `devices`

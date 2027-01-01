@@ -95,6 +95,13 @@ specification through `internal/strictjson`:
   values. `copy` must contain `1..256` unique relative paths (`MaxCopyPaths`), and each
   case `command` is an argv list of `1..256` words (`MaxCommandWords`) executed without a
   shell.
+- **Devices.** `devices` is optional and names up to 16 device nodes of the host that the commands
+  need, such as `["/dev/kvm"]`. Without it the box has only its private `/dev` with `null`, `zero`,
+  `random` and the like. Each name is a clean path below `/dev` of a character device that exists.
+  A link, a folder, a block device and a node the box has of its own are refused, and the whole
+  `/dev` cannot be named. A command can do with a named device what your user can, which a mutated
+  one may do too: some character devices, such as `/dev/nvme0`, give access to a disk. Every control
+  and case gets the named ones. The report names each, and so does the error of a control run.
 - **Path confinement.** Every `copy` entry and case `file` must be relative and resolve
   inside `--repo` (`mutantrun.ValidateRepoPaths` in `internal/mutantrun/copy.go`, using
   `util.ConfinePath`). Symbolic links inside copied directories that use absolute targets
@@ -124,9 +131,10 @@ three stages strictly through `sandbox.Runner`:
    a `context.Context` deadline of `timeout_seconds`: a non-zero exit is `killed`, exit `0`
    is `survived`, and exceeding the deadline is `timeout` (never `killed`); the next case still
    runs. Every control and case command starts behind a line of `internal/mutantrun/startproof.go`
-   in which `/bin/sh` writes a fresh random token to standard error and then becomes the command, so
+   in which `/bin/sh` writes a fresh random token to standard error and then starts the command, so
    the token stands in front of all the command prints. The runner takes the line out of the
-   output. The time of a case includes the start of its box. Without the token the box did not start, which is never `killed` or `survived`: before the
+   output. The command leads a session and a process group of its own (`setsid`, of
+   util-linux or BusyBox), so a test may signal its own group. Where the box has no `setsid`, it did not start. The time of a case includes the start of its box. Without the token the box did not start, which is never `killed` or `survived`: before the
    first case the run ends with `97`, later it returns `1` and records `box_failure` for the
    affected and unrun cases. Exit `137`, `143`, `152` or `153`, and a box that a signal ended, are
    `limit` (never `killed`). The words a command prints never decide the status, so a command that
@@ -153,8 +161,8 @@ nothing, since the box has fresh ones of its own.
 
 ## Output and exit codes
 
-Text mode writes one line per case followed by one summary line with all seven counts
-(`internal/mutantrun/report.go`):
+Text mode writes one line per named device (`device /dev/kvm`), one line per case and one summary
+line with all seven counts (`internal/mutantrun/report.go`):
 
 ```text
 killed add-to-sub internal/calc/calc.go rc=1: command exited 1
