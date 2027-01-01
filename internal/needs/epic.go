@@ -721,14 +721,13 @@ func ensureEpicChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBa
 			return childResults, stale, fmt.Errorf("failed to publish child task %d: %w", i+1, cErr)
 		}
 		childResults = append(childResults, res)
-		err := repairReferences(ctx, f, batch, spec, res, taskPlace{repo: epic.RepoName, address: address, parent: parentRes, previous: previous})
+		left, err := repairReferences(ctx, f, batch, spec, res, taskPlace{repo: epic.RepoName, address: address, parent: parentRes, previous: previous})
+		if left != nil {
+			stale = errors.Join(stale, fmt.Errorf("the references of child task %d (#%d): %w", i+1, res.Number, left))
+		}
 		if err != nil {
-			err = fmt.Errorf("the references of child task %d (#%d): %w", i+1, res.Number, err)
+			return childResults, stale, fmt.Errorf("the references of child task %d (#%d): %w", i+1, res.Number, err)
 		}
-		if err != nil && !errors.Is(err, errStaleReference) {
-			return childResults, stale, err
-		}
-		stale = errors.Join(stale, err)
 		previous = res.Number
 	}
 	return childResults, stale, nil
@@ -761,29 +760,38 @@ func linkEpicChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBatc
 	}
 	links := epicChildLinks(epic, children)
 	place := taskPlace{repo: epic.RepoName}
-	gone, stale := place.goneChildren(ctx, f, batch, current.Body, links)
-	if stale != nil && !errors.Is(stale, errStaleReference) {
-		return stale
-	}
-	if _, changed, left := place.linkedParent(current.Body, links, gone); !changed {
-		return errors.Join(stale, left)
-	}
-	// The children were published since the parent was read, and a person may have edited it meanwhile: the lines go into its present body.
-	fresh, err := f.GetIssue(ctx, parent.Number)
+	seen, named := issueLookups{}, func(body string) []int { return place.foreignChildren(body, links) }
+	stale, err := staleOrFatal(seen.add(ctx, f, batch, named(current.Body)))
 	if err != nil {
-		return err
+		return errors.Join(goneLeft(named(current.Body), seen), err)
 	}
-	body, changed, left := place.linkedParent(fresh.Body, links, gone)
+	_, changed, left := place.linkedParent(current.Body, links, seen)
 	if !changed {
 		return errors.Join(stale, left)
 	}
-	if err := f.EditIssueBody(ctx, parent.Number, body); err != nil {
-		return err
+	// The children were published since the inventory was read, and a person may have edited the parent meanwhile.
+	body, late, err := seen.present(ctx, f, batch, parent.Number, current.Body, named)
+	if err != nil {
+		return errors.Join(goneLeft(named(body), seen), err)
+	}
+	return errors.Join(late, unreadBody(body), writeLinkedParent(ctx, f, parent, body, place, links, seen))
+}
+
+// writeLinkedParent writes the lines of the children into body, the present one of the parent, and fails for a line of a gone issue that is
+// left in it.
+func writeLinkedParent(ctx context.Context, f forge.Forge, parent *forge.IssueUpsertResult, body string, place taskPlace, links []epicChildLink,
+	gone map[int]bool) error {
+	linked, changed, left := place.linkedParent(body, links, gone)
+	if !changed {
+		return left
+	}
+	if err := f.EditIssueBody(ctx, parent.Number, linked); err != nil {
+		return errors.Join(goneLeft(place.foreignChildren(body, links), gone), err)
 	}
 	if parent.Outcome == forge.IssueUnchanged {
 		parent.Outcome = forge.IssueUpdated
 	}
-	return errors.Join(stale, left)
+	return left
 }
 
 // linkedParent returns the parent's body with the line of every child (withChildTaskLines), whether that changed it, and the error for a line of

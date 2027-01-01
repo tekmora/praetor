@@ -180,7 +180,12 @@ It finds its issues by a marker, and not by their titles:
   is not seen. Other references and words are not searched for numbers, such as a `Depends-On` in the parent or a task
   item in a task. The name in a reference is compared with the name the scan found for the repository, so one that names the
   forge's repository by another name is not seen. A backlink with the address of a repository of another name stays, so after
-  a rename you correct it by hand. A task that this publish does not plan is not read, so its lines stay as they are. An issue
+  a rename you correct it by hand. One with your repository's name under another owner can be a fork or your repository before
+  it moved, so the publish names it and leaves it to you. A hand-written `- [ ] #7` alone on its line looks like one the publish
+  wrote and is treated as one. Text in raw HTML is not searched. In an issue that the publish corrects, a reference that you add
+  while it runs is looked up too. The issue is read again after that, so the write still follows directly on a reading. When each of
+  five readings shows another reference, the last one is not looked up, and the publish fails with its number. In an issue it does not
+  correct, the next publish finds it. One issue may name 100 others, over all readings. A task that this publish does not plan is not read, so its lines stay as they are. An issue
   that moved to a repository the token cannot read looks like a deleted one; one that moved and can still be read counts as
   present.
 

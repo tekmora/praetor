@@ -172,8 +172,8 @@ func TestTaskPlace_RepairsTheGeneratedEndAndNamesTheRest(t *testing.T) {
 		"an indented comment mark":    {body: "- item\n\n      <!--\n" + end, want: "- item\n\n      <!--\n" + next},
 		"a comment in a list item":    {body: "- item\n\n  <!--\n\n" + end, want: "- item\n\n  <!--\n\n" + next},
 		"the address of the API":      {body: "---\n*Part of Epic #9 (https://api.forge.test/repos/a/b/issues/9)*\n", want: epicOnly},
-		"the address of an old owner": {body: "---\n*Part of Epic #9 (https://forge.test/former/B/issues/9)*\n", want: epicOnly},
-		"the address of GitLab":       {body: "---\n*Part of Epic #9 (https://forge.test/former/b/-/issues/9)*\n", want: epicOnly},
+		"the same name elsewhere":     {body: "---\n*Part of Epic #9 (https://forge.test/other/B/issues/9)*\n", left: "#9"},
+		"the address of GitLab":       {body: "---\n*Part of Epic #9 (https://forge.test/A/b/-/issues/9)*\n", want: epicOnly},
 		"a number with a zero before": {body: "Depends-On: test/repo#03\n\n---\n*Part of Epic #09*\n", left: "#3, #9"},
 		"zeros in the address":        {body: "---\n*Part of Epic #09 (https://forge.test/a/b/issues/09)*\n", left: "#9"},
 		"words of an opening mark":    {body: "```Depends-On: test/repo#3\nx\n```\n" + end, want: "```Depends-On: test/repo#3\nx\n```\n" + next},
@@ -306,6 +306,162 @@ func TestPublishPreMigrationEpic_Negative_TaskLines(t *testing.T) {
 	}
 }
 
+// assertAskedOnce checks that the forge was asked for count issues from #5001 on, each once: a number that the inventory does not hold is no
+// proof that the issue is gone.
+func assertAskedOnce(t *testing.T, f *fakeForge, count int) {
+	t.Helper()
+	asked := slices.Sorted(slices.Values(f.lookups))
+	if len(asked) != count || asked[0] != 5001 || len(slices.Compact(asked)) != count {
+		t.Errorf("asked %d times for %v", len(f.lookups), asked)
+	}
+}
+
+// Planted: a reference to a deleted issue that a person adds while the publish runs was neither repaired nor named, in a task and in the parent.
+func TestPublishPreMigrationEpic_Negative_ReferenceAddedMeanwhile(t *testing.T) {
+	for name, at := range map[string]int{"parent": 0, "task": 4} {
+		f := &fakeForge{}
+		first := publishedNumbers(t, f, fiveTaskEpic())
+		deleteIssues(f, first[3])
+		f.meanwhile = func(issues []forge.IssueSpec) {
+			i := slices.IndexFunc(issues, func(issue forge.IssueSpec) bool { return issue.ID == first[at] })
+			if line := "- [ ] #77 by hand\nDepends-On: test/repo#77\n"; !strings.Contains(issues[i].Body, line) {
+				issues[i].Body = line + issues[i].Body
+			}
+		}
+		_, _, err := PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic())
+		if !errors.Is(err, errStaleReference) || !strings.Contains(err.Error(), "names #77") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Planted: a body that a person nests too deeply while the publish runs counted as one that names nothing. In the inventory it ends the
+// publish before anything is written.
+func TestPublishPreMigrationEpic_Negative_BodyNestedTooDeep(t *testing.T) {
+	deep := strings.Repeat("> ", 101) + "see #77\n"
+	for name, at := range map[string]int{"parent": 0, "task": 4} {
+		f := &fakeForge{}
+		first := publishedNumbers(t, f, fiveTaskEpic())
+		deleteIssues(f, first[3])
+		f.meanwhile = func(issues []forge.IssueSpec) {
+			i := slices.IndexFunc(issues, func(issue forge.IssueSpec) bool { return issue.ID == first[at] })
+			if !strings.Contains(issues[i].Body, deep) {
+				issues[i].Body = deep + issues[i].Body
+			}
+		}
+		_, _, err := PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic())
+		if !errors.Is(err, errStaleReference) || !strings.Contains(err.Error(), "more than 100 quotes") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	f := &fakeForge{}
+	publishedNumbers(t, f, fiveTaskEpic())
+	edits := len(f.edits)
+	f.existing[2].Body = deep + f.existing[2].Body
+	var nested *forge.IssueNestingError
+	if _, _, err := PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic()); !errors.As(err, &nested) || len(f.edits) != edits {
+		t.Errorf("inventory: %v, %d edits", err, len(f.edits)-edits)
+	}
+}
+
+// failingPublish publishes an epic again whose issue lost (an index) was deleted while fail breaks the forge, and returns the error.
+func failingPublish(t *testing.T, lost int, fail func(f *fakeForge, first []int)) (first []int, err error) {
+	t.Helper()
+	f := &fakeForge{}
+	first = publishedNumbers(t, f, fiveTaskEpic())
+	deleteIssues(f, first[lost])
+	fail(f, first)
+	_, _, err = PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic())
+	return first, err
+}
+
+// Planted: when reading or writing an issue failed, the error did not name the gone issue that was found before. Issue 3 is named by the task
+// behind it and by the parent, issue 5 by the parent alone.
+func TestPublishPreMigrationEpic_Negative_FailureNamesWhatWasFound(t *testing.T) {
+	down := errors.New("forge is down")
+	refuseRead := func(at int) func(*fakeForge, []int) {
+		return func(f *fakeForge, first []int) { f.unread = map[int]error{first[at]: down} }
+	}
+	for name, test := range map[string]struct {
+		lost int
+		fail func(*fakeForge, []int)
+	}{
+		"write of a task":   {3, func(f *fakeForge, _ []int) { f.editErr = down }},
+		"read of a task":    {3, refuseRead(4)},
+		"write of a parent": {5, func(f *fakeForge, _ []int) { f.editErr = down }},
+		"read of a parent":  {5, refuseRead(0)},
+		"a later lookup": {3, func(f *fakeForge, first []int) {
+			i := slices.IndexFunc(f.existing, func(issue forge.IssueSpec) bool { return issue.ID == first[4] })
+			f.existing[i].Body += "Depends-On: test/repo#78\n"
+			f.unread = map[int]error{78: down}
+		}},
+		"a later lookup of the parent": {5, func(f *fakeForge, _ []int) {
+			f.existing[0].Body += "- [ ] #78 by hand\n"
+			f.unread = map[int]error{78: down}
+		}},
+	} {
+		first, err := failingPublish(t, test.lost, test.fail)
+		if !errors.Is(err, down) || !errors.Is(err, errStaleReference) || !strings.Contains(err.Error(), fmt.Sprintf("names #%d,", first[test.lost])) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Planted: the lookups of what a person added stood between the reading and the write, so words saved during them were lost. The person adds a
+// reference in front of the first reading and words while that one is looked up, in a task and in the parent.
+func TestPublishPreMigrationEpic_KeepsWordsSavedDuringALookup(t *testing.T) {
+	for name, at := range map[string]int{"parent": 0, "task": 4} {
+		f := &fakeForge{}
+		first := publishedNumbers(t, f, fiveTaskEpic())
+		deleteIssues(f, first[3])
+		issue := func(issues []forge.IssueSpec) *forge.IssueSpec {
+			return &issues[slices.IndexFunc(issues, func(issue forge.IssueSpec) bool { return issue.ID == first[at] })]
+		}
+		f.meanwhile = func(issues []forge.IssueSpec) {
+			switch body := &issue(issues).Body; f.lookups[len(f.lookups)-1] {
+			case first[at]:
+				if !strings.Contains(*body, "#77") {
+					*body += "- [ ] #77 by hand\nDepends-On: test/repo#77\n"
+				}
+			case 77:
+				*body += "SECOND WORDS\n"
+			}
+		}
+		_, _, err := PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic())
+		if !errors.Is(err, errStaleReference) || !strings.Contains(err.Error(), "names #77") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if body := issue(f.existing).Body; strings.Count(body, "SECOND WORDS") != 1 || strings.Contains(body, fmt.Sprintf("#%d", first[3])) {
+			t.Errorf("%s:\n%s", name, body)
+		}
+	}
+}
+
+// Boundary: a body that names another issue at each reading ends the readings, keeps every word and is written, and the publish fails with the
+// number it did not look up.
+func TestPublishPreMigrationEpic_Boundary_EditedAtEachReading(t *testing.T) {
+	f := &fakeForge{}
+	first := publishedNumbers(t, f, fiveTaskEpic())
+	deleteIssues(f, first[3])
+	readings := 0
+	f.meanwhile = func(issues []forge.IssueSpec) {
+		if f.lookups[len(f.lookups)-1] == first[4] {
+			readings++
+			i := slices.IndexFunc(issues, func(issue forge.IssueSpec) bool { return issue.ID == first[4] })
+			issues[i].Body = fmt.Sprintf("Depends-On: test/repo#%d\n", 9000+readings) + issues[i].Body
+		}
+	}
+	_, _, err := PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic())
+	last := fmt.Sprintf("#%d was not looked up", 9000+maxBodyReadings+1)
+	if readings != maxBodyReadings+1 || !errors.Is(err, errStaleReference) || !strings.Contains(err.Error(), last) {
+		t.Errorf("%d readings, %v", readings, err)
+	}
+	task := f.existing[slices.IndexFunc(f.existing, func(issue forge.IssueSpec) bool { return issue.ID == first[4] })]
+	if strings.Count(task.Body, "test/repo#90") != readings || strings.Contains(task.Body, fmt.Sprintf("#%d", first[3])) {
+		t.Errorf("task:\n%s", task.Body)
+	}
+}
+
 // Boundary: a hundred foreign task lines are looked up, one more is refused without a request.
 func TestGoneIssues_Bounds(t *testing.T) {
 	f := &fakeForge{}
@@ -317,13 +473,17 @@ func TestGoneIssues_Bounds(t *testing.T) {
 	for number := range maxGoneLookups {
 		fmt.Fprintf(&many, "- [ ] #%d\n", 5001+number)
 	}
-	if gone, err := ownPlace.goneChildren(t.Context(), f, batch, many.String(), nil); err != nil || len(gone) != maxGoneLookups {
-		t.Errorf("%d gone, %v", len(gone), err)
+	seen := issueLookups{}
+	if err := seen.add(t.Context(), f, batch, ownPlace.foreignChildren(many.String(), nil)); err != nil || len(seen) != maxGoneLookups {
+		t.Errorf("%d gone, %v", len(seen), err)
 	}
+	assertAskedOnce(t, f, maxGoneLookups)
 	f.lookupErr = errors.New("asked")
-	_, err = ownPlace.goneChildren(t.Context(), f, batch, many.String()+"- [ ] #5000\n", nil)
-	if !errors.Is(err, errStaleReference) || errors.Is(err, f.lookupErr) {
-		t.Errorf("one line more: %v", err)
+	for name, lookups := range map[string]issueLookups{"at once": {}, "in a second reading": seen} {
+		err = lookups.add(t.Context(), f, batch, ownPlace.foreignChildren(many.String()+"- [ ] #5000\n", nil))
+		if !errors.Is(err, errStaleReference) || errors.Is(err, f.lookupErr) {
+			t.Errorf("one line more %s: %v", name, err)
+		}
 	}
 }
 
@@ -341,12 +501,14 @@ func TestGoneIssues_LongDependencyList(t *testing.T) {
 	}
 	list = append(list, "#5001")
 	line := "Depends-On: " + strings.Join(list, ", ") + "\n"
-	if gone, err := goneIssues(t.Context(), f, batch, ownPlace.named(line)); err != nil || len(gone) != maxGoneLookups {
-		t.Errorf("%d gone, %v", len(gone), err)
+	seen := issueLookups{}
+	if err := seen.add(t.Context(), f, batch, ownPlace.named(line)); err != nil || len(seen) != maxGoneLookups {
+		t.Errorf("%d gone, %v", len(seen), err)
 	}
+	assertAskedOnce(t, f, maxGoneLookups)
 	line = "Depends-On: " + strings.Join(append(list, "#6000"), ", ") + "\n"
 	numbers := ownPlace.named(line)
-	if _, err := goneIssues(t.Context(), f, batch, numbers); !errors.Is(err, errStaleReference) || !slices.Contains(numbers, 6000) {
+	if err := (issueLookups{}).add(t.Context(), f, batch, numbers); !errors.Is(err, errStaleReference) || !slices.Contains(numbers, 6000) {
 		t.Errorf("one more behind the hundredth: %d numbers, %v", len(numbers), err)
 	}
 }
@@ -445,7 +607,8 @@ func TestPublishPreMigrationEpic_Negative_FailureBehindAStaleLine(t *testing.T) 
 	deleteIssues(f, first[4])
 	f.failOn = len(f.created) + 1
 	_, children, err := PublishPreMigrationEpic(t.Context(), f, fiveTaskEpic())
-	if len(children) != 3 || !errors.Is(err, errStaleReference) || !strings.Contains(err.Error(), "failed to publish child task 4") {
+	if len(children) != 3 || !errors.Is(err, errStaleReference) || !strings.Contains(err.Error(), "failed to publish child task 4") ||
+		!strings.Contains(err.Error(), "names #77, which the forge no longer has") {
 		t.Errorf("%d children, %v", len(children), err)
 	}
 }

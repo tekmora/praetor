@@ -141,11 +141,14 @@ func rawBlocks(source []byte) (raw []*text.Segments) {
 	return raw
 }
 
+// NestedTooDeep reports whether a line of body opens more than 100 quotes and list items. PlainLines reads none of such a body.
+func NestedTooDeep(body string) bool { return nestedTooDeep.MatchString(body) }
+
 // PlainLines returns the lines of an issue body that the forge shows as text of its own: outside code blocks and raw HTML, comments included,
 // at any depth of a list or a quote. A body that is nested too deeply to be parsed has none. Each line counts, however long the body is: a line
 // that was left out would be taken for one that names nothing.
 func PlainLines(body string) []int {
-	if nestedTooDeep.MatchString(body) {
+	if NestedTooDeep(body) {
 		return nil
 	}
 	starts, plain := []int{0}, []int(nil)

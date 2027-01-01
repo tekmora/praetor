@@ -166,6 +166,66 @@ func TestGitHubDriver_ListIssuesReadsTheAddress(t *testing.T) {
 	}
 }
 
+// oneIssueForge lists issue #7 and creates #8.
+func oneIssueForge(t *testing.T) *GitHubDriver {
+	t.Helper()
+	gh, _ := newFakeForge(t, func(w http.ResponseWriter, r *http.Request, _ int) {
+		if r.Method == http.MethodPost {
+			writeJSON(t, w, http.StatusCreated, map[string]any{"number": 8, "title": "New", "state": "open"})
+			return
+		}
+		writeJSON(t, w, http.StatusOK, []map[string]any{{"number": 7, "title": "a", "state": "open", "html_url": "https://forge.test/a/b/issues/7"}})
+	})
+	return gh
+}
+
+// assertListed checks which of the numbers 0, 7, 8 and 9 the batch lists.
+func assertListed(t *testing.T, batch *IssueBatch, want ...int) {
+	t.Helper()
+	var got []int
+	for _, number := range []int{0, 7, 8, 9} {
+		if batch.Listed(number) {
+			got = append(got, number)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("listed %v, want %v", got, want)
+	}
+}
+
+// Address and Listed on a prepared batch. Positive: what the inventory holds and what Ensure creates is listed. Negative: another number is
+// not.
+func TestIssueBatch_AddressAndListed(t *testing.T) {
+	spec := IssueSpec{Title: "New", Body: "text"}
+	batch, err := PrepareIssueBatch(t.Context(), oneIssueForge(t), []IssueSpec{spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := batch.Address(); got != "https://forge.test/a/b/issues/" {
+		t.Errorf("address %q", got)
+	}
+	assertListed(t, batch, 7)
+	if _, err := batch.Ensure(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	assertListed(t, batch, 7, 8)
+}
+
+// Boundary: an empty inventory has no address and lists nothing.
+func TestIssueBatch_EmptyInventory(t *testing.T) {
+	gh, _ := newFakeForge(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(t, w, http.StatusOK, []map[string]any{})
+	})
+	batch, err := PrepareIssueBatch(t.Context(), gh, []IssueSpec{{Title: "New", Body: "text"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.Address() != "" {
+		t.Errorf("address %q", batch.Address())
+	}
+	assertListed(t, batch)
+}
+
 // Positive: the address comes from the first listed issue that has one for its own number. Negative: none, and one for another number.
 func TestIssueAddress_FromTheInventory(t *testing.T) {
 	for want, issues := range map[string][]IssueSpec{

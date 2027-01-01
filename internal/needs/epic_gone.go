@@ -42,6 +42,9 @@ var (
 // maxGoneLookups bounds the issues one body names beside those of the epic that are looked up on the forge.
 const maxGoneLookups = 100
 
+// maxBodyReadings bounds how often a body is read until it names nothing that was not looked up.
+const maxBodyReadings = 4
+
 // issueGone reports whether the forge has no issue of that number for this token. A pull request and an issue that is reached under another
 // number are not gone.
 func issueGone(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, number int) (bool, error) {
@@ -58,37 +61,93 @@ func issueGone(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, numb
 	return false, fmt.Errorf("look up the issue #%d that an earlier publish named: %w", number, err)
 }
 
-// goneIssues returns the issues in numbers that the forge no longer has.
-func goneIssues(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, numbers []int) (map[int]bool, error) {
-	if len(numbers) > maxGoneLookups {
-		return nil, fmt.Errorf("%w: its text names %d issues beside its own epic and the task before it, more than the %d a publish looks up",
-			errStaleReference, len(numbers), maxGoneLookups)
+// issueLookups holds the issues that one body named and that were looked up, each with whether it is gone.
+type issueLookups map[int]bool
+
+// missing returns those of numbers that were not looked up.
+func (l issueLookups) missing(numbers []int) []int {
+	return slices.DeleteFunc(slices.Clone(numbers), func(number int) bool { _, held := l[number]; return held })
+}
+
+// add looks up those of numbers that are missing. All readings of one body share the limit, and a body that names more is refused without a
+// request. What was found before a lookup that failed stays.
+func (l issueLookups) add(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, numbers []int) error {
+	missing := l.missing(numbers)
+	if count := len(l) + len(missing); count > maxGoneLookups {
+		return fmt.Errorf("%w: its text names %d issues beside its own epic and the task before it, more than the %d a publish looks up",
+			errStaleReference, count, maxGoneLookups)
 	}
-	gone := make(map[int]bool)
-	for _, number := range numbers {
-		is, err := issueGone(ctx, f, batch, number)
+	for _, number := range missing {
+		gone, err := issueGone(ctx, f, batch, number)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if is {
-			gone[number] = true
+		l[number] = gone
+	}
+	return nil
+}
+
+// present returns the body of an issue as it is now, for an edit that follows at once: no request stands between this reading and its return. A
+// person may have written since body, the former reading, so what named finds in it is looked up, and the body is read again behind a lookup.
+// late is the error for issues that were not looked up in the end. Where err ends the publish, the last body that was read is returned.
+func (l issueLookups) present(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, number int, body string,
+	named func(body string) []int) (present string, late, err error) {
+	for range maxBodyReadings {
+		fresh, err := f.GetIssue(ctx, number)
+		if err != nil {
+			return body, nil, err
+		}
+		body = fresh.Body
+		if len(l.missing(named(body))) == 0 {
+			return body, nil, nil
+		}
+		if err := l.add(ctx, f, batch, named(body)); errors.Is(err, errStaleReference) {
+			return body, err, nil // refused without a request
+		} else if err != nil {
+			return body, nil, err
 		}
 	}
-	return gone, nil
+	return l.lastReading(ctx, f, number, body, named)
+}
+
+// lastReading reads the body once more and looks nothing up.
+func (l issueLookups) lastReading(ctx context.Context, f forge.Forge, number int, body string, named func(body string) []int) (present string, late, err error) {
+	fresh, err := f.GetIssue(ctx, number)
+	if err != nil {
+		return body, nil, err
+	}
+	if missing := l.missing(named(fresh.Body)); len(missing) > 0 {
+		late = fmt.Errorf("%w: its text was edited at each reading, and %s was not looked up: publish again", errStaleReference, numberList(missing))
+	}
+	return fresh.Body, late, nil
+}
+
+// numberList writes numbers as "#1, #2".
+func numberList(numbers []int) string {
+	list := make([]string, len(numbers))
+	for i, number := range numbers {
+		list[i] = "#" + strconv.Itoa(number)
+	}
+	return strings.Join(list, ", ")
+}
+
+// unreadBody fails for a body that holds a number sign and that is nested too deeply to be searched for references. The inventory refuses such
+// a body of a planned issue before anything is written, so this is for one that a person writes while the publish runs.
+func unreadBody(body string) error {
+	if !forge.NestedTooDeep(body) || !numberSign.MatchString(body) {
+		return nil
+	}
+	return fmt.Errorf("%w: a line of its text opens more than 100 quotes or list items, so it was not searched for issues the forge no longer has: "+
+		"take that line apart", errStaleReference)
 }
 
 // goneLeft fails when numbers, the issues a body names, still hold one in gone.
 func goneLeft(numbers []int, gone map[int]bool) error {
-	var left []string
-	for _, number := range numbers {
-		if gone[number] {
-			left = append(left, "#"+strconv.Itoa(number))
-		}
-	}
+	left := slices.DeleteFunc(slices.Clone(numbers), func(number int) bool { return !gone[number] })
 	if len(left) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: its text names %s, which the forge no longer has: correct or remove the line", errStaleReference, strings.Join(left, ", "))
+	return fmt.Errorf("%w: its text names %s, which the forge no longer has: correct or remove the line", errStaleReference, numberList(left))
 }
 
 // issueNumber reads the digits of an issue number, 0 for anything else.
@@ -141,12 +200,12 @@ func (p taskPlace) shortened(line string) string {
 	return own.ReplaceAllString(line, "$1$2")
 }
 
-// addressName returns the name of the repository in the address of an issue up to its number, in small letters. GitHub creates an issue with the
-// address of its API and lists it with the one of its pages, and the owner in both changes when a repository moves. The name is in all of them.
-func addressName(address string) string {
+// addressOwnerAndName returns the owner and the name of the repository in the address of an issue up to its number, in small letters. GitHub
+// creates an issue with the address of its API and lists it with the one of its pages, so the host is no part of them.
+func addressOwnerAndName(address string) (owner, name string) {
 	folder, _, _ := strings.Cut(strings.TrimSuffix(address, "/"), "?")
-	folder = strings.TrimSuffix(strings.TrimSuffix(folder, "/issues"), "/-")
-	return strings.ToLower(path.Base(folder))
+	folder = strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(folder, "/issues"), "/-"))
+	return path.Base(path.Dir(folder)), path.Base(folder)
 }
 
 // writtenBacklink returns the parts of generatedBacklink for a line that epicBacklink writes for them again, sign by sign, and nil for another.
@@ -163,7 +222,8 @@ func writtenBacklink(line string) []string {
 }
 
 // epicOf returns the epic a line names, 0 for none, and whether the line is the one epicBacklink wrote. A line with the address of a repository
-// of another name is not about it. Where the address of the own issues is not known, a line with one was not written by this program as far as
+// of another name is not about it. One of another owner with the same name can be this repository before it moved or another one, so a person
+// decides: it is named and not written. Where the address of the own issues is not known, a line with one was not written by this program as far as
 // it can tell.
 func (p taskPlace) epicOf(line string) (int, bool) {
 	m := anyBacklink.FindStringSubmatch(line)
@@ -174,10 +234,15 @@ func (p taskPlace) epicOf(line string) (int, bool) {
 	if exact == nil {
 		return issueNumber(m[1]), false
 	}
-	if exact[2] != "" && p.address != "" && addressName(exact[2]) != addressName(p.address) {
+	if exact[2] == "" || p.address == "" {
+		return issueNumber(m[1]), exact[2] == ""
+	}
+	owner, name := addressOwnerAndName(exact[2])
+	ownOwner, ownName := addressOwnerAndName(p.address)
+	if name != ownName {
 		return 0, false
 	}
-	return issueNumber(m[1]), exact[3] == "" || (p.address != "" && exact[3] == exact[1])
+	return issueNumber(m[1]), owner == ownOwner && exact[3] == exact[1]
 }
 
 // previousOf returns the task before that a line names in the form chainChildTask writes, 0 for none. Letter case makes no difference in the name
@@ -201,7 +266,7 @@ func (p taskPlace) owns(ref forge.IssueRef) bool {
 }
 
 // dependenciesOf returns the issues of the epic's repository that a line names behind Depends-On, a list with commas included. It reads the
-// whole list: goneIssues refuses a long one, and it can only count what it is given.
+// whole list: issueLookups refuses a long one, and it can only count what it is given.
 func (p taskPlace) dependenciesOf(line string) (numbers []int) {
 	line = p.shortened(line)
 	at := dependencyTag.FindStringIndex(line)
@@ -253,30 +318,40 @@ func (p taskPlace) repaired(body string, gone map[int]bool) string {
 	return strings.Join(lines, "\n")
 }
 
-// repairReferences writes the present numbers into an existing task that names an issue that is gone, and fails with errStaleReference for a line
-// it leaves alone.
+// repairReferences writes the present numbers into an existing task that names an issue that is gone. stale is the error for a line it leaves
+// alone, and err one that ends the publish. What was found before such an end is in stale.
 func repairReferences(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, spec forge.IssueSpec, child *forge.IssueUpsertResult,
-	place taskPlace) error {
+	place taskPlace) (stale, err error) {
 	current, found, err := batch.Existing(spec)
 	if err != nil || !found {
-		return err
+		return nil, err
 	}
-	gone, err := goneIssues(ctx, f, batch, place.named(current.Body))
-	if err != nil || len(gone) == 0 {
-		return err
+	seen, known := issueLookups{}, place.named(current.Body)
+	stale, err = staleOrFatal(seen.add(ctx, f, batch, known))
+	left := goneLeft(known, seen)
+	if err != nil || left == nil {
+		return errors.Join(stale, left), err
 	}
-	fresh, err := f.GetIssue(ctx, child.Number)
+	body, late, err := seen.present(ctx, f, batch, child.Number, current.Body, place.named)
 	if err != nil {
-		return err
+		return goneLeft(place.named(body), seen), err
 	}
-	body := place.repaired(fresh.Body, gone)
-	if body != fresh.Body {
-		if err := f.EditIssueBody(ctx, child.Number, body); err != nil {
-			return err
+	repaired := place.repaired(body, seen)
+	if repaired != body {
+		if err := f.EditIssueBody(ctx, child.Number, repaired); err != nil {
+			return errors.Join(late, goneLeft(place.named(body), seen)), err
 		}
 		child.Outcome = forge.IssueUpdated
 	}
-	return goneLeft(place.named(body), gone)
+	return errors.Join(late, unreadBody(repaired), goneLeft(place.named(repaired), seen)), nil
+}
+
+// staleOrFatal returns err as the first value when a person has to correct a line for it, and else as the second.
+func staleOrFatal(err error) (stale, fatal error) {
+	if errors.Is(err, errStaleReference) {
+		return err, nil
+	}
+	return nil, err
 }
 
 // childNumbers returns the issues of the epic's repository that the task items of body begin with, each once and in order.
@@ -294,11 +369,11 @@ func (p taskPlace) childNumbers(body string) []int {
 	return numbers
 }
 
-// goneChildren returns the issues that task items of body begin with, that are no child of links and that the forge no longer has.
-func (p taskPlace) goneChildren(ctx context.Context, f forge.Forge, batch *forge.IssueBatch, body string, links []epicChildLink) (map[int]bool, error) {
-	return goneIssues(ctx, f, batch, slices.DeleteFunc(p.childNumbers(body), func(number int) bool {
+// foreignChildren returns the issues that the task items of body begin with and that are no child of links.
+func (p taskPlace) foreignChildren(body string, links []epicChildLink) []int {
+	return slices.DeleteFunc(p.childNumbers(body), func(number int) bool {
 		return slices.ContainsFunc(links, func(link epicChildLink) bool { return link.number == number })
-	}))
+	})
 }
 
 // replaceGoneLines gives the generated line of each issue in gone to the next child of links that the body does not name yet, and notes that
