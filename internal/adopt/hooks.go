@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -475,10 +476,10 @@ def read_payload_command(stream):
         raise ValueError("hook input exceeds " + str(MAX_INPUT_BYTES) + " bytes")
     payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict):
-        raise ValueError("hook input must be one JSON object")
+        raise TypeError("hook input must be one JSON object")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
-        raise ValueError("tool_input must be an object")
+        raise TypeError("tool_input must be an object")
     command = tool_input.get("command")
     if not isinstance(command, str) or not command.strip():
         raise ValueError("tool_input.command must be nonempty text")
@@ -493,7 +494,7 @@ def pending_command():
         raise Blocked(NO_INPUT_REFUSAL)
     try:
         return read_payload_command(sys.stdin.buffer)
-    except (ValueError, OSError, RecursionError) as error:
+    except (TypeError, ValueError, OSError, RecursionError) as error:
         raise Blocked(INVALID_INPUT_REFUSAL + str(error)) from error
 
 
@@ -1610,22 +1611,29 @@ func ruleRefusalName(rule agenthook.BuiltinRule) string {
 // READ_ONLY_EXEMPT lists the names. A pattern too long for one line is laid out as adjacent
 // literals, and directly inside the list those read as two items with the comma between them
 // forgotten: CodeQL reported it in every adopter (py/implicit-string-concatenation-in-list,
-// #1219).
+// #1219). For the same reason any other rule's pattern too long for one line has a name
+// (RULE_PATTERN_1, ...): Ruff reports the two literals in an entry of RULES (ISC004).
 func buildBlockEvasionPY() string {
-	var refusals, rules, exemptPatterns, exempt, disabled strings.Builder
+	var refusals, rules, namedPatterns, exempt, disabled strings.Builder
 	for _, refusal := range interceptorRefusals() {
 		refusals.WriteString(pythonAssignment(refusal.name, pyToken{refusal.text, pyString}))
 	}
-	exemptCount := 0
+	exemptCount, longCount := 0, 0
 	for _, rule := range agenthook.BuiltinRules() {
 		// An exempt rule has a name, which RULES and the exempt list share: the pattern stands once.
-		pattern := pyToken{rule.Source, pyRaw}
-		if rule.ReadOnlyExempt {
+		pattern, name := pyToken{rule.Source, pyRaw}, ""
+		switch {
+		case rule.ReadOnlyExempt:
 			exemptCount++
-			name := "READ_ONLY_EXEMPT_" + strconv.Itoa(exemptCount)
-			exemptPatterns.WriteString(pythonAssignment(name, pattern))
+			name = "READ_ONLY_EXEMPT_" + strconv.Itoa(exemptCount)
+			exempt.WriteString(pythonItemLines("    ", pyToken{name, pyName}, ","))
+		case !pattern.fitsPairLine():
+			longCount++
+			name = "RULE_PATTERN_" + strconv.Itoa(longCount)
+		}
+		if name != "" {
+			namedPatterns.WriteString(pythonAssignment(name, pattern))
 			pattern = pyToken{name, pyName}
-			exempt.WriteString(pythonItemLines("    ", pattern, ","))
 		}
 		rules.WriteString(pythonPairEntry(pattern, pyToken{ruleRefusalName(rule), pyName}))
 	}
@@ -1643,7 +1651,7 @@ func buildBlockEvasionPY() string {
 		"{{REFUSALS}}", refusals.String(),
 		"{{RULES}}", rules.String(),
 		"{{RULE_PREFILTERS}}", interceptorPrefilters(),
-		"{{READ_ONLY_EXEMPT_PATTERNS}}", exemptPatterns.String(),
+		"{{READ_ONLY_EXEMPT_PATTERNS}}", namedPatterns.String(),
 		"{{READ_ONLY_EXEMPT}}", exempt.String(),
 		"{{READ_ONLY_WORDS}}", pythonAssignment("READ_ONLY_WORDS", pyToken{agenthook.ReadOnlyWords, pyRaw}),
 		"{{READ_ONLY_VETO}}", pythonAssignment("READ_ONLY_VETO", pyToken{agenthook.ReadOnlyVeto, pyRaw}),
@@ -1932,6 +1940,7 @@ func warnPreservedCheckpoint(s *adoptSession, ready, written bool) {
 // TestPriorEvasionHookDigests_Boundary_CurrentRenderingRecorded fails until a changed rendering
 // is recorded here, so the next release still refreshes it (evasion_prior_test.go).
 var priorEvasionHookDigests = map[string]string{
+	"72c353fd3bef0510bd210b51449d6a6a92155fb1928f33248021ed2fe75af11b": "a name for each long rule pattern, a TypeError for a payload of another type (Ruff ISC004, TRY004)",
 	"647bde58f77da4e546aa0c4dde365b1e5f8af0159a3307c17af25621bc70fed3": "text that an interpreter, an editor or a written file can run is read as commands",
 	"be2d36c9749f175e61c335a872397d86b42d7e63dc855f6155bd113c19ed2bf3": "bounded adjacent word pairs for adopter Ruff B905",
 	"bb69bf46b42d714492ea798530d67319c963ab75aa26bddf61a09acaa921b778": "a shell form that the reader does not know adds the raw text to what the skip flag rule judges",
@@ -1973,6 +1982,8 @@ func reconcileEvasionHook(ctx context.Context, s *adoptSession, vendored bool) e
 		created:   "Scaffolded standalone agent PreToolUse anti-evasion interceptor; the agent-hooks step registers the engine call",
 		verified:  "Existing agent anti-evasion interceptor verified present",
 		refreshed: "Refreshed an unedited earlier Praetor agent anti-evasion interceptor to the current rendering",
+
+		executeAsRead: runtime.GOOS != "windows",
 	}
 	words := scaffold{
 		rel:       evasionWordsFile,

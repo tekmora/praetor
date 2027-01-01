@@ -262,9 +262,9 @@ def _marked_path(marker):
     with marker.open("rb") as stream:
         raw = stream.read(MAX_RECORD_BYTES + 1)
     path = json.loads(raw) if len(raw) <= MAX_RECORD_BYTES else None
-    if not isinstance(path, str):
-        raise ValueError(f"{marker.name}: the marker names no worktree")
-    return path
+    if isinstance(path, str):
+        return path
+    raise ValueError(f"{marker.name}: the marker names no worktree")
 
 
 def _mark_worktrees(sessions_dir, record_file, paths):

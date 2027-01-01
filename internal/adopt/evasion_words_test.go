@@ -3,11 +3,9 @@ package adopt
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -81,14 +79,73 @@ func evasionWordsNumber(part string) string {
 	return lines[len(lines)-1]
 }
 
-// The number of the part rises with every text that is recorded, so an interceptor never takes the part of another release.
+// priorEvasionWordsFixtures holds every earlier text of the part.
+const priorEvasionWordsFixtures = "testdata/evasion-words"
+
+// samePartValues prints each name of the first part that the second lacks or gives another value.
+const samePartValues = `import importlib.util, inspect, sys
+
+def names(path):
+    spec = importlib.util.spec_from_file_location("part", path)
+    part = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(part)
+    return {k: inspect.getsource(v) if inspect.isfunction(v) else v for k, v in vars(part).items()
+            if not k.startswith("__") and not inspect.ismodule(v)}
+
+older, newer = names(sys.argv[1]), names(sys.argv[2])
+print(" ".join(k for k in older if k not in newer or newer[k] != older[k]))
+`
+
+// A script takes the part of its own number, whatever release wrote it. So two parts of one number say the same: no name of the older one is
+// gone or has another value. Every text a release wrote stands in the fixtures, apart from the current one. One of another number is only recorded.
 func TestInterceptorPartNumber(t *testing.T) {
-	want := fmt.Sprintf("PART = %q", strconv.Itoa(len(priorEvasionWordsDigests)))
-	if got := evasionWordsNumber(evasionShellWords); got != want {
-		t.Errorf("the part ends in %q, want %q: raise it, and the number in evasionWordsLoader, with each recorded text", got, want)
+	python, number := testsupport.PythonInterpreter(t), evasionWordsNumber(evasionShellWords)
+	if !strings.Contains(evasionWordsLoader, "WORDS_LOADED = PART == "+strings.TrimPrefix(number, "PART = ")) {
+		t.Errorf("evasionWordsLoader asks for another number than %q", number)
 	}
-	if !strings.Contains(evasionWordsLoader, "WORDS_LOADED = PART == "+strings.TrimPrefix(want, "PART = ")) {
-		t.Errorf("evasionWordsLoader asks for another number than %q", want)
+	older, err := filepath.Glob(filepath.Join(priorEvasionWordsFixtures, "*.shell_words.py.txt"))
+	if err != nil || len(older) != len(priorEvasionWordsDigests)-1 {
+		t.Fatalf("%d fixtures for %d recorded texts, %v", len(older), len(priorEvasionWordsDigests), err)
+	}
+	current := filepath.Join(t.TempDir(), "shell_words.py")
+	mustWrite(t, current, evasionShellWords)
+	for _, path := range older {
+		text := mustRead(t, path)
+		if !isPriorRendering([]byte(text), priorEvasionWordsDigests) {
+			t.Errorf("%s: not recorded", path)
+		}
+		if evasionWordsNumber(text) != number {
+			continue
+		}
+		older := filepath.Join(t.TempDir(), "shell_words.py")
+		mustWrite(t, older, text)
+		out, err := util.RunCommand(t.Context(), ".", python, "-I", "-B", "-c", samePartValues, older, current)
+		if err != nil || strings.TrimSpace(out) != "" {
+			t.Errorf("%s: a new number is due, other values for %s, %v", path, strings.TrimSpace(out), err)
+		}
+	}
+}
+
+// Planted: adoption refreshed one file of the interceptor beside an edited, linked or read-only other one, and the script then refused every
+// command, since the part had got a new number for the same content. Each mixture judges commands.
+func TestInterceptorWorksBesideThePartOfAnotherRelease(t *testing.T) {
+	python, _ := emittedInterceptor(t)
+	script, part := mustRead(t, filepath.Join(priorEvasionFixtures, "before-ruff-collections.block_evasion.py.txt")),
+		mustRead(t, filepath.Join(priorEvasionWordsFixtures, "split-literals.shell_words.py.txt"))
+	for name, pair := range map[string][2]string{
+		"earlier script": {script, evasionShellWords},
+		"earlier part":   {buildBlockEvasionPY(), part},
+		"both earlier":   {script, part},
+	} {
+		dir := t.TempDir()
+		hook := filepath.Join(dir, filepath.Base(evasionHookFile))
+		mustWrite(t, hook, pair[0])
+		mustWrite(t, filepath.Join(dir, filepath.Base(evasionWordsFile)), pair[1])
+		for command, want := range map[string]int{"git status": 0, "git commit --no-" + "verify": 2} {
+			if code, stderr := runInterceptorOutput(t, python, hook, []byte(`{"tool_input":{"command":"`+command+`"}}`), nil); code != want {
+				t.Errorf("%s, %s: exit %d, want %d, %s", name, command, code, want, stderr)
+			}
+		}
 	}
 }
 

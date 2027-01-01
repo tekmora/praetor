@@ -1671,6 +1671,12 @@ Loaded remotely, the action has no `.git`, so a forced run first checks out prae
   scripts whose verified source starts with `#!`. A new or refreshed script is executable
   as soon as it appears. Re-adoption restores the same mode on a matching script and
   preserves its checkout line endings (`TestAdopt_CheckpointSourceModes`).
+  The other scripts that start with `#!`, `.config/lefthook/engine.sh`,
+  `.lefthook/commit-msg/praetor-message.sh` and `.config/agent/hooks/block_evasion.py`, are made
+  executable as well, so Ruff reports no EXE001 on the last one. `engine.sh` and `block_evasion.py`
+  keep the other bits they have: `0640` becomes `0750`. A refresh of an earlier text leaves at most
+  `0755`. An edited copy keeps its mode
+  (`TestEmittedScripts_AreExecutable`, `TestInterceptorMode_Boundary_NarrowerModes`).
   Issue 2073 tracks the remaining checkpoint filesystem work.
 - **Checkpoint script versions.** A `praetorctl` binary installs and audits the checkpoint scripts
   only from a Praetor checkout that holds every file the binary knows, so pass the checkout of the

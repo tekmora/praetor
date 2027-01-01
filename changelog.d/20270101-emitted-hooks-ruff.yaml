@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Write hook files that Ruff's default rules accept: adoption makes `.config/agent/hooks/block_evasion.py` and `.config/lefthook/engine.sh` executable, in a repository that holds them without the execute bit as well"

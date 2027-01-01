@@ -6,6 +6,7 @@ package adopt
 
 import (
 	"context"
+	"runtime"
 )
 
 // engineLauncherFile is the launcher every governance job of the generated lefthook.yml and the
@@ -36,7 +37,7 @@ var priorEngineLauncherDigests = map[string]string{
 // existing copy that is the current text is verified, an unedited earlier text is refreshed, and
 // an edited one is the repository's and is kept with a warning, --force included.
 func reconcileEngineLauncher(ctx context.Context, s *adoptSession) error {
-	_, err := s.scaffoldFile(ctx, scaffold{
+	sc := scaffold{
 		rel:       engineLauncherFile,
 		perm:      filePerm,
 		content:   []byte(engineLauncherScript),
@@ -44,6 +45,10 @@ func reconcileEngineLauncher(ctx context.Context, s *adoptSession) error {
 		verified:  "Existing hook engine launcher verified present",
 		refreshed: "Refreshed an unedited earlier Praetor hook engine launcher to the current text",
 		prior:     priorEngineLauncherDigests,
-	})
+	}
+	if runtime.GOOS != "windows" { // the jobs run it through sh, and a script with a #! line that nobody may run is a finding of linters
+		sc.executeAsRead = true
+	}
+	_, err := s.scaffoldFile(ctx, sc)
 	return err
 }

@@ -37,7 +37,8 @@ The policy is the one such a repository gets without configuring anything, per l
   formatting policy (black's default width) is checked by both tools; flake8 and E501 are
   limits, not formats. The hook sources are formatted by black alone, checked by flake8,
   and held to ruff's PLR rules (adopter ignore of PLR0913 and PLR2004 applied). The
-  interceptor and publication module also pass B905 and PLC0415. The
+  interceptor and publication module also pass B905 and PLC0415, and all of them
+  ruff's default rules. The
   checkpoint scripts adoption copies are held to ruff S603 and S607 with no per-file ignore,
   as an adopter's S rules read them: their one process start carries the dated waiver the
   engine's exceptions list records (with RUF100 so an adopter selecting RUF100 without S
@@ -101,7 +102,7 @@ SYSTEM_TOOLS = ("go", "gofmt", "shellcheck")
 # Lint names whose executable is not their own name.
 EXECUTABLE = {"ruff-check": "ruff", "ruff-format": "ruff", "ruff-plr": "ruff",
               "ruff-pairs-imports": "ruff", "ruff-process": "ruff", "ruff-ruf100": "ruff",
-              "go-vet": "go"}
+              "ruff-default": "ruff", "go-vet": "go"}
 # One lint run over a handful of small files; a hung tool must fail, not hang the gate.
 LINT_TIMEOUT_SECONDS = 120
 # Building and running the export compiles the registry's packages once.
@@ -157,6 +158,8 @@ PREVIOUS_CHECKPOINT_COMMON = (ROOT / "internal" / "adopt" / "testdata" / "checkp
 BLACK_LINE_LENGTH = 88
 # The Python release every managed script must run on (#845).
 RUFF_TARGET = "py312"
+# The oldest Python the hooks run on and the newest one an adopter targets.
+RUFF_TARGETS = ("py310", "py314")
 # The ruff codes of #845 that the Python template does not select.
 RUFF_EXTRA_RULES = ("S", "RUF", "PERF", "ASYNC", "C90")
 RUFF_TEMPLATE = ROOT / "templates" / "python" / "ruff.toml.tmpl"
@@ -496,6 +499,9 @@ class LintCase(unittest.TestCase):
             "ruff-process": [[executable, "check", *ruff[1:], "--select",
                               ",".join(RUFF_PROCESS_RULES), *paths]],
             "ruff-ruf100": [[executable, "check", *ruff[1:], "--select", "RUF100", *paths]],
+            # Each target an adopter may set: a rule such as UP036 reads it.
+            "ruff-default": [[executable, "check", *ruff[1:], "--target-version", target, "--ignore", "EXE001",
+                              "--extend-select", "ISC004,PIE810,SIM905,TRY004", *paths] for target in RUFF_TARGETS],
             "gofmt": [[executable, "-l", "."]],
             "gofumpt": [[executable, "-l", "."]],
             "go-vet": [[executable, "vet", f"./{directory}"] for directory in go_package_dirs(paths)],
@@ -627,6 +633,12 @@ class EmittedSourcesTest(LintCase):
         files = self.hooks(("block_evasion.py", "shell_words.py", "checkpoint_publication.py"))
         self.assertEqual(len(files), 3)
         self.assertLintPasses("ruff-pairs-imports", files)
+
+    def test_ruff_default_rules_accept_hook_python(self):
+        """Positive: an adopter without a selection of its own runs Ruff's default rules. Four that failed
+        here are named, since the default set changes with a release. EXE001 reads the file mode:
+        TestEmittedScripts_AreExecutable in internal/adopt."""
+        self.assertLintPasses("ruff-default", self.hooks((".py",)))
 
     def test_every_rendered_script_is_linted(self):
         """Negative (review of 08a2f7b40): shell_words.py was rendered and in no list here, so no linter read
@@ -780,6 +792,22 @@ class PolicyFixtureTest(LintCase):
         ):
             with self.subTest(rule=rule):
                 self.assertLintFails("ruff-pairs-imports", {"hook.py": script_text(path)}, rule)
+
+    def test_ruff_default_rules_reject_the_previous_renderings(self):
+        """Negative: the interceptor and the session module before this change."""
+        fixtures = ROOT / "internal" / "adopt" / "testdata"
+        for path, rules in (
+                (fixtures / "evasion" / "before-ruff-collections.block_evasion.py.txt", ("ISC004", "TRY004")),
+                (fixtures / "checkpoint" / "common_session" / "split-modules.common_session.py.txt", ("TRY004",))):
+            for rule in rules:
+                with self.subTest(path=path.name, rule=rule):
+                    self.assertLintFails("ruff-default", {"hook.py": script_text(path)}, rule)
+        words = 'WORDS = frozenset("! -p { do elif else if then time until while".split())\n'
+        self.assertLintFails("ruff-default", {"hook.py": words}, "SIM905")
+        block = "import sys\n\nif sys.version_info >= (3, 12):\n    FOUND = 1\nelse:\n    FOUND = 2\n"
+        self.assertLintFails("ruff-default", {"hook.py": block}, "UP036")
+        joined = "FOUND = name.startswith('a') or name.startswith('b')\n"
+        self.assertLintFails("ruff-default", {"hook.py": joined}, "PIE810")
 
     def test_ruff_process_rules_reject_a_second_process_start(self):
         source = ("import subprocess\n\n\ndef start(args):\n"

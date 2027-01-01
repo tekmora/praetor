@@ -64,6 +64,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"4d59e27c706b22d727038f98761485607de76e096822027b37506ccd9fe6074e": "checkpoint remote and base names judged by git check-ref-format",
 	},
 	checkpointCommon: {
+		"708526ab72134ed08ae455ec3e64bdda2000d341cdf3e02ff614fe59739526fd": "callback of rmtree named without a version block (Ruff UP036)",
 		"564d6b66ab96f0d0820344bbd2653c0474bffdfa0048099ce2fab6f2e4428fae": "scripts split into modules below 500 lines of code",
 		"d8fb517d19de74031ef5e8d30dc30631931266185af6e22068c0f10b3465d968": "worktree listing shares the caller budget and keeps what it found",
 		"92ac50ac2a6f94da0757fdd1a5b79c549ed3825e3ff9719aa74bcebd190cd86f": "own process result type and one suppressed process start under the Semgrep audit rule",
@@ -107,6 +108,7 @@ var priorCheckpointDigests = map[string]map[string]string{
 		"2633d97e2a94fe40fe3eaccc2ac7f2fa988cf262e7d179b7014589f48c9504d7": "scripts split into modules below 500 lines of code",
 	},
 	checkpointCommonSession: {
+		"68593b0b1b4ab54675be8b0b2a7120c989378bd2d58f288b9f0b51c7595e3e3e": "marker check that Ruff TRY004 passes",
 		"0672d8b9b8e3c159a7769aeb30c4b940b034210956d2132a617c0353884138d1": "scripts split into modules below 500 lines of code",
 	},
 	checkpointBase: {

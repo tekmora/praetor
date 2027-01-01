@@ -69,6 +69,9 @@ func TestAdopt_Positive_PriorEvasionHookRefreshedOnPlainRun(t *testing.T) {
 			// interceptor step alone (adoptOrStep, office-w19a-c1-adopt).
 			repoPath := newTestRepo(t, "evasion-"+style)
 			mustWrite(t, filepath.Join(repoPath, filepath.FromSlash(evasionHookFile)), existing)
+			if err := os.Chmod(filepath.Join(repoPath, filepath.FromSlash(evasionHookFile)), execPerm); err != nil {
+				t.Fatal(err) // without the execute bit the current text is no verified file (TestEmittedScripts_AreExecutable)
+			}
 			rep, err := adoptOrStep(t, AdoptOptions{LockSourceRoot: newAdoptLockSource(t), Path: repoPath},
 				name == names[0] && style == "lf", func(ctx context.Context, s *adoptSession) error { return reconcileEvasionHook(ctx, s, false) })
 			if err != nil {
