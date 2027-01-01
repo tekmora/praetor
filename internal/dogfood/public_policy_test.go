@@ -34,6 +34,43 @@ func adoptedPolicyFixture(t *testing.T, limit, lines int) (*PublicLoopReport, pu
 	return report, publicPolicyAnchor{Policy: item.Plan.EffectivePolicy, Scan: item.OriginalScan}
 }
 
+// strictAttemptProblem returns "" or what is wrong with the verification of one attempt under limit that has to find count old infractions.
+// The digest is the one of the policy that this attempt applied, as in validateRepairVerification. The digest of the plan differs when midnight
+// fell between the two, since adoption writes the day into the manifest.
+func strictAttemptProblem(attempt PublicAttempt, limit, count int) string {
+	check := attempt.Verification
+	switch {
+	case check.Scan.TotalInfractions != count || !check.BaselineVerified || !check.Ratchet.Passed:
+		return "strict legacy debt not preserved"
+	case check.PolicySHA256 != attempt.Adoption.EffectivePolicy.SHA256 || check.MaxFuncLOC != limit || len(check.BaselineSHA256) != 64:
+		return "policy/baseline evidence missing"
+	}
+	return ""
+}
+
+// Planted: a plan of the day before is no fault of the attempt, and a verification under another policy, limit or baseline is one.
+func TestStrictAttemptProblem_PlanOfTheDayBefore(t *testing.T) {
+	report, _ := adoptedPolicyFixture(t, 35, 40)
+	item := report.Results[0]
+	item.Plan.EffectivePolicy.SHA256 = strings.Repeat("a", 64)
+	if problem := strictAttemptProblem(item.Attempts[0], 35, 1); problem != "" {
+		t.Errorf("a plan of another day: %s", problem)
+	}
+	for name, plant := range map[string]func(*PublicVerification){
+		"policy":   func(check *PublicVerification) { check.PolicySHA256 = item.Plan.EffectivePolicy.SHA256 },
+		"limit":    func(check *PublicVerification) { check.MaxFuncLOC++ },
+		"baseline": func(check *PublicVerification) { check.BaselineSHA256 = "" },
+		"debt":     func(check *PublicVerification) { check.BaselineVerified = false },
+	} {
+		attempt, check := item.Attempts[0], *item.Attempts[0].Verification
+		plant(&check)
+		attempt.Verification = &check
+		if strictAttemptProblem(attempt, 35, 1) == "" {
+			t.Errorf("another %s is not named", name)
+		}
+	}
+}
+
 func TestPublicPolicyStrictLegacyAndLOCBoundary(t *testing.T) {
 	for _, test := range []struct{ limit, lines, count int }{{35, 40, 1}, {35, 35, 0}, {60, 40, 0}} {
 		t.Run(fmt.Sprintf("%d-of-%d", test.lines, test.limit), func(t *testing.T) {
@@ -43,12 +80,8 @@ func TestPublicPolicyStrictLegacyAndLOCBoundary(t *testing.T) {
 				t.Fatalf("incorrect original debt or stabilization: %+v", item)
 			}
 			for _, attempt := range item.Attempts {
-				check := attempt.Verification
-				if check.Scan.TotalInfractions != test.count || !check.BaselineVerified || !check.Ratchet.Passed {
-					t.Fatalf("strict legacy debt not preserved: %+v", check)
-				}
-				if check.PolicySHA256 != anchor.Policy.SHA256 || check.MaxFuncLOC != test.limit || len(check.BaselineSHA256) != 64 {
-					t.Fatalf("policy/baseline evidence missing: %+v", check)
+				if problem := strictAttemptProblem(attempt, test.limit, test.count); problem != "" {
+					t.Fatalf("%s: %+v", problem, attempt.Verification)
 				}
 			}
 			if item.Attempts[0].Adoption.LegacyDebtCount != test.count {
