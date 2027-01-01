@@ -166,7 +166,7 @@ CONFIG_FIELDS = frozenset(
     }
 )
 OPTIONAL_CONFIG_FIELDS = frozenset(
-    {"enforce_batch_scope", "require_checks", "required_checks"}
+    {"enforce_batch_scope", "require_checks", "required_checks", "target_branches"}
 )
 
 
@@ -191,23 +191,26 @@ def _validate_config(value, pairs):
         raise CheckpointError("checkpoint boolean fields must be booleans")
     _validate_review_policy(value)
     _validate_thresholds_and_refs(value)
+    _validate_target_branches(value)
     _validate_repository(value["repository"], value["branch_prefixes"])
     return value
 
 
-def _accepted_policy_name(value, field):
-    """Whether Git accepts the remote or base name of the policy.
+def _policy_name(value, name, field):
+    """Return name, a remote or branch of the policy, in the one spelling Git answers are read in.
 
-    A disabled policy publishes nothing. Stop still reads both names for its linked worktrees, as
-    one full ref that has to exist, and an unknown ref proves no landing. A check that cannot
-    answer therefore stops nothing there; a name Git refuses stays refused.
+    None is a name Git refuses. A disabled policy publishes nothing. Stop still reads its names
+    for its linked worktrees, as full refs that have to exist, and an unknown ref proves no
+    landing. A check that cannot answer therefore stops nothing there.
     """
     try:
-        return _valid_ref_name(value[field], remote=field == "remote")
+        if not _valid_ref_name(name, remote=field == "remote"):
+            return None
     except CheckpointError:
         if value["enabled"]:
             raise
-        return True
+    # JSON can spell the same Git bytes in two ways.
+    return os.fsdecode(os.fsencode(name))
 
 
 def _validate_thresholds_and_refs(value):
@@ -220,10 +223,20 @@ def _validate_thresholds_and_refs(value):
     ):
         raise CheckpointError("checkpoint thresholds are outside their bounds")
     for field in ("remote", "base"):
-        if not _accepted_policy_name(value, field):
+        value[field] = _policy_name(value, value[field], field)
+        if value[field] is None:
             raise CheckpointError(f"checkpoint {field} is not a valid Git name")
-        # JSON can spell the same Git bytes in two ways; keep the one Git answers are read in.
-        value[field] = os.fsdecode(os.fsencode(value[field]))
+
+
+def _validate_target_branches(value):
+    """Validate the branches beside base that pull requests merge into, at most 16 of them."""
+    names = value.get("target_branches", [])
+    if isinstance(names, list) and len(names) <= 16:
+        names = [_policy_name(value, name, "target_branches") for name in names]
+        if None not in names:
+            value["target_branches"] = names
+            return
+    raise CheckpointError("target_branches must hold at most 16 valid branch names")
 
 
 def _validate_repository(repo, prefixes):

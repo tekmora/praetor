@@ -544,7 +544,9 @@ def run_bounded(
     if capture_result:
         return ProcessResult(status, stdout, stderr)
     if status not in allowed:
-        raise HookError(f"{args[0]} exited {status}; checkpoint unverified")
+        # The cause keeps what the message leaves out, for a caller that knows the program.
+        failed = subprocess.CalledProcessError(status, args[0], stderr=stderr)
+        raise HookError(f"{args[0]} exited {status}; checkpoint unverified") from failed
     return stdout
 
 
