@@ -1,0 +1,2 @@
+type: fixed
+title: '`praetorctl go test`, the gate and `agent sandbox` no longer refuse a run because a loaded host needs more than 5 seconds to start the sandbox: the start probes try once more with 30 seconds, a test binary has 30 seconds to report in, and the messages name the limit'

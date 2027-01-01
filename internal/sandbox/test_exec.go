@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/cordanaLLM/praetor/internal/util"
 )
@@ -219,7 +218,7 @@ func (r Runner) publishCommand(bwrap string, command []string) (Invocation, erro
 	return Invocation{}, &UnavailableError{Facility: "container publish port range", Cause: err}
 }
 
-// probeLoopback checks that the chosen invocation starts a trivial command in its namespaces.
+// probeLoopback checks that the chosen invocation starts a trivial command in its namespaces (probeStart).
 func (r Runner) probeLoopback(ctx context.Context, invocation Invocation, command []string) error {
 	if r.ProbeBwrap != nil {
 		return r.ProbeBwrap(ctx)
@@ -228,11 +227,11 @@ func (r Runner) probeLoopback(ctx context.Context, invocation Invocation, comman
 	if err != nil {
 		return err
 	}
-	args := append([]string{}, invocation.Args[:len(invocation.Args)-len(command)]...)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	result, err := util.RunCommandBytes(ctx, "", invocation.Path, 4096, append(args, probeTarget)...)
-	return util.CommandDiagnostic(err, result.Stderr)
+	args := append(append([]string{}, invocation.Args[:len(invocation.Args)-len(command)]...), probeTarget)
+	return probeStart(ctx, r.probeLimits(), func(ctx context.Context) error {
+		result, err := util.RunCommandBytes(ctx, "", invocation.Path, 4096, args...)
+		return util.CommandDiagnostic(err, result.Stderr)
+	})
 }
 
 // RunLoopback runs only the compiled test binary in its namespace. The caller owns
