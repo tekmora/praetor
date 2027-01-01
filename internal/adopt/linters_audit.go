@@ -152,14 +152,14 @@ func checkGitleaksWorkflowLogOpts(fault *forge.FaultyGitleaksStep) error {
 
 func handleEmptyDeclared(entries []config.Exception) (string, error) {
 	if len(entries) > 0 {
-		return "", errors.New(staleExceptionEntries(declaredLintersGate, config.ExceptionRuleDeclaredLinters, "linter", entries, "policy declares no linters"))
+		return "", errors.New(staleDeclaredLinterEntries(entries, "the policy declares no linters"))
 	}
 	return "[PASS] " + declaredLintersGate + ": policy declares no linters; no workflow is required.", nil
 }
 
 func handleNoneApplicable(entries []config.Exception, skipLines []string) (string, error) {
 	if len(entries) > 0 {
-		return strings.Join(skipLines, "\n"), errors.New(staleExceptionEntries(declaredLintersGate, config.ExceptionRuleDeclaredLinters, "linter", entries, "policy declares no applicable linters"))
+		return strings.Join(skipLines, "\n"), errors.New(staleDeclaredLinterEntries(entries, "the policy declares no applicable linters"))
 	}
 	passMsg := "[PASS] " + declaredLintersGate + ": policy declares no applicable linters; no workflow is required."
 	if len(skipLines) > 0 {
@@ -635,7 +635,26 @@ func (j declaredLintersJudgement) failure() string {
 		}
 	}
 	if len(j.stale) > 0 {
-		lines = append(lines, staleExceptionEntries(declaredLintersGate, config.ExceptionRuleDeclaredLinters, "linter", j.stale, "the linters they name are run or not declared"))
+		lines = append(lines, staleDeclaredLinterEntries(j.stale, "the linter is run or no longer declared"))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// byHandWhenDeclined ends each remedy that names adoption for an entry of its own: the step that takes such an entry out can be declined.
+const byHandWhenDeclined = "or by hand where adoption.decline names working-dir-and-flavor"
+
+// staleDeclaredLinterEntries names each entry without a missing linter, why it is stale, its reason and what takes it out: adoption for one of
+// its own. A renewal clears none of them.
+func staleDeclaredLinterEntries(entries []config.Exception, why string) string {
+	lines := make([]string, 0, len(entries))
+	for i := 0; i < len(entries) && i < config.MaxExceptions; i++ {
+		entry := entries[i]
+		remedy := "remove this entry by hand"
+		if isAdoptionDeclaredLinterException(entry) {
+			remedy = "remove this entry with praetorctl adopt, " + byHandWhenDeclined
+		}
+		lines = append(lines, fmt.Sprintf("[FAIL] %s: the exceptions entry (rule %s, %s) is stale because %s; reason: %q; %s.",
+			declaredLintersGate, entry.Rule, entry.Target(), why, entry.Reason, remedy))
 	}
 	return strings.Join(lines, "\n")
 }

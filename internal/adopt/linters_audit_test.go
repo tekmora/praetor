@@ -20,7 +20,8 @@ var testToday = time.Date(2026, time.October, 12, 12, 0, 0, 0, time.UTC)
 func writeLinterFixtureFile(t *testing.T, dir, rel, content string) {
 	t.Helper()
 	p := filepath.Join(dir, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- fixture directory requires owner traversal for file writes
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		t.Fatalf("mkdir %s: %v", rel, err)
 	}
 	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
@@ -285,7 +286,8 @@ func TestAuditDeclaredLinters_ExceptionsLifecycle(t *testing.T) {
 		_, err := AuditDeclaredLinters(ctx, DeclaredLintersOptions{
 			RootDir: root, Policy: policy, Exceptions: exceptions, Today: testToday,
 		})
-		if err == nil || !strings.Contains(err.Error(), "excuse no linter") {
+		if err == nil || !strings.Contains(err.Error(), "stale because the linter") ||
+			!strings.Contains(err.Error(), "; remove this entry by hand.") {
 			t.Fatalf("expected stale exception to fail, got: %v", err)
 		}
 	})

@@ -600,6 +600,7 @@ func executeAdoptSteps(ctx context.Context, s *adoptSession) error {
 	}
 	reportIgnoredWrites(ctx, s)
 	verifyAgentContext(ctx, s, declined)
+	s.reportWorkflowRefusals(ctx)
 	return nil
 }
 

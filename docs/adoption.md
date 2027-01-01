@@ -1216,9 +1216,19 @@ the policy declares and the manifest holds no `HISS-11` entry, as a manifest an 
 does not, the run adds the entry a first adoption adds and warns that it did. An entry the
 manifest already declares, renewed or narrowed by hand, or expired, stands without renewal; a
 `declared-linters` entry is recorded the same way while its linter is missing and removed once a
-workflow runs the linter (`syncDeclaredLintersExceptions` and `withSupplyChainException` in
-`internal/adopt`, `TestAdopt_Readoption_RecordsTheSupplyChainGap`,
-`TestAdopt_DeclaredLintersReAdoptKeepsExpiredEntry`).
+workflow runs the linter only when adoption wrote the entry; hand-written entries remain for
+operator review. Adoption knows its own entries by their reason, `adoption scaffolds no CI job for ...`,
+and names each one it removes (`syncDeclaredLintersExceptions` in `internal/adopt`,
+`TestGeneratedDeclaredLinterLifecycleNamesRemovalAndPreservesHandWritten`).
+
+At its end an adoption judges the workflows of the repository as `praetorctl audit` does: workflow triggers,
+test timeouts, build warnings (HISS-10), the release token and the declared linters. Each refusal is a warning
+with the text of the audit, and the adoption still succeeds. A dry run names the gates that wait for the real
+run (`reportWorkflowRefusals`, `TestAdopt_OfflineAuditReportsRefusalThenClearsWithVet`,
+`TestAdopt_Boundary_DryRunNamesTheGatesThatWait`). The other gates run in the audit alone: most judge what adoption
+writes itself or need the forge, and some judge what the repository holds or declares by itself, such as a test that
+depends on the platform (HISS-21). Run `praetorctl audit` after the adoption to see those
+(`adoptionAnswers` in `cmd/standardsctl/audit_adoption_test.go` gives the reason for each).
 
 ### The baseline on a re-adoption
 

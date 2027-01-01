@@ -1,0 +1,3 @@
+type: fixed
+title: '`praetorctl adopt` names at once what `praetorctl audit` refuses in the workflows of the repository, and takes its own `declared-linters` entry out once a workflow runs the linter, unless `adoption.decline` skips that step. An entry written by hand, or one with a note of your own behind the text of adoption, stays now, and the audit says to remove it by hand'
+issue: '#2253'

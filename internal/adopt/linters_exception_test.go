@@ -136,7 +136,10 @@ jobs:
     steps:
       - run: gitleaks detect --verbose --log-opts="--full-history --all -m"
 `)
-	adoptWithSource(t, repoPath, source, true)
+	report := adoptWithSource(t, repoPath, source, true)
+	if !strings.Contains(strings.Join(report.Warnings, "\n"), "declared-linters entry for gitleaks removed") {
+		t.Fatalf("re-adoption did not name generated entry removal: %v", report.Warnings)
+	}
 	afterExceptions := readDeclaredLinterExceptions(t, repoPath)
 	for i := 0; i < len(afterExceptions) && i < config.MaxExceptions; i++ {
 		if afterExceptions[i].Tool == "gitleaks" {
@@ -146,6 +149,90 @@ jobs:
 	if len(afterExceptions) != initialCount-1 {
 		t.Fatalf("expected count %d after dropping gitleaks, got %d", initialCount-1, len(afterExceptions))
 	}
+}
+
+// Fresh adoption reports the same HISS-10 refusal the audit returns. Adding the missing vet step
+// and re-adopting removes the generated govet entry; the clean fixture has no new refusal.
+func TestAdopt_OfflineAuditReportsRefusalThenClearsWithVet(t *testing.T) {
+	repoPath := newTestRepo(t, "offline-audit-refusal")
+	mustWrite(t, filepath.Join(repoPath, "main.go"), "package main\n\nfunc main() {}\n")
+	mustWrite(t, filepath.Join(repoPath, ".github", "workflows", "ci.yml"), `on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: go build ./...
+`)
+	source := newLintersLockSource(t)
+	report := adoptWithSource(t, repoPath, source, false)
+	warnings := strings.Join(report.Warnings, "\n")
+	if !strings.Contains(warnings, "[FAIL] Build warnings (HISS-10):") || !strings.Contains(warnings, "praetorctl adopt") {
+		t.Fatalf("fresh adoption warnings = %q; want HISS-10 refusal and repair", warnings)
+	}
+	manifest := mustManifest(t, repoPath)
+	line, auditErr := AuditBuildWarnings(t.Context(), BuildWarningsOptions{
+		Root: repoPath, Exceptions: manifest.Exceptions, Today: time.Now(),
+	})
+	if auditErr == nil || !strings.Contains(warnings, auditErr.Error()) || line != "" {
+		t.Fatalf("adoption warning = %q; audit = %q, %v; want exact refusal", warnings, line, auditErr)
+	}
+
+	mustWrite(t, filepath.Join(repoPath, ".github", "workflows", "ci.yml"), `on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: go vet ./...
+      - run: go build ./...
+`)
+	report = adoptWithSource(t, repoPath, source, true)
+	warnings = strings.Join(report.Warnings, "\n")
+	if strings.Contains(warnings, "[FAIL] Build warnings (HISS-10):") || strings.Contains(warnings, "stale because the linter") {
+		t.Fatalf("re-adoption with vet retained refusal: %q", warnings)
+	}
+	for _, entry := range readDeclaredLinterExceptions(t, repoPath) {
+		if entry.Tool == "govet" {
+			t.Fatalf("generated govet entry remained after vet step: %+v", entry)
+		}
+	}
+}
+
+// TestAdopt_Boundary_DryRunNamesTheGatesThatWait judges no workflow in a dry run and says which gates wait. An entry the real run would take
+// out is named as such and stays.
+func TestAdopt_Boundary_DryRunNamesTheGatesThatWait(t *testing.T) {
+	repoPath, source := newTestRepo(t, "dry-run-gates"), newLintersLockSource(t)
+	mustWrite(t, filepath.Join(repoPath, "main.go"), "package main\n\nfunc main() {}\n")
+	ci := filepath.Join(repoPath, ".github", "workflows", "ci.yml")
+	mustWrite(t, ci, "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go build ./...\n")
+	adoptWithSource(t, repoPath, source, false)
+	mustWrite(t, ci, "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go vet ./...\n      - run: go build ./...\n")
+	before := mustRead(t, filepath.Join(repoPath, manifestFile))
+	report, err := Adopt(t.Context(), AdoptOptions{Path: repoPath, LockSourceRoot: source, DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	warnings := strings.Join(report.Warnings, "\n")
+	for _, want := range append(WorkflowGateNames(), "not judged in a dry run", "entry for govet would be removed") {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("the dry run does not say %q:\n%s", want, warnings)
+		}
+	}
+	if mustRead(t, filepath.Join(repoPath, manifestFile)) != before {
+		t.Error("the dry run changed the manifest")
+	}
+	report = adoptWithSource(t, repoPath, source, false)
+	if warnings := strings.Join(report.Warnings, "\n"); !strings.Contains(warnings, "entry for govet removed") || strings.Contains(warnings, "[FAIL]") {
+		t.Errorf("a plain adoption after it:\n%s", warnings)
+	}
+}
+
+func mustManifest(t *testing.T, repoPath string) *config.Manifest {
+	t.Helper()
+	manifest, err := config.DecodeManifest([]byte(mustRead(t, filepath.Join(repoPath, manifestFile))))
+	if err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	return manifest
 }
 
 func newLintersLockSource(t *testing.T) string {
@@ -272,9 +359,9 @@ func reconcileLintersEdgeCases() []reconcileLintersCase {
 	today := time.Date(2026, time.October, 10, 12, 0, 0, 0, time.UTC)
 	linter := config.DeclaredLinter{Name: "gitleaks", Source: "facet security:high"}
 	missing := []config.DeclaredLinter{linter}
-	liveA := config.Exception{Rule: config.ExceptionRuleDeclaredLinters, Tool: "gitleaks", Category: "D", Reason: "first live", Expires: "2026-10-20"}
+	liveA := config.Exception{Rule: config.ExceptionRuleDeclaredLinters, Tool: "gitleaks", Category: "D", Reason: adoptionLinterReason + "gitleaks declared by first live" + adoptionLinterRemedy, Expires: "2026-10-20"}
 	liveB := config.Exception{Rule: config.ExceptionRuleDeclaredLinters, Tool: "gitleaks", Category: "D", Reason: "second live", Expires: "2026-11-20"}
-	expA := config.Exception{Rule: config.ExceptionRuleDeclaredLinters, Tool: "gitleaks", Category: "D", Reason: "first expired", Expires: "2026-10-09"}
+	expA := config.Exception{Rule: config.ExceptionRuleDeclaredLinters, Tool: "gitleaks", Category: "D", Reason: adoptionLinterReason + "gitleaks declared by first expired" + adoptionLinterRemedy, Expires: "2026-10-09"}
 	expB := config.Exception{Rule: config.ExceptionRuleDeclaredLinters, Tool: "gitleaks", Category: "D", Reason: "second expired", Expires: "2026-10-05"}
 	supply := config.Exception{Rule: config.ExceptionRuleSupplyChain, Path: ".github/workflows/release.yml", Category: "D", Reason: "release gap", Expires: "2026-12-01"}
 	return []reconcileLintersCase{
