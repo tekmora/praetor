@@ -1,0 +1,2 @@
+type: changed
+title: 'The Go package reuse audit records why `standards-mcp` keeps its own protocol code: the official MCP Go SDK v1.9.1 stops at a malformed message and changes large request ids'

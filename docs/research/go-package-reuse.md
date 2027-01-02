@@ -13,7 +13,7 @@ The gap audit provides concrete workloads: loss-prone Markdown state; duplicated
 | Priority | Workload | Direction | Why this order |
 | --- | --- | --- | --- |
 | 1 | State preservation and strict artifacts | Repair lossless state writes; evaluate Go 1.27 json/v2 for the shared decoder | Reproduced data loss and ambiguous evidence undermine every automated loop. This slice can stay within the existing dependency policy. |
-| 2 | MCP protocol maintenance | Compare the official Go SDK behind Praetor's existing tool/policy functions | Protocol framing, capabilities and transport evolution are expensive custom responsibilities; a thin adapter can preserve domain logic. |
+| 2 | MCP protocol maintenance | Measured on 2027-01-01 and not adopted; see [the measurement](#measured-result-sdk-v191-not-adopted) | Protocol framing, capabilities and transport evolution are expensive custom responsibilities; a thin adapter can preserve domain logic. |
 | 3 | Shared source analysis | Unify in-memory analysis and policy, using x/tools only for capabilities requiring typed Go analysis | Four real parity failures show that duplicated engines are already diverging. A generic analyzer framework cannot decide HISS semantics by itself. |
 | 4 | Forge coverage | Isolated SDK/spec-generator differential comparison, then one provider adapter | Provider implementations and caller wiring are incomplete, and the generic runtime proposal also creates maintenance. Compare exact required operations before building either broadly. |
 | 5 | Provider model execution | One official SDK adapter under existing execution limits | Reuse can reduce wire-format drift, but default retries, response fields and error handling must be made explicit. Evaluation/promotion remains Praetor-owned. |
@@ -176,7 +176,7 @@ Versions below were resolved on 2026-09-12 from maintainer releases or Go module
 
 | Candidate and exact module pin | Release/module date | Required Go | Declared direct / indirect | License inspected | Fit judgment |
 | --- | ---: | ---: | ---: | --- | --- |
-| `github.com/modelcontextprotocol/go-sdk v1.7.0` | 2026-07-28 | 1.25.0 | 8 / 3 | Transition from MIT to Apache-2.0; docs CC BY 4.0 | Preferred MCP migration candidate; root policy amendment needed |
+| `github.com/modelcontextprotocol/go-sdk v1.7.0` | 2026-07-28 | 1.25.0 | 8 / 3 | Transition from MIT to Apache-2.0; docs CC BY 4.0 | Measured at v1.9.1 on 2027-01-01 and not adopted; see [the measurement](#measured-result-sdk-v191-not-adopted) |
 | `github.com/mark3labs/mcp-go v1.0.0` | 2026-09-02 | 1.25.5 | 7 / 6 | MIT | Credible alternate, protocol-version coverage differs |
 | `github.com/google/go-github/v91 v91.0.0` | 2026-09-03 | 1.26.0 | 2 / 0 | BSD-3-Clause | Strongest scoped GitHub typed client/oracle |
 | `github.com/getkin/kin-openapi v0.149.0` | 2026-08-28 | 1.25 | 6 / 7 | MIT | Approved offline parser, not a runtime SDK |
@@ -199,7 +199,23 @@ The pinned license file describes a transition: new contributions are Apache-2.0
 
 **mcp-go v1.0.0.** Its pinned documentation advertises MCP `2025-11-25`, with older-version compatibility, and stdio, SSE and Streamable HTTP transports. Do not infer support for the July 2026 revision solely because its release date is newer. It supplies useful OAuth protected-resource metadata and localhost/DNS-rebinding controls; CORS is configurable. Task concurrency defaults to unlimited unless a maximum is configured, so resource policy still belongs to the application. Release[^37], pinned behavior/options[^38], module[^39], MIT license[^40].
 
-**Judgment:** choose one runtime SDK after a compatibility matrix, not both. Prefer the official SDK for current protocol coverage and maintainer alignment. Use mcp-go as an independent client in the isolated conformance harness where useful. Neither choice is authorized as a new shipped root dependency by the existing ADRs.
+**Judgment:** choose one runtime SDK after a compatibility matrix, not both. Prefer the official SDK for current protocol coverage and maintainer alignment. Use mcp-go as an independent client in the isolated conformance harness where useful. Neither choice is authorized as a new shipped root dependency by the existing ADRs. The measurement below settles the question for `standards-mcp` until its trigger is met.
+
+#### Measured result: SDK v1.9.1 not adopted
+
+Checked on 2027-01-01 with SDK v1.9.1[^158] against `standards-mcp` at commit `6f6e483e6`. Adoption required unchanged tests, an identical transcript and a refusal of malformed input. A minimal SDK server and the current server each read the same 16 lines on standard input, and three results break those conditions:
+
+| Input | `standards-mcp` | Minimal SDK server |
+| --- | --- | --- |
+| A message without the `jsonrpc` member | Answers -32600 and serves the next message | Exits; later requests get no answer |
+| `ping` with id `12345678901234567890` | Returns the same id | Returns id `-9223372036854775808` |
+| `initialize` without `params` | Succeeds | Answers -32600 |
+
+The SDK server also answers an unknown tool with -32602 instead of -32601, and adds `ttlMs` and `cacheScope` to the `tools/list` result.
+
+The protocol code an SDK could replace is 896 lines: `transport.go` and the dispatch part of `server.go` in `cmd/standards-mcp`. The tool code stays either way. The size of an adapter that repairs the differences was not measured.
+
+**Decision:** keep the current protocol code. Reopen the question when a client needs Streamable HTTP or a protocol version newer than `2024-11-05`, and repeat the comparison with the SDK release current at that time.
 
 ### GitHub: typed SDK versus specification tooling
 
@@ -545,3 +561,4 @@ Version and source observations were checked on 2026-09-12. Linked release, modu
 [^155]: go.dev. [design rationale](https://go.dev/blog/osroot). Accessed 2026-09-12.
 [^156]: spf13/afero. [Maintainer project](https://github.com/spf13/afero). Accessed 2026-09-12.
 [^157]: go.dev. [Go vulnerability management](https://go.dev/doc/security/vuln/). Accessed 2026-09-12.
+[^158]: modelcontextprotocol/go-sdk. [Release v1.9.1](https://github.com/modelcontextprotocol/go-sdk/releases/tag/v1.9.1). Accessed 2027-01-01.
