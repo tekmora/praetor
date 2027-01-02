@@ -5,10 +5,13 @@
 package dogfood
 
 import (
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -80,9 +83,14 @@ const adoptedBundle, adoptedFrame = ".devcontainer/", ".devcontainer/praetor-sou
 // adoptedBaseline records the time and the commit beside the findings.
 const adoptedBaseline = ".standards-baseline.json"
 
+// adoptedManifest holds the day each exception of adoption expires on, and manifestExpiry finds it.
+const adoptedManifest = ".standards.yaml"
+
+var manifestExpiry = regexp.MustCompile(`(?m)^(\s+expires: )"\d{4}-\d{2}-\d{2}"$`)
+
 // requireSameAdoption adopts the upstream of opts again, from sourceFixture, and refuses a difference between the files that
 // leaves and the files of adopted, which came from this checkout. Below adoptedBundle the names count, of the baseline the
-// findings, of every other file the content.
+// findings, of the manifest all but the days, of every other file the content.
 func requireSameAdoption(t *testing.T, opts PublicLoopOptions, adopted string) {
 	t.Helper()
 	opts.SourceRoot, opts.ArtifactDir = sourceFixture(t), filepath.Join(t.TempDir(), "evidence")
@@ -110,7 +118,77 @@ func adoptedTree(t *testing.T, dir string) publicTree {
 		t.Errorf("%s: no bootstrap was captured", dir)
 	}
 	maps.DeleteFunc(tree, func(name, _ string) bool { return strings.HasPrefix(name, adoptedFrame) })
+	tree[adoptedManifest] = undatedEntry(tree[adoptedManifest], publicRead(t, filepath.Join(dir, adoptedManifest)))
 	return tree
+}
+
+// undatedEntry is the entry of a manifest in a publicTree with text, the days left out, in place of its digest. The mode stays, and so does the
+// whole entry of a link.
+func undatedEntry(entry, text string) string {
+	mode, _, _ := strings.Cut(entry, ":")
+	if mode == "symlink" {
+		return entry
+	}
+	return mode + ":" + undatedManifest(text)
+}
+
+// undatedManifest is text without the days its exceptions expire on: adoption counts them from the day it runs.
+func undatedManifest(text string) string {
+	return manifestExpiry.ReplaceAllString(text, "${1}a day")
+}
+
+// Planted: two adoptions with midnight between them counted as different. Negative: any other difference still counts, one of the mode and a
+// link in place of the file included.
+func TestAdoptedTree_LeavesOutTheDaysAlone(t *testing.T) {
+	const first = "exceptions:\n  - rule: \"HISS-11\"\n    reason: \"until 2027-04-01\"\n    expires: \"2027-04-01\"\n"
+	entry := func(text string, change func(path string) error) string {
+		dir := t.TempDir()
+		// nosemgrep: go.lang.correctness.permissions.file_permission.incorrect-default-permission -- a fixture directory needs the owner search bit; 0o700 is least privilege
+		if err := os.Mkdir(filepath.Join(dir, ".devcontainer"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		publicWrite(t, filepath.Join(dir, filepath.FromSlash(adoptedFrame+"000.b64")), "frame", 0o600)
+		manifest := filepath.Join(dir, adoptedManifest)
+		publicWrite(t, manifest, text, 0o600)
+		if change != nil {
+			if err := change(manifest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return adoptedTree(t, dir)[adoptedManifest]
+	}
+	want := entry(first, nil)
+	if got := entry(strings.Replace(first, `expires: "2027-04-01"`, `expires: "2027-04-02"`, 1), nil); got != want {
+		t.Errorf("another day: %s", got)
+	}
+	for _, other := range []string{strings.Replace(first, "HISS-11", "HISS-10", 1), strings.Replace(first, "until 2027-04-01", "until 2027-04-02", 1),
+		strings.Replace(first, `    expires: "2027-04-01"`+"\n", "", 1)} {
+		if entry(other, nil) == want {
+			t.Errorf("no difference seen in %s", other)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return // no execute bit, and a link needs a right of its own
+	}
+	// Two links to files of the same text are as different as their targets.
+	linked := func(target string) string {
+		return entry(first, func(path string) error {
+			return errors.Join(os.Rename(path, path+target), os.Symlink(adoptedManifest+target, path))
+		})
+	}
+	if linked(".one") == linked(".two") {
+		t.Error("another target of a link is not seen")
+	}
+	for name, change := range map[string]func(string) error{
+		"mode": func(path string) error { return os.Chmod(path, 0o400) },
+		"link": func(path string) error {
+			return errors.Join(os.Rename(path, path+".own"), os.Symlink(adoptedManifest+".own", path))
+		},
+	} {
+		if entry(first, change) == want {
+			t.Errorf("another %s is not seen", name)
+		}
+	}
 }
 
 // adoptedFindings are the findings of the baseline adoption left in dir.
