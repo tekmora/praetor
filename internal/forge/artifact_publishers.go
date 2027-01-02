@@ -174,8 +174,9 @@ type credentialUse struct{ secret, token bool }
 const maxWorkflowNodes = 1 << 17
 
 // skippedWhole reports a step that never runs and leaves nothing behind that does: its condition is the literal false, and it runs a script or an
-// action of tokenSafeActions. Any other action can have a part that runs at the start of the job whatever the step says (pre:, which has a
-// condition of its own: ActionManager.cs of actions/runner), and that part is given the inputs of the step and the token.
+// action of tokenSafeActions. An action of a repository can have a part that runs at the start of the job whatever the step says (pre:, which has
+// a condition of its own: ActionManager.cs of actions/runner), and that part is given the inputs of the step and the token. A local action and
+// an image have none, and count all the same.
 func skippedWhole(condition, uses string) bool {
 	return ghworkflow.NeverRuns(condition) && (uses == "" || slices.Contains(tokenSafeActions, actionPath(uses)))
 }

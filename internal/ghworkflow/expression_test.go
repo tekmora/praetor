@@ -15,7 +15,7 @@ func TestExpressionTruth_Decided(t *testing.T) {
 			"true", "!false", "!!true", "1", "-1", ".5", "0xff", "0o17", "'false'", "'0'", "' '", "Infinity", "!NaN", "!''", "!null",
 			"true || github.actor", "github.actor || true", "always() || 1", "(false || true) && 'x'", "!(github.actor && false)", "!false && 2",
 			"1 == 1", "1 == '1'", "1 == '0x1'", "true == 1", "null == ''", "null == 0", "'A' == 'a'", "'b' > 'A'", "1 < 2", "2 >= 2", "1 != 2",
-			"NaN != NaN", "'x' != 0", "-1 < 0", "1e3 == 1000", "0xffffffff == -1", "'1e999' == Infinity", "'infinity' > 0", "'+INFINITY' == Infinity", "'-infinity' < 0", "'ä' == 'ä'", "1 < 2 == true", "!1 == false", "'it''s' == 'IT''S'",
+			"NaN != NaN", "'x' != 0", "-1 < 0", "1e3 == 1000", "0xffffffff == -1", "'1e999' == Infinity", "'infinity' > 0", "'+INFINITY' == Infinity", "'-infinity' < 0", "'ä' == 'ä'", "!('\u0130nfinity' > 0)", "'\u0130nfinity' != Infinity", "1 < 2 == true", "!1 == false", "'it''s' == 'IT''S'",
 			"false && false || true", "true || true && false", "fromJSON('[1]')[0] || true", "contains(github.ref, ')') || true",
 		},
 		falsy: {

@@ -1220,7 +1220,7 @@ workflow runs the linter only when adoption wrote the entry; hand-written entrie
 operator review. The `HISS-11` entry that adoption wrote goes too, once no workflow can publish an artifact
 ([a repository without artifacts](guides/releasing.md#a-repository-without-artifacts)), unless it also
 excuses a container image reference. Adoption knows its own entries by their reason: a `declared-linters` one
-starts with `adoption scaffolds no CI job for`, a `HISS-11` one with `adoption found the release workflows
+starts with `adoption scaffolds no CI job for` and ends as adoption wrote it, a `HISS-11` one with `adoption found the release workflows
 short of the declared supply chain`. It names each one it removes. A dry run reads the workflows as they are
 on disk, so it does not name an entry that only the refreshed workflows make needless (`syncDeclaredLintersExceptions` in `internal/adopt`,
 `TestGeneratedDeclaredLinterLifecycleNamesRemovalAndPreservesHandWritten`).

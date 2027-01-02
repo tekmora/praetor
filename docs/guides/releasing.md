@@ -318,7 +318,8 @@ The first workflow that could publish brings the whole declaration back. Each of
 - whatever it cannot decide, such as a permission that an expression fills in
 
 A job whose condition is the literal `false` counts for nothing here, and so does such a step when it runs a script or one of the actions on
-the list above. Any other action in it still counts: it can have a `pre:` part, which runs at the start of the job whatever the step says.
+the list above. Any other action in it still counts: one of a repository can have a `pre:` part, which runs at the start of the job whatever
+the step says.
 Every other condition counts as one that can hold. A workflow
 of another repository that is called without secrets and with a token that may only read has nothing to publish with either: an environment
 secret that the caller does not pass is empty there

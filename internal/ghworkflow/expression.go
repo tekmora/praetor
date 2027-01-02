@@ -311,12 +311,12 @@ func numberOf(value any) float64 {
 
 // textNumber reads a decimal number, 0x and 0o with the 32 bits that the runner gives them, and the words for infinity in any case.
 func textNumber(text string) float64 {
-	switch strings.ToLower(text) {
-	case "":
+	switch { // EqualFold, since ToLower makes an i of the Turkish capital with a dot, and .NET does not
+	case text == "":
 		return 0
-	case "infinity", "+infinity":
+	case strings.EqualFold(text, "infinity"), strings.EqualFold(text, "+infinity"):
 		return math.Inf(1)
-	case "-infinity":
+	case strings.EqualFold(text, "-infinity"):
 		return math.Inf(-1)
 	}
 	if decimalNumber.MatchString(text) {
