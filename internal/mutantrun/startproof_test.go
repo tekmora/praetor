@@ -174,6 +174,16 @@ func TestRunnerControlWithoutBoxStart(t *testing.T) {
 	if !errors.Is(err, ErrNoBox) || !strings.Contains(err.Error(), "bwrap: no room") {
 		t.Fatalf("err = %v, want no box with its words", err)
 	}
+	// Planted: the error of a box that does not start left out the devices it was to have, and no report follows that names them.
+	spec := validSpecFixture()
+	spec.Devices = []string{"/dev/planted"}
+	repo := createFixtureRepo(t)
+	_, caseErr := runner.runMutants(t.Context(), repo, t.TempDir(), spec)
+	for name, err := range map[string]error{"control": runner.runControls(t.Context(), repo, t.TempDir(), spec), "first case": caseErr} {
+		if !errors.Is(err, ErrNoBox) || !strings.Contains(err.Error(), `with devices ["/dev/planted"]`) {
+			t.Errorf("%s: err = %v, want no box and its devices", name, err)
+		}
+	}
 }
 
 // A test may look at the permissions of its files.
