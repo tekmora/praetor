@@ -49,6 +49,18 @@ const (
 type shellFrame struct {
 	ctx         shellContext
 	line, depth int
+	place       shellPlace
+}
+
+// shellPlace is how far one context, the script or a substitution, has read its command.
+type shellPlace struct {
+	// word is the offset of the latest word.
+	word int
+	// later is true past the first word that no command follows: [[ is an argument there.
+	later bool
+	// test is 0 outside [[ ... ]] and, inside, 1 more than the parentheses open in it. Two
+	// parentheses group there; anywhere else they open arithmetic, where << is a shift.
+	test int
 }
 
 // shellHeredoc is a here-document whose body is still to be read.
@@ -59,12 +71,19 @@ type shellHeredoc struct {
 	commandDepth int
 	// line is the line of the operator.
 	line int
+	// offset is the byte offset of the operator, set by a code reader.
+	offset int
 }
 
 // shellLexer carries the cross-line state of one script.
 type shellLexer struct {
 	stack []shellFrame
 	word  bool
+	// base is the place of the script itself; each frame holds its own.
+	base shellPlace
+	// testGroups reads two parentheses inside [[ ... ]] as grouping. Only ReadShellScript sets it: a [[ taken for a test by mistake turns
+	// a shift into a here-document, and the scanner and the command guards would lose the commands below it.
+	testGroups bool
 	// at is the number of the physical line being read, counted from 1.
 	at int
 	// pending holds here-documents until a shell newline in their command context.
@@ -94,6 +113,7 @@ func (l *shellLexer) line(text string) (string, bool) {
 		continued := i == len(text)-1 && text[i] == '\\' && shellReadsCommands(l.top())
 		i = l.step(text, i, &b)
 		if continued {
+			l.place().later = true // the next line goes on in the same command
 			return b.String(), false
 		}
 	}
@@ -101,11 +121,13 @@ func (l *shellLexer) line(text string) (string, bool) {
 	return b.String(), false
 }
 
-// startBodies activates pending here-documents at a newline token in their command context.
+// startBodies activates pending here-documents at a newline token in their command context,
+// where a new command starts.
 func (l *shellLexer) startBodies() {
 	if !shellReadsCommands(l.top()) {
 		return
 	}
+	l.place().later = false
 	depth := len(l.stack)
 	keep := l.pending[:0]
 	for _, h := range l.pending {
@@ -243,6 +265,9 @@ func (l *shellLexer) code(text string, i int, b *strings.Builder) int {
 	if l.startsComment(c) {
 		return len(text)
 	}
+	if l.testGroups {
+		l.follow(text, i)
+	}
 	l.word = strings.IndexByte(" \t;&|()<>", c) < 0
 	switch c {
 	case '\\':
@@ -263,6 +288,60 @@ func (l *shellLexer) code(text string, i int, b *strings.Builder) int {
 	}
 	b.WriteByte(text[i])
 	return i + 1
+}
+
+// place returns the place of the context that reads commands on top of the stack.
+func (l *shellLexer) place() *shellPlace {
+	if frame := l.top(); frame != nil {
+		return &frame.place
+	}
+	return &l.base
+}
+
+// follow moves the place over the byte at i, before the lexer reads it. A regular expression
+// such as ^((v)?[0-9]+)$ needs it: its parentheses are no arithmetic. A [[ that may be an
+// argument opens no test: a shift read as a document would hide the commands below it. A word
+// that goes on from an expansion of an earlier line can still be misjudged, see testGroups.
+func (l *shellLexer) follow(text string, i int) {
+	place := l.place()
+	switch text[i] {
+	case ' ', '\t':
+		// A word that began on an earlier line starts with the end of its quote: no opener.
+		place.later = place.later || l.word && !shellOpeners[text[min(place.word, i):i]]
+	case ';', '&', '|':
+		// >& and >| redirect. A line that starts with a sign goes on, perhaps with one of them.
+		place.later = i == 0 || strings.IndexByte("<>", text[i-1]) >= 0
+	case '(', ')', '<', '>':
+		place.later = true
+		place.group(text[i])
+	default:
+		if !l.word {
+			place.begin(text, i)
+		}
+	}
+}
+
+// group counts a parenthesis inside a test. One that closes more than the test opened ends
+// it: the [[ was a pattern or an array element.
+func (p *shellPlace) group(c byte) {
+	switch {
+	case p.test == 0:
+	case c == '(':
+		p.test++
+	case c == ')':
+		p.test--
+	}
+}
+
+// begin takes the word that starts at i.
+func (p *shellPlace) begin(text string, i int) {
+	p.word = i
+	switch rest := text[i:]; {
+	case strings.HasPrefix(rest, "]]"):
+		p.test = 0
+	case !p.later && (strings.HasPrefix(rest, "[[ ") || strings.HasPrefix(rest, "[[\t")):
+		p.test = 1
+	}
 }
 
 // startsComment reports whether the character c begins a shell comment given the current lexer state.
@@ -370,11 +449,11 @@ func (l *shellLexer) heredoc(text string, i int) int {
 	return i + width
 }
 
-// paren reads a parenthesis: (( opens an arithmetic command, and inside a command substitution
-// the parentheses are counted so its own closing one is found.
+// paren reads a parenthesis: (( opens an arithmetic command outside a test, and inside a
+// command substitution the parentheses are counted so its own closing one is found.
 func (l *shellLexer) paren(text string, i int, b *strings.Builder) int {
 	frame := l.top()
-	if text[i] == '(' && strings.HasPrefix(text[i+1:], "(") {
+	if text[i] == '(' && strings.HasPrefix(text[i+1:], "(") && l.place().test == 0 {
 		l.push(shellArithCommand)
 		b.WriteString("((")
 		return i + 2

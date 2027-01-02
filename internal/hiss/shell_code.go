@@ -90,9 +90,7 @@ func (r *shellCodeReader) read(emit func(int, string)) {
 	for r.physical < len(r.lines) && !r.lex.misread {
 		start := r.physical
 		if len(r.lex.bodies) > 0 {
-			line := r.lines[start]
-			r.lex.bodyLine(line.raw, line.spliced)
-			r.finishLine()
+			r.bodyLine(start)
 		} else {
 			code := r.scanLine()
 			if emit != nil {
@@ -145,7 +143,12 @@ func (r *shellCodeReader) advanceSplices(at int) {
 // scanToken steps the lexer over the next token at index i, updating words and returning the next index.
 func (r *shellCodeReader) scanToken(text string, i int, code *strings.Builder) int {
 	depth, length, before := len(r.lex.stack), code.Len(), r.lex.top()
+	pending := len(r.lex.pending)
+	r.lex.at = r.physical + 1
 	next := min(r.lex.step(text, i, code), len(text))
+	if len(r.lex.pending) > pending {
+		r.lex.pending[pending].offset = r.lines[r.physical].rawStart + i - r.lines[r.physical].start
+	}
 	if r.words != nil {
 		part := r.lines[r.physical]
 		if r.words.arguments != nil && shellExpansionAt(text[i:], before, r.lex.top(), len(r.lex.stack) > depth) {

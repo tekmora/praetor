@@ -522,9 +522,11 @@ func decodePythonEscapes(value string) (string, error) {
 	return out.String(), nil
 }
 
+// simpleEscapes are the one-letter escapes Python strings and printf formats share.
+var simpleEscapes = map[byte]byte{'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '\'': '\'', '"': '"'}
+
 func appendPythonEscape(out *strings.Builder, value string) (int, error) {
-	simple := map[byte]byte{'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '\'': '\'', '"': '"'}
-	if decoded, ok := simple[value[0]]; ok {
+	if decoded, ok := simpleEscapes[value[0]]; ok {
 		out.WriteByte(decoded)
 		return 1, nil
 	}

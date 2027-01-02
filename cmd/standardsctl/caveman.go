@@ -247,8 +247,7 @@ func visitedFlags(flags *flag.FlagSet) map[string]bool {
 
 func cavemanCheckInputs(ctx context.Context, stdin io.Reader, request cavemanCheckRequest) ([]cavemanInput, string, error) {
 	if !request.configured {
-		inputs, err := readCavemanCheckInputs(ctx, stdin, request)
-		return inputs, "", err
+		return readCavemanCheckInputs(ctx, stdin, request)
 	}
 	if len(request.args) != 0 || request.explicit["kind"] || request.explicit["surface"] ||
 		request.explicit["ext"] || request.explicit["selector"] {
@@ -258,11 +257,23 @@ func cavemanCheckInputs(ctx context.Context, stdin io.Reader, request cavemanChe
 	if err != nil {
 		return nil, "", err
 	}
-	inputs, _, err := configuredCavemanInputs(ctx, request.root, policy)
+	inputs, result, err := configuredCavemanInputs(ctx, request.root, policy)
 	if err != nil || !policy.Sources.DeclaresNone() {
-		return inputs, "", err
+		return inputs, skippedShellCalls(result.Sources), err
 	}
 	return nil, declaredNoSources(policy.Sources) + "; nothing to check.\n", nil
+}
+
+// skippedShellCalls lists every command of a shell source whose output is not linted, with
+// its line and reason, so none passes unseen.
+func skippedShellCalls(sources []cavemansource.Source) string {
+	var out strings.Builder
+	for _, source := range sources {
+		if source.NotApplicable != "" && source.Format == config.SourceFormatShell {
+			fmt.Fprintf(&out, "%s:%d: SKIPPED %s\n", source.Path, source.Line, source.Provenance())
+		}
+	}
+	return out.String()
 }
 
 // declaredNoSources names a register.sources contract that declares no text, with its reason,
@@ -330,31 +341,31 @@ func cavemanSourceInputs(policy config.RegisterPolicy, declared []cavemansource.
 	return inputs, nil
 }
 
-func readCavemanCheckInputs(ctx context.Context, stdin io.Reader, request cavemanCheckRequest) ([]cavemanInput, error) {
+func readCavemanCheckInputs(ctx context.Context, stdin io.Reader, request cavemanCheckRequest) ([]cavemanInput, string, error) {
 	extensions, err := parseCavemanExtensions(request.extensions)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	paths, err := expandCavemanPaths(ctx, request.args, extensions)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	markdown, sources, err := partitionCavemanPaths(ctx, stdin, request, paths)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(sources) == 0 {
-		return markdown, nil
+		return markdown, "", nil
 	}
 	result, err := cavemansource.ExtractInputs(ctx, request.root, sources)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	extracted, err := filterCavemanSources(ctx, request.root, result.Sources)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return append(markdown, extracted...), nil
+	return append(markdown, extracted...), skippedShellCalls(result.Sources), nil
 }
 
 // partitionCavemanPaths reads Markdown files, compiled context files and stdin directly and

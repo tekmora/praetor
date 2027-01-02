@@ -115,7 +115,7 @@ func TestExtractDeclaredNegative(t *testing.T) {
 	}{
 		"python named escape":    {config.SourceFormatPython, `print("block: \N{ESCAPE}")`, "named Python Unicode escapes"},
 		"shell interpolation":    {config.SourceFormatShell, `echo "block: $reason"`, "output unverified"},
-		"shell command position": {config.SourceFormatShell, `if true; then echo "$reason"; fi`, "command position unsupported"},
+		"shell command position": {config.SourceFormatShell, `xargs echo "block."`, "command position unsupported"},
 		"heredoc expansion":      {config.SourceFormatShell, "cat <<EOF\nblock: \\$reason\nEOF", "output unverified"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1520,8 +1520,9 @@ func writeJSONSource(t *testing.T, root, path string, value any) {
 }
 
 func TestDecodePrintfEscapesRuntime(t *testing.T) {
+	// A format reads at most three octal digits: bash prints \0123 as \012 and 3.
 	got, err := decodePrintfEscapes(`\\\n\e\0123`)
-	if err != nil || got != "\\\n\x1bS" {
+	if err != nil || got != "\\\n\x1b\n3" {
 		t.Fatalf("decodePrintfEscapes() = %q, %v", got, err)
 	}
 	if _, err := decodePrintfEscapes(`before\cafter`); err == nil || !strings.Contains(err.Error(), "early termination") {

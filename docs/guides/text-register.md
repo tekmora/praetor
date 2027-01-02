@@ -1262,9 +1262,64 @@ The fixtures, including the harness the 462e3f3a release wrote, are in
 `internal/adopt/absent_harness_rebind_test.go` and
 `internal/paperclip/prior_test.go`.
 
-`shell` extracts static quoted `echo`, bounded `%s` `printf`, here-document
-output, and exact trailing `>&2` or `1>&2` redirection. Shell expansion and
-interpolated here-documents fail as unverified instead of disappearing.
+`shell` reads a `.sh` hook command by command and takes as agent text what the
+script itself writes to stdout or stderr, plus every here-document. What it
+cannot verify fails the file; what it leaves out is listed.
+
+**Agent text.**
+
+- `printf`: the format is the text. It must be one quoted word that expands
+  nothing. Each argument must be one quoted word; a value only the running
+  script knows (`"$var"`, `"${var}"`, `"$1"`, `"$(cmd)"`) reads as the fixed
+  placeholder `{value}` in the lint and in the digest. The format is reused and
+  missing arguments are empty (or `0`), as `printf` does; a list such as
+  `"${items[@]}"` must be the last argument. Escapes read as bash reads them.
+- `echo`: static quoted words, with an optional `-n`. A variable in an `echo` at
+  this position is refused; write `printf 'blocked: %s\n' "$x"` instead.
+- Here-documents: the body as written. An unquoted delimiter with `$`, a
+  backquote or a backslash in the body is refused.
+
+```bash
+printf 'blocked: destructive command\n\n    %s\n' "$cmd" >&2   # text: "... {value}"
+```
+
+**Refused.** A format with an expansion or `$'...'`; an unquoted or
+concatenated argument; an expansion outside the closed list of plain values, such as
+`"${why:-no reason was given}"`, `"${host:-$other}"` or `"${x/a/b}"` (length, an empty default or one of digits
+and signs, a cut prefix or suffix, case, offset and `@Q` are on the list); static text that `printf` writes in
+another form, as `%05d`, `%q` and `%.3s` do; `echo` or `printf` run by another program
+(`xargs echo`, `command printf`); a here-string with static text that a command
+may print (`cat <<< 'blocked'`); an open quote or here-document.
+
+**Not seen.** A here-string inside a substitution, as in `x=$(cat <<< 'blocked')`, is
+neither refused nor listed: the value that later prints it reads as `{value}`. The message that bash prints for
+`: "${1:?no file given}"` is not seen either, nor is the padding of a width such as `%-20s`.
+
+**Skipped, and listed.** A call whose output is not agent text counts as not
+applicable. `caveman check` prints one `SKIPPED` line for it with its file, line
+and reason:
+
+| Reason | The call |
+| :--- | :--- |
+| `command-substitution` | stands inside `$(...)` or backquotes |
+| `process-substitution` | stands inside `<(...)` |
+| `redirected-file` | writes to a file, `/dev/null` or a closed stdout |
+| `variable` | is `printf -v` |
+| `piped-redirected` | feeds a pipeline that ends in a file |
+| `piped-consumer` | feeds `grep -q`, `read`, `mapfile`, `wc`, a checksum tool, `cmp` or `sponge` |
+| `piped-data` | feeds a pipe and has no text of its own, only values |
+| `pattern-or-array-word` | is a `case` pattern or an array element |
+| `deferred-code` | sits in a string given to `trap`, `eval` or `sh -c` |
+| `parameter-expansion` | sits inside `${...}` or `$((...))` |
+
+The same call is agent text when it writes to stderr (`>&2`, `/dev/stderr`), to
+`/dev/tty` or to another descriptor, also from inside a substitution. A pipe
+into any other command keeps static text as agent text, because that command may
+print it. A redirection on a surrounding group, loop or function is not
+followed: the call stays agent text. A function whose output its caller captures
+is read where it stands, as agent text. Skipped calls are numbered apart
+(`shell-skipped:NNN`), so they move no selector of the agent text. Fixtures for
+each rule in both directions are in `internal/cavemansource/shell_test.go`.
 
 `python` recognizes `print`, `agent_message`, `sys.stderr.write`,
 `sys.stdout.write`, `sys.stdout.buffer.write`, and `stream.write`. It decodes
