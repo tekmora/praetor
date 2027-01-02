@@ -46,6 +46,9 @@ func (r Runner) Run(ctx context.Context, repoDir string, spec Spec) (report Repo
 	if err := closeDescriptorsOnExec(); err != nil {
 		return Report{}, &NoBoxError{Reason: "keep open files out of the box", Cause: err}
 	}
+	if err := checkDevices(spec.Devices); err != nil {
+		return Report{}, err
+	}
 	absRepo, err := ValidateRepoPaths(ctx, repoDir, spec)
 	if err != nil {
 		return Report{}, err
@@ -69,7 +72,24 @@ func (r Runner) Run(ctx context.Context, repoDir string, spec Spec) (report Repo
 	if err != nil {
 		return Report{}, err
 	}
-	return summarizeCases(results), nil
+	report = summarizeCases(results)
+	report.Devices = slices.Clone(spec.Devices)
+	return report, nil
+}
+
+// checkDevices refuses a name of the specification that is no character device here: a missing node, a folder, a link, or a block device,
+// through which a mutated command could write to a disk. ValidateSpec judged the names.
+func checkDevices(devices []string) error {
+	for i := 0; i < len(devices) && i < sandbox.MaxDevices; i++ {
+		info, err := os.Lstat(devices[i])
+		if err != nil {
+			return fmt.Errorf("mutant spec devices[%d]: %w", i, err)
+		}
+		if info.Mode()&os.ModeCharDevice == 0 {
+			return fmt.Errorf("mutant spec devices[%d]: %q is no character device", i, devices[i])
+		}
+	}
+	return nil
 }
 
 // removeScratch removes a folder of the runner. A command may have taken the right to write from a folder in it, so where the first try
@@ -186,7 +206,7 @@ func (r Runner) runControls(ctx context.Context, absRepo, scratchBase string, sp
 	commands := distinctCommands(spec.Cases)
 	for i := 0; i < len(commands) && i < MaxCases; i++ {
 		controlDir := filepath.Join(scratchBase, fmt.Sprintf("control-%02d", i))
-		err := r.runOneControl(ctx, absRepo, controlDir, spec.Copy, commands[i], spec.TimeoutSeconds)
+		err := r.runOneControl(ctx, absRepo, controlDir, spec, commands[i])
 		freeScratch(controlDir)
 		var startErr *boxStartError
 		if errors.As(err, &startErr) {
@@ -200,24 +220,32 @@ func (r Runner) runControls(ctx context.Context, absRepo, scratchBase string, sp
 }
 
 // runOneControl fills controlDir with an unchanged copy, runs command there and returns an error unless it exits 0 within its timeout.
-func (r Runner) runOneControl(ctx context.Context, absRepo, controlDir string, copyList, command []string, timeoutSec int) error {
+func (r Runner) runOneControl(ctx context.Context, absRepo, controlDir string, spec Spec, command []string) error {
 	if err := util.MkdirSecure(controlDir, 0); err != nil {
 		return fmt.Errorf("create control workspace: %w", err)
 	}
-	if err := copyWorkspace(ctx, absRepo, controlDir, copyList); err != nil {
+	if err := copyWorkspace(ctx, absRepo, controlDir, spec.Copy); err != nil {
 		return fmt.Errorf("populate control workspace: %w", err)
 	}
-	status, code, detail, err := r.executeCaseCommand(ctx, controlDir, command, timeoutSec)
+	status, code, detail, err := r.executeCaseCommand(ctx, controlDir, command, spec)
 	if err != nil {
 		return err
 	}
 	if status == StatusTimeout {
-		return fmt.Errorf("unchanged control command %v timed out after %ds", command, timeoutSec)
+		return fmt.Errorf("unchanged control command %v%s timed out after %ds", command, withDevices(spec.Devices), spec.TimeoutSeconds)
 	}
 	if status != StatusSurvived {
-		return fmt.Errorf("unchanged control command %v failed (exit %d): %s", command, code, detail)
+		return fmt.Errorf("unchanged control command %v%s failed (exit %d): %s", command, withDevices(spec.Devices), code, detail)
 	}
 	return nil
+}
+
+// withDevices names the devices of a run behind its command, for an error that no report follows.
+func withDevices(devices []string) string {
+	if len(devices) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" with devices %q", devices)
 }
 
 // copyWorkspace fills the folder of one command. Its time is its own: a slow copy is no timeout of the command.
@@ -234,7 +262,7 @@ func (r Runner) runMutants(ctx context.Context, absRepo, scratchBase string, spe
 	started := false
 	for i := 0; i < len(spec.Cases) && i < MaxCases; i++ {
 		caseDir := filepath.Join(scratchBase, fmt.Sprintf("case-%02d", i))
-		res, err := r.runOneMutant(ctx, absRepo, caseDir, spec.Copy, spec.Cases[i], spec.TimeoutSeconds)
+		res, err := r.runOneMutant(ctx, absRepo, caseDir, spec, spec.Cases[i])
 		freeScratch(caseDir)
 		if err != nil {
 			var startErr *boxStartError
@@ -264,11 +292,11 @@ func appendBoxFailureResults(results []CaseResult, cases []Case, reason string) 
 
 // runOneMutant copies the paths into caseDir, applies the mutation of c and runs its command. A mutation that cannot be applied gives
 // status invalid and runs nothing.
-func (r Runner) runOneMutant(ctx context.Context, absRepo, caseDir string, copyList []string, c Case, timeoutSec int) (CaseResult, error) {
+func (r Runner) runOneMutant(ctx context.Context, absRepo, caseDir string, spec Spec, c Case) (CaseResult, error) {
 	if err := util.MkdirSecure(caseDir, 0); err != nil {
 		return CaseResult{}, fmt.Errorf("create case workspace %q: %w", c.Name, err)
 	}
-	if err := copyWorkspace(ctx, absRepo, caseDir, copyList); err != nil {
+	if err := copyWorkspace(ctx, absRepo, caseDir, spec.Copy); err != nil {
 		return CaseResult{}, fmt.Errorf("populate case workspace %q: %w", c.Name, err)
 	}
 	invalidReason, err := applyMutation(caseDir, c)
@@ -281,7 +309,7 @@ func (r Runner) runOneMutant(ctx context.Context, absRepo, caseDir string, copyL
 		base.Reason = invalidReason
 		return base, nil
 	}
-	status, code, detail, err := r.executeCaseCommand(ctx, caseDir, c.Command, timeoutSec)
+	status, code, detail, err := r.executeCaseCommand(ctx, caseDir, c.Command, spec)
 	if err != nil {
 		return CaseResult{}, err
 	}
@@ -342,15 +370,16 @@ func cpuSecondsForTimeout(defaultCPU uint64, timeoutSec int) uint64 {
 	return max(defaultCPU, uint64(timeoutSec)*2)
 }
 
-// executeCaseCommand runs command in a mutant box over workspace under the timeout and classifies its end. A box that gives no start proof
+// executeCaseCommand runs command in a mutant box over workspace, with the timeout and the devices of spec, and classifies its end. A box that gives no start proof
 // is an error, not a verdict.
-func (r Runner) executeCaseCommand(ctx context.Context, workspace string, command []string, timeoutSec int) (Status, int, string, error) {
+func (r Runner) executeCaseCommand(ctx context.Context, workspace string, command []string, spec Spec) (Status, int, string, error) {
+	timeoutSec := spec.TimeoutSeconds
 	boxSpec, err := sandbox.LaneProfile("mutant", nil)
 	if err != nil {
 		return "", 0, "", &NoBoxError{Reason: "mutant sandbox profile", Cause: err}
 	}
 	boxSpec.Workspace = workspace
-	boxSpec.Command = slices.Clone(command)
+	boxSpec.Devices = slices.Clone(spec.Devices)
 	boxSpec.Limits.CPUSeconds = cpuSecondsForTimeout(boxSpec.Limits.CPUSeconds, timeoutSec)
 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)

@@ -41,6 +41,8 @@ func DefaultLimits() Limits {
 // Commands run with no inherited environment. The zero network mode disables networking. Runner
 // prepares DNS for egress; pure Build callers must supply a generated DNSConfig.
 // SocketMasks belongs to Build. Runner finds the sockets of the host itself and refuses a list of the caller.
+// Devices names single nodes below /dev that the box gets beside its private ones, in host-read-only mode alone. Nothing of the host's
+// /dev is there without it.
 // HasLib64 reports whether /usr/lib64 exists on the host. When nil, the host is inspected.
 type Spec struct {
 	Workspace          string
@@ -48,6 +50,7 @@ type Spec struct {
 	HostReadOnly       bool
 	ReadOnlyBinds      []Bind
 	SocketMasks        []SocketMask
+	Devices            []string
 	Environment        []Variable
 	PassEnvironment    []string
 	Network            NetworkMode
@@ -213,6 +216,9 @@ func hostReadOnlyFilesystemArguments(spec Spec, limits Limits) []string {
 		"--size", size, "--tmpfs", "/run",
 		mode, spec.Workspace, spec.Workspace,
 	)
+	for i := 0; i < len(spec.Devices); i++ {
+		args = append(args, "--dev-bind", spec.Devices[i], spec.Devices[i])
+	}
 	for i := 0; i < len(spec.ReadOnlyBinds); i++ {
 		bind := spec.ReadOnlyBinds[i]
 		args = append(args, "--ro-bind", bind.Source, bind.Target)
@@ -256,7 +262,42 @@ func validateSpec(s Spec, b Binaries) error {
 	if err := validateBinds(s.ReadOnlyBinds); err != nil {
 		return err
 	}
-	return validateSocketMasks(s)
+	return errors.Join(validateSocketMasks(s), validateDevices(s))
+}
+
+// MaxDevices bounds the device nodes of one box.
+const MaxDevices = 16
+
+// ownDevices are the names bwrap puts into a private /dev (setup_newroot, SETUP_MOUNT_DEV), so a node of the host must not cover them.
+var ownDevices = []string{"null", "zero", "full", "random", "urandom", "tty", "console", "ptmx", "pts", "shm", "stdin", "stdout", "stderr", "fd", "core"}
+
+// validateDevices refuses devices without host-read-only mode, and names that ValidateDevices refuses.
+func validateDevices(s Spec) error {
+	if !s.HostReadOnly && len(s.Devices) > 0 {
+		return errors.New("sandbox devices require host-read-only mode")
+	}
+	return ValidateDevices(s.Devices)
+}
+
+// ValidateDevices refuses more than MaxDevices names, and one that repeats, is no clean path below /dev or is a name the box has itself.
+// Whether it is a device at all is for the caller to look up: Build reads no file.
+func ValidateDevices(devices []string) error {
+	if len(devices) > MaxDevices {
+		return fmt.Errorf("sandbox allows at most %d devices", MaxDevices)
+	}
+	for i, device := range devices {
+		name, below := strings.CutPrefix(device, "/dev/")
+		if !below || !absolutePath(device) {
+			return fmt.Errorf("sandbox device %q must be a clean path below /dev", device)
+		}
+		if first, _, _ := strings.Cut(name, "/"); slices.Contains(ownDevices, first) {
+			return fmt.Errorf("sandbox device %q is one the box has of its own", device)
+		}
+		if slices.Contains(devices[:i], device) {
+			return fmt.Errorf("sandbox repeats device %q", device)
+		}
+	}
+	return nil
 }
 
 // validateHostReadOnly refuses a workspace on a reserved mount and a bind target on /var/tmp, or on or below /run or the workspace.

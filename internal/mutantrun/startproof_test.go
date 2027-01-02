@@ -20,10 +20,11 @@ import (
 	"github.com/cordanaLLM/praetor/internal/util"
 )
 
-// The start script runs in every shell that a host may have as /bin/sh, hands on each word and keeps the exit code.
+// The start script runs in every shell that a host may have as /bin/sh, hands on each word and the input, and keeps the exit code. Planted (CI on
+// 2428): the shell of BusyBox takes a setsid of its own, which has no --wait, and the box did not start.
 func TestBoxStartScript(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the box needs Linux, and this host has no /bin/sh")
+	if runtime.GOOS != "linux" {
+		t.Skip("the box needs Linux, and this host has no setsid of util-linux")
 	}
 	ran := 0
 	for _, shell := range [][]string{{"/bin/sh"}, {"/bin/dash"}, {"/bin/bash"}, {"/usr/bin/busybox", "sh"}} {
@@ -45,17 +46,85 @@ func assertStartScript(t *testing.T, shell []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv := append(slices.Clone(shell), proof.command([]string{"/bin/sh", "-c", `printf '%s|' "$@"; echo loud >&2; exit 7`, "x", "a b", "", "*"})[1:]...)
+	argv := append(slices.Clone(shell), proof.command([]string{"/bin/sh", "-c", `cat; printf '%s|' "$@"; echo loud >&2; exit 7`, "x", "a b", "", "*"})[1:]...)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
+	ctx, err = util.WithCommandStdin(ctx, []byte("in|"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, runErr := util.RunCommandBytes(ctx, "", argv[0], maxOutputBytes, argv[1:]...)
 	watch := proof.watch(&util.TailBuffer{Limit: maxOutputBytes})
 	if _, err := watch.Write(result.Stderr); err != nil {
 		t.Fatal(err)
 	}
 	var exit exitCodeError
-	if !errors.As(runErr, &exit) || exit.ExitCode() != 7 || string(result.Stdout) != "a b||*|" || !watch.started || watch.text() != "loud\n" {
+	if !errors.As(runErr, &exit) || exit.ExitCode() != 7 || string(result.Stdout) != "in|a b||*|" || !watch.started || watch.text() != "loud\n" {
 		t.Errorf("%v: err=%v out=%q started=%t stderr=%q", shell, runErr, result.Stdout, watch.started, watch.text())
+	}
+	argv = append(slices.Clone(shell), proof.command([]string{"/bin/sh", "-c", "kill -9 $$"})[1:]...)
+	if _, runErr = util.RunCommandBytes(ctx, "", argv[0], maxOutputBytes, argv[1:]...); !errors.As(runErr, &exit) || exit.ExitCode() != 137 {
+		t.Errorf("%v: a command that a signal ended: %v, want exit code 137", shell, runErr)
+	}
+}
+
+// Planted (review): a command that a shell starts in the background ignores SIGINT and SIGQUIT, so a case that should die of one of them survived.
+// The command ignores what a command without the start script ignores.
+func TestBoxStartScript_KeepsTheSignals(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the box needs Linux")
+	}
+	proof, err := newStartProof()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	mask := []string{"/bin/sh", "-c", "grep '^Sig[BI]' /proc/self/status"}
+	plain, err := util.RunCommandBytes(ctx, "", mask[0], maxOutputBytes, mask[1:]...)
+	if err != nil || !strings.Contains(string(plain.Stdout), "SigIgn:") {
+		t.Fatalf("%v, %q", err, plain.Stdout)
+	}
+	argv := proof.command(mask)
+	if started, err := util.RunCommandBytes(ctx, "", argv[0], maxOutputBytes, argv[1:]...); err != nil || string(started.Stdout) != string(plain.Stdout) {
+		t.Errorf("signals of the command: %v, %q, want %q", err, started.Stdout, plain.Stdout)
+	}
+}
+
+// A command word that starts with a dash is no option of setsid: nothing of that name runs. Planted: --version printed the one of setsid
+// and ended with 0, so the case counted as survived.
+func TestBoxStartScript_Boundary_DashedCommand(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the box needs Linux")
+	}
+	proof, err := newStartProof()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	argv := proof.command([]string{"--version"})
+	result, runErr := util.RunCommandBytes(ctx, "", argv[0], maxOutputBytes, argv[1:]...)
+	if runErr == nil || !strings.Contains(string(result.Stderr), proof.token) {
+		t.Errorf("err=%v out=%q err=%q", runErr, result.Stdout, result.Stderr)
+	}
+}
+
+// Without setsid the box did not start: a command that could not run is no killed case.
+func TestBoxStartScript_Negative_NoSetsid(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the box needs Linux")
+	}
+	proof, err := newStartProof()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	argv := append([]string{"-i", "PATH=" + t.TempDir()}, proof.command([]string{"/bin/echo", "ran"})...)
+	result, runErr := util.RunCommandBytes(ctx, "", "/usr/bin/env", maxOutputBytes, argv...)
+	if runErr == nil || strings.Contains(string(result.Stderr), proof.token) || strings.Contains(string(result.Stdout), "ran") {
+		t.Errorf("err=%v out=%q err=%q", runErr, result.Stdout, result.Stderr)
 	}
 }
 
