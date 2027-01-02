@@ -503,7 +503,7 @@ exceptions:
     expires: "2027-03-22"
   - rule: "HISS-19"
     path: ".github/workflows/portability.yml"
-    fingerprint: "65cc775b31e1"
+    fingerprint: "92ac49ec96b2"
     category: "D"
     reason: "category D: repeated workflow block between .github/workflows/portability.yml and .github/workflows/portability.yml until extracted (#161)"
     entered: "2026-11-22"

@@ -6,6 +6,7 @@ package forge
 
 import (
 	"bytes"
+	"cmp"
 	"os"
 	"path/filepath"
 	"slices"
@@ -136,6 +137,66 @@ func TestPortabilityTiming_CheckReadsTheFile(t *testing.T) {
 		_, err := util.RunCommandStream(t.Context(), "", "bash", nil, &out, 1<<20, "-c", script)
 		if (err == nil) != tc.want || strings.Contains(out.String(), "::error::") == tc.want {
 			t.Errorf("%s: %v\n%s", name, err, out.String())
+		}
+	}
+}
+
+// establishedActions are the local actions from before this rule. The youngest is test-toolchain, on main since 25 December 2026: a branch from
+// before it has to take main in. No later action belongs here.
+var establishedActions = []string{"changed-paths", "go-cache", "praetor-adopt", "test-toolchain"}
+
+// olderBranchProblems names each step of a job that ends it on a branch without one of its local actions. The workflow of a pull request comes from
+// the merge with main, and the files from the head where the checkout names one. So an action that is new on main is missing on each branch from
+// before, unless the step asks for its file first. Any checkout with a ref counts, since an output can hold the head as well.
+func olderBranchProblems(job ghworkflow.Job) (problems []string) {
+	pinned := false
+	for _, step := range job.Steps {
+		ref := step.With["ref"]
+		pinned = pinned || strings.HasPrefix(step.Uses, "actions/checkout@") && ref != nil && ref != ""
+		folder, local := strings.CutPrefix(step.Uses, "./")
+		if !pinned || !local || slices.Contains(establishedActions, strings.TrimPrefix(folder, ".github/actions/")) {
+			continue
+		}
+		if strings.Contains(step.If, "||") || !strings.Contains(step.If, "&& hashFiles('"+folder+"/action.yml') != ''") {
+			problems = append(problems, cmp.Or(step.Name, step.Uses))
+		}
+	}
+	return problems
+}
+
+// Planted: #2421 gave both platform jobs a new local action, and pull requests from before it turned red at that step, with all their tests passed.
+// Positive: every job of the engine asks first, or uses an established action.
+func TestWorkflowsKeepOlderBranchesGreen(t *testing.T) {
+	checkout := ghworkflow.Step{Uses: "actions/checkout@v7", With: map[string]any{"ref": "${{ github.event.pull_request.head.sha || github.sha }}"}}
+	asks := "${{ !cancelled() && hashFiles('.github/actions/fresh/action.yml') != '' }}"
+	for name, tc := range map[string]struct {
+		steps []ghworkflow.Step
+		want  string // the problems, a blank between two
+	}{
+		"a new action":              {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh"}}, "x"},
+		"asks for another file":     {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/other", If: asks}}, "x"},
+		"asks first":                {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: asks}}, ""},
+		"an established one":        {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/go-cache"}}, ""},
+		"a step without a name":     {[]ghworkflow.Step{checkout, {Uses: "./.github/actions/fresh"}, {Name: "x", Uses: "./.github/actions/other"}}, "./.github/actions/fresh x"},
+		"a head from an output":     {[]ghworkflow.Step{{Uses: "actions/checkout@v7", With: map[string]any{"ref": "${{ steps.head.outputs.sha }}"}}, {Name: "x", Uses: "./.github/actions/fresh"}}, "x"},
+		"an action elsewhere":       {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./tools/fresh"}}, "x"},
+		"another way in":            {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: strings.Replace(asks, "!cancelled()", "always() || x", 1)}}, "x"},
+		"files of the merge itself": {[]ghworkflow.Step{{Uses: "actions/checkout@v7"}, {Name: "x", Uses: "./.github/actions/fresh"}}, ""},
+	} {
+		if got := strings.Join(olderBranchProblems(ghworkflow.Job{Steps: tc.steps}), " "); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+	workflows, _ := engineWorkflows(t)
+	for file, text := range workflows {
+		spec, err := ghworkflow.Parse(text)
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		for id, job := range spec.Jobs {
+			for _, step := range olderBranchProblems(job) {
+				t.Errorf("%s, job %s, step %q: its action is missing on older branches: add && hashFiles('.github/actions/NAME/action.yml') != '' to its condition", file, id, step)
+			}
 		}
 	}
 }
