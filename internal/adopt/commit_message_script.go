@@ -14,6 +14,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cordanaLLM/praetor/internal/contextopt"
+	"github.com/cordanaLLM/praetor/internal/lefthookconfig"
+	"github.com/cordanaLLM/praetor/internal/strictjson"
 	"github.com/cordanaLLM/praetor/internal/util"
 	"go.yaml.in/yaml/v3"
 )
@@ -82,11 +85,16 @@ func (s *adoptSession) warnCommitMessageSourceDir() {
 		commitMessageScriptName, commitMessageScriptFile, path.Join(folders.source, "commit-msg", commitMessageScriptName))
 }
 
-// auditCommitMessageScript fails when rootDir's lefthook.yml runs the commit-msg script and lefthook would find none: it then
-// refuses every commit. A lefthook.yml without that job, or one that does not parse, needs no script.
-func auditCommitMessageScript(rootDir string) error {
-	parsed := readLefthookSettings(filepath.Join(rootDir, lefthookFile))
-	if !lefthookJobs(parsed)["commit-msg/scripts/"+commitMessageScriptName] {
+// auditCommitMessageScript fails when a file of the lefthook configuration of rootDir, whose main file is there, runs the commit-msg
+// script and lefthook would find none: it then refuses every commit. Where a part of the configuration is not read, a source_dir can stand
+// there (SourceDirOpen), so a script that is not found is no proof: the governance audit does not count such a configuration as verified.
+func auditCommitMessageScript(ctx context.Context, rootDir string) error {
+	read, err := lefthookconfig.Load(ctx, rootDir)
+	if err != nil {
+		return err
+	}
+	holder := commitMessageScriptHolder(read)
+	if holder == "" || read.SourceDirOpen {
 		return nil
 	}
 	folders := lefthookScriptFolders(rootDir)
@@ -94,8 +102,69 @@ func auditCommitMessageScript(rootDir string) error {
 		return nil
 	}
 	return fmt.Errorf("%s runs the commit-msg script %s, and lefthook finds none at %s, so it refuses every commit; "+
-		"run `%s adopt`, and where a source_dir of your own is set, copy %s there", lefthookFile, commitMessageScriptName,
+		"run `%s adopt`, and where a source_dir of your own is set, copy %s there", holder, commitMessageScriptName,
 		path.Join(folders.source, "commit-msg", commitMessageScriptName), util.PraetorCLI, commitMessageScriptFile)
+}
+
+// commitMessageScriptHolder returns the first file with a job below commit-msg that runs the commit-msg script, at any depth, and "" where none
+// has one or the job is proven off. It is proven off where one file alone sets commit-msg and does not start the job: by skip: true, only: false
+// or a tag excluded as text. A second file can switch it on again, in more ways than the audit could follow, so the script is needed then.
+func commitMessageScriptHolder(read *lefthookconfig.Configuration) string {
+	setters, names := read.Setting("commit-msg"), map[string]bool{}
+	for _, part := range setters {
+		names[part.Name] = true // one file can be read twice, and says the same both times
+	}
+	for _, part := range setters {
+		if !hasCommitMessageScriptJob(part.Parsed["commit-msg"]) {
+			continue
+		}
+		starts := slices.ContainsFunc(lefthookconfig.Active(part.Parsed, "commit-msg"), func(started lefthookconfig.Started) bool {
+			name, script := strings.CutPrefix(started.Path(), "commit-msg/scripts/")
+			return script && isCommitMessageScript(name)
+		})
+		if starts || len(names) > 1 {
+			return part.Name
+		}
+	}
+	return ""
+}
+
+// isCommitMessageScript reports whether lefthook, which joins the name of a script with the folder of the hook, runs the commit-msg script for name.
+func isCommitMessageScript(name string) bool {
+	return path.Join("commit-msg", name) == path.Join("commit-msg", commitMessageScriptName)
+}
+
+// maxHookJobs bounds the jobs and groups of one hook that hasCommitMessageScriptJob reads (HISS-02).
+const maxHookJobs = 1 << 16
+
+// hasCommitMessageScriptJob reports whether what a file sets for the hook names the script as a key of its scripts: or as the script: of a job, in
+// a group at any depth too. Only the places lefthook reads count.
+func hasCommitMessageScriptJob(section any) bool {
+	hook := valueAs[map[string]any](section)
+	for name := range valueAs[map[string]any](hook["scripts"]) {
+		if isCommitMessageScript(name) {
+			return true
+		}
+	}
+	pending := slices.Clone(valueAs[[]any](hook["jobs"]))
+	for i := 0; i < len(pending) && i < maxHookJobs; i++ {
+		job := valueAs[map[string]any](pending[i])
+		if isCommitMessageScript(valueAs[string](job["script"])) {
+			return true
+		}
+		group := valueAs[map[string]any](job["group"])
+		pending = append(pending, valueAs[[]any](group["jobs"])...)
+	}
+	return false
+}
+
+// valueAs returns value when it is a T, and the zero T otherwise.
+func valueAs[T any](value any) T {
+	if typed, ok := value.(T); ok {
+		return typed
+	}
+	var none T
+	return none
 }
 
 // lefthookFolders are the folders lefthook reads scripts from: the source_dir and source_dir_local in effect, and from, the
@@ -205,7 +274,7 @@ func extendedLefthookFiles(root string, settings map[string]any) []string {
 }
 
 // firstLefthookConfig returns the first configuration file of names that exists under root, in lefthook's order (every name per
-// extension, internal/config/loader.go of lefthook 2.1.14), with its settings. A .jsonc file with comments reads as empty.
+// extension, internal/config/loader.go of lefthook 2.1.14), with its settings.
 func firstLefthookConfig(root string, names []string) (string, map[string]any) {
 	for _, extension := range []string{".yml", ".yaml", ".json", ".jsonc", ".toml"} {
 		for _, name := range names {
@@ -218,17 +287,26 @@ func firstLefthookConfig(root string, names []string) (string, map[string]any) {
 	return "", nil
 }
 
-// readLefthookSettings parses the lefthook configuration at full, TOML by its extension and YAML, of which JSON is a part,
-// otherwise. A file it cannot read or parse has no settings: lefthook itself reports it.
+// maxLefthookJSONDepth bounds the nesting of a JSON configuration, far above what lefthook reads.
+const maxLefthookJSONDepth = 64
+
+// readLefthookSettings parses the lefthook configuration at full by its extension, as lefthookconfig.Load does. A file it cannot read or parse has no settings: lefthook itself reports it.
 func readLefthookSettings(full string) map[string]any {
 	data, err := readRepoFile(full)
 	if err != nil {
 		return nil
 	}
 	var parsed map[string]any
-	if strings.HasSuffix(full, ".toml") {
+	switch filepath.Ext(full) {
+	case ".toml":
 		err = util.DecodeTOML(full, data, &parsed)
-	} else {
+	case ".json", ".jsonc":
+		options := strictjson.Options{MaxBytes: contextopt.MaxSourceBytes, MaxDepth: maxLefthookJSONDepth, Names: strictjson.ExactNames}
+		if filepath.Ext(full) == ".jsonc" {
+			options.Dialect = strictjson.JSONC
+		}
+		err = strictjson.Decode(data, &parsed, options)
+	default:
 		err = yaml.Unmarshal(data, &parsed)
 	}
 	if err != nil {

@@ -108,10 +108,10 @@ func AuditGitHookConfig(ctx context.Context, manifest *config.Manifest, rootDir 
 	if err != nil {
 		return GitHookConfig{}, fmt.Errorf("[FAIL] Git hook audit failed: %w", err)
 	}
-	if err := auditCommitMessageScript(rootDir); err != nil {
-		return GitHookConfig{}, fmt.Errorf("[FAIL] %w", err)
-	}
 	if found {
+		if err := auditCommitMessageScript(ctx, rootDir); err != nil {
+			return GitHookConfig{}, fmt.Errorf("[FAIL] %w", err)
+		}
 		return auditLefthookFirst(ctx, rootDir, main)
 	}
 	return auditWithoutMain(ctx, rootDir)

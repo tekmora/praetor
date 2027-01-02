@@ -997,13 +997,15 @@ A configuration whose `pre-push` starts `pushed-checks.sh` with `runner: sh` and
 does, is verified when that script, `python.sh`, `hooks.py` and the modules it imports
 (`checks.py`, `common.py`, `common_gitenv.py`, `common_process.py`, `common_session.py`,
 `common_tools.py`, `privacy.py`, `toolchain.py`) hold the text of the running release, with LF or
-CRLF line endings, no other file sets `pre-push`, and the command guard is in place. Otherwise it is
-unverified and the line names the file, or what filters, conditions or hides the job.
+CRLF line endings, no other file sets `pre-push`, and the command guard has the files it needs, each a
+regular file. A guard that reads `shell_words.py` needs that part too, in the text of a Praetor
+release. Otherwise it is unverified and the line names the file, or what filters, conditions or hides
+the job.
 
 The script starts the command guard first, `.config/agent/hooks/block_evasion.py`. Without that file
-every push ends there, and so it does without `shell_words.py` beside a guard that names this part. A
-part with a text that no Praetor release wrote may stop the push, and the audit does not judge what a
-guard of your own decides.
+every push ends there, and so it does without `shell_words.py` beside a guard of Praetor that reads
+this part. A part with a text that no Praetor release wrote may stop the push, and so may a missing
+part that a guard of your own names. The audit does not judge what a guard of your own decides.
 
 A `pre-push/pushed-checks.sh` of your own in another folder that lefthook reads (`source_dir`,
 `source_dir_local`, `.lefthook`, `.lefthook-local`, `.config/lefthook-local`) runs beside the canonical
@@ -1106,8 +1108,16 @@ for `git commit`, `git merge` and `git gui` alike (`TestAdoptedCommitMessageHook
 `TestAdoptedCommitMessageHook_GitGuiFile`), and an engine of an earlier release, which takes exactly
 one file, keeps working (`TestAdoptedCommitMessageHook_OlderEngine`). Such an engine does not ask for
 the sign-off. A configuration of your own keeps its jobs: adoption writes the script beside it and
-names the job it lacks. `praetorctl audit` fails while a `lefthook.yml` runs the script and Lefthook
-would find none (`TestAuditGitHookConfig_CommitMessageScript`).
+names the job it lacks. `praetorctl audit` fails while a file of the Lefthook configuration, whose main file
+may have any of its names, runs the script and Lefthook would find none
+(`TestAuditGitHookConfig_CommitMessageScript`). Without a main file, next to a `.pre-commit-config.yaml` or
+with `lefthook-local.yml` alone, it does not look for the script.
+A job that is switched off (`skip: true`, `only: false`, a tag excluded as text) needs no script where one
+file alone sets `commit-msg`. A second file that sets it can switch the job on again, so the script is
+needed then, whatever the files say. Where the audit cannot read a part of the configuration, such as a
+remote one, a `source_dir` may stand in it, and `source_dir` in another letter case counts for Lefthook but
+is not read here: a script that is not found then fails nothing, and the
+configuration does not count as verified (`TestAuditGitHookConfig_CommitMessageJob`, `TestLoad_SourceDirOpen`).
 
 Limits of that job:
 

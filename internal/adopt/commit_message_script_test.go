@@ -164,6 +164,16 @@ func TestAuditGitHookConfig_CommitMessageScript(t *testing.T) {
 	text := mustRead(t, script)
 	removeAll(t, script)
 	assertAudit(t, "missing script", repo, messageScriptRel)
+	// Planted (bot on 2406): lefthook reads its configuration under other names too, and refuses the commit the same way.
+	for _, name := range []string{"lefthook.yaml", ".config/lefthook.yml"} {
+		moved := repoFilePath(repo, name)
+		mustWrite(t, moved, mustRead(t, repoFilePath(repo, lefthookFile)))
+		kept := mustRead(t, repoFilePath(repo, lefthookFile))
+		removeAll(t, repoFilePath(repo, lefthookFile))
+		assertAudit(t, "missing script beside "+name, repo, name+" runs the commit-msg script")
+		mustWrite(t, repoFilePath(repo, lefthookFile), kept)
+		removeAll(t, moved)
+	}
 	mustWrite(t, filepath.Join(script, "inside"), "")
 	assertAudit(t, "a folder in the script's place", repo, messageScriptRel)
 	removeAll(t, script)
@@ -172,6 +182,101 @@ func TestAuditGitHookConfig_CommitMessageScript(t *testing.T) {
 	removeAll(t, other)
 	mustWrite(t, repoFilePath(repo, lefthookFile), "pre-commit:\n  commands:\n    lint:\n      run: echo lint\n")
 	assertAudit(t, "a configuration without the job", repo, "")
+}
+
+// messageJobCase is a configuration file with the text around its commit-msg job, a second file beside it, and what the audit says, "" for nothing.
+type messageJobCase struct{ file, text, want, other, more string }
+
+// messageJobCases are the forms of a job in rendered, the configuration adoption writes, which sets the hook with the line hook, or in job alone.
+func messageJobCases(rendered, hook, job string) map[string]messageJobCase {
+	tagged := "commit-msg:\n  exclude_tags: [slow]\n  scripts:\n    praetor-message.sh: {runner: sh, tags: [slow]}\n"
+	off := strings.Replace(rendered, hook, hook+"  skip: true\n", 1)
+	again := "commit-msg:\n  skip: false\n"
+	return map[string]messageJobCase{
+		"on again in a local file":    {lefthookFile, off, messageScriptRel, "lefthook-local.yml", again},
+		"on again in an extended one": {lefthookFile, strings.Replace(off, hook, "\nextends: [b.yml]"+hook, 1), messageScriptRel, "b.yml", again},
+		"on again by only":            {lefthookFile, strings.Replace(rendered, hook, hook+"  only: false\n", 1), messageScriptRel, "lefthook-local.yml", "commit-msg:\n  only: true\n"},
+		"on again by its tag":         {lefthookFile, tagged, messageScriptRel, "lefthook-local.yml", "commit-msg:\n  exclude_tags: [other]\n"},
+		"a group on again":            {lefthookFile, "commit-msg:\n  skip: true\n  jobs:\n    - name: g\n      group:\n        jobs:\n          - script: praetor-message.sh\n            runner: sh\n", messageScriptRel, "lefthook-local.yml", again},
+		"a group in a group":          {lefthookFile, "commit-msg:\n  jobs:\n    - group:\n        jobs:\n          - group:\n              jobs:\n                - {script: praetor-message.sh, runner: sh}\n", messageScriptRel, "", ""},
+		"a name with a folder":        {lefthookFile, "commit-msg:\n  jobs:\n    - script: ./praetor-message.sh\n      runner: sh\n", messageScriptRel, "", ""},
+		"a name over its folder":      {lefthookFile, "commit-msg:\n  jobs:\n    - script: ../commit-msg/praetor-message.sh\n      runner: sh\n", messageScriptRel, "", ""},
+		"a key with a folder":         {lefthookFile, "commit-msg:\n  scripts:\n    \"./praetor-message.sh\":\n      runner: sh\n", messageScriptRel, "", ""},
+		"a folder, on again":          {lefthookFile, "commit-msg:\n  skip: true\n  jobs:\n    - {script: ./praetor-message.sh, runner: sh}\n", messageScriptRel, "lefthook-local.yml", again},
+		"another script of that name": {lefthookFile, "commit-msg:\n  jobs:\n    - script: sub/praetor-message.sh\n      runner: sh\n", "", "", ""},
+		"the name in other places": {lefthookFile, "commit-msg:\n  exclude_tags: [praetor-message.sh]\n  jobs:\n    - name: praetor-message.sh\n      run: praetor-message.sh\n      tags: [praetor-message.sh]\n      env: {praetor-message.sh: praetor-message.sh}\n",
+			"", "lefthook-local.yml", "commit-msg:\n  commands:\n    x:\n      run: 'true'\n"},
+		"a group that is off":        {lefthookFile, "commit-msg:\n  skip: true\n  jobs:\n    - name: g\n      group:\n        jobs:\n          - script: praetor-message.sh\n            runner: sh\n", "", "", ""},
+		"a job of a local file":      {lefthookFile, strings.Replace(rendered, hook, "\nunused:\n", 1), "lefthook-local.yml runs the commit-msg script", "lefthook-local.yml", job},
+		"a job of an extended file":  {lefthookFile, strings.Replace(rendered, hook, "\nextends: [b.yml]\nunused:\n", 1), "b.yml runs the commit-msg script", "b.yml", job},
+		"off beside another hook":    {lefthookFile, off, "", "lefthook-local.yml", "pre-push:\n  commands:\n    a: {run: echo}\n"},
+		"in a group":                 {lefthookFile, "commit-msg:\n  jobs:\n    - group:\n        jobs:\n          - script: praetor-message.sh\n            runner: sh\n", messageScriptRel, "", ""},
+		"own folder in JSON":         {"lefthook.json", `{"source_dir": "own", "min_version": "\ud83d\ude00", "commit-msg": {"scripts": {"praetor-message.sh": {"runner": "sh"}}}}`, "own/commit-msg/praetor-message.sh", "", ""},
+		"on":                         {lefthookFile, rendered, messageScriptRel, "", ""},
+		"own job":                    {lefthookFile, job, messageScriptRel, "", ""},
+		"skip":                       {lefthookFile, strings.Replace(rendered, hook, hook+"  skip: true\n", 1), "", "", ""},
+		"only":                       {lefthookFile, strings.Replace(rendered, hook, hook+"  only: false\n", 1), "", "", ""},
+		"condition":                  {lefthookFile, strings.Replace(rendered, hook, hook+"  skip: [merge]\n", 1), messageScriptRel, "", ""},
+		"excluded tag":               {lefthookFile, tagged, "", "", ""},
+		"a script lefthook sources":  {lefthookFile, "rc: ~/.lefthookrc\n" + job, messageScriptRel, "", ""},
+		"a setting nobody knows":     {lefthookFile, "x_owner: me\n" + job, messageScriptRel, "", ""},
+		"own command in a local one": {lefthookFile, job, messageScriptRel, "lefthook-local.yml", "lefthook: ./lefthook\n"},
+		"a remote":                   {lefthookFile, "remotes:\n  - git_url: https://example.invalid/a\n" + job, "", "", ""},
+		"its folder in capitals":     {lefthookFile, "SOURCE_DIR: own\n" + job, "", "", ""},
+		"a hook with a script:":      {lefthookFile, "commit-msg:\n  script: praetor-message.sh\n  group:\n    jobs:\n      - script: praetor-message.sh\n", "", "lefthook-local.yml", "commit-msg:\n  commands:\n    x:\n      run: 'true'\n"},
+		"another spelling":           {lefthookFile, "SourceDir: own\n" + job, messageScriptRel, "", ""},
+		"a remote in a local file":   {lefthookFile, job, messageScriptRel, "lefthook-local.yml", "remotes:\n  - git_url: https://example.invalid/a\n"},
+		"a variable of that name":    {lefthookFile, "commit-msg:\n  jobs:\n    - run: 'true'\n      env: {script: praetor-message.sh}\n", "", "lefthook-local.yml", "commit-msg:\n  commands:\n    x:\n      run: 'true'\n"},
+		"an entry of no text":        {lefthookFile, "extends: [5]\n" + job, "", "", ""},
+		"JSON with a comment":        {"lefthook.jsonc", "{ // ours\n  \"commit-msg\": {\"scripts\": {\"praetor-message.sh\": {\"runner\": \"sh\"}}}}\n", messageScriptRel, "", ""},
+		"own folder in a JSONC":      {"lefthook.jsonc", "{ // ours\n  \"source_dir\": \"own\",\n  \"commit-msg\": {\"scripts\": {\"praetor-message.sh\": {\"runner\": \"sh\"}}}}\n", "own/commit-msg/praetor-message.sh", "", ""},
+	}
+}
+
+// The check of a repository whose script is missing, for what a configuration says around the job. Planted (bot on 2425): a hook that is
+// switched off failed it, and a source_dir in a file the audit cannot read was taken for none.
+func TestAuditGitHookConfig_CommitMessageJob(t *testing.T) {
+	repo := newTestRepo(t, "audit-message-job")
+	adoptForScript(t, repo, AdoptOptions{})
+	removeAll(t, repoFilePath(repo, messageScriptRel))
+	main := repoFilePath(repo, lefthookFile)
+	rendered := mustRead(t, main)
+	const hook, job = "\ncommit-msg:\n", "commit-msg:\n  scripts:\n    praetor-message.sh: {runner: sh}\n"
+	if strings.Count(rendered, hook) != 1 {
+		t.Fatalf("the configuration holds no %q", hook)
+	}
+	for name, tc := range messageJobCases(rendered, hook, job) {
+		removeAll(t, main)
+		mustWrite(t, repoFilePath(repo, tc.file), tc.text)
+		if tc.other != "" {
+			mustWrite(t, repoFilePath(repo, tc.other), tc.more)
+		}
+		_, err := AuditGitHookConfig(t.Context(), nil, repo)
+		if missing := err != nil && strings.Contains(err.Error(), "runs the commit-msg script"); missing != (tc.want != "") || missing && !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+		}
+		removeAll(t, repoFilePath(repo, tc.file))
+		if tc.other != "" {
+			removeAll(t, repoFilePath(repo, tc.other))
+		}
+	}
+}
+
+// Boundary: a file that the main and the local configuration both extend is read twice and is one file all the same, so a job that it alone sets and
+// switches off needs no script.
+func TestAuditGitHookConfig_OneFileReadTwice(t *testing.T) {
+	repo := newTestRepo(t, "audit-message-twice")
+	mustWrite(t, repoFilePath(repo, lefthookFile), "extends: [b.yml]\n")
+	mustWrite(t, repoFilePath(repo, "lefthook-local.yml"), "extends: [b.yml, c.yml]\n")
+	mustWrite(t, repoFilePath(repo, "b.yml"), "commit-msg:\n  skip: true\n  scripts:\n    praetor-message.sh: {runner: sh}\n")
+	mustWrite(t, repoFilePath(repo, "c.yml"), "")
+	if err := auditCommitMessageScript(t.Context(), repo); err != nil {
+		t.Errorf("switched off: %v", err)
+	}
+	mustWrite(t, repoFilePath(repo, "c.yml"), "commit-msg: {skip: false}\n")
+	if err := auditCommitMessageScript(t.Context(), repo); err == nil {
+		t.Error("switched on again by a second file, and the missing script passed")
+	}
 }
 
 // A source_dir of the repository's own takes .lefthook out of the folders lefthook reads: adoption names the conflict and the audit
