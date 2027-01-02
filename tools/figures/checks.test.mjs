@@ -415,6 +415,26 @@ test('site: an unreleased player lock needs no loader, a released one and a loca
   assert.deepEqual(astro.check('/docs/').errors, [], 'Starlight with a released lock passes once the loader is injected');
 }));
 
+test('site: a configuration below the root finds the player lock of its repository, and a loader that a page names must be there', () => withTempDir((dir) => {
+  // Planted: docs/mkdocs.yml was searched for docs/tools/figures, so the same site failed there and passed at the root.
+  const site = join(dir, 'nested', 'docs');
+  const fixture = figureSite(site);
+  write(fixture.page, fillSlots(META, '../assets/figures'));
+  const unreleased = JSON.stringify({ asset: 'figures-player.tar.gz', sha256: '0'.repeat(64), release: '' });
+  assert.equal(fixture.check().errors.length, 1, 'without a lock the site must load the loader');
+  write(join(dir, 'tools/figures/player.lock.json'), unreleased);
+  assert.deepEqual(fixture.check().errors, [], 'the lock two folders up counts');
+  write(join(site, 'tools/figures/player.lock.json'), unreleased.replace('"release":""', '"release":"v1.2.3"'));
+  assert.equal(fixture.check().errors.length, 1, 'the nearest lock decides');
+  unlinkSync(join(site, 'tools/figures/player.lock.json'));
+  write(join(dir, 'nested', '.git'), 'gitdir: elsewhere\n');
+  assert.equal(fixture.check().errors.length, 1, 'a lock past the root of the repository is none of it');
+  unlinkSync(join(dir, 'nested', '.git'));
+  // Planted: a loader script that leads nowhere read like none at all.
+  write(fixture.page, fillSlots(META, '../assets/figures') + LOADER_TAG.replace('../assets', '../missing/assets'));
+  assert.match(fixture.check().errors.join('\n'), /names \S*loader\.js, which does not resolve/);
+}));
+
 test('site: every figure image must embed the props the player mounts, the static one included', () => withTempDir((dir) => {
   const fixture = figureSite(dir);
   // The registry the player once read is gone: nothing names a figure beside the loader.

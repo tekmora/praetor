@@ -152,6 +152,14 @@ command when upstream has moved. To update the pin:
    git clean -fd -- tools/figures/third_party/interfig/upstream docs/assets/figures
    ```
 
+   The engine has a player bundle under version control. Restore that one there
+   too:
+
+   ```bash
+   git checkout -- tools/figures/player
+   git clean -fd -- tools/figures/player
+   ```
+
 2. Add a new upstream file to the include or exclude list in `vendor.json`
    first, when step 1 stops on one.
 3. Commit the rewritten `upstream/`, `vendor.json`, the regenerated

@@ -34,6 +34,9 @@ var lintPriorFixtures = []struct{ family, rel, dir, fixture string }{
 	{"Figure engine", "tools/figures/third_party/interfig/VENDOR.md", filepath.Join("..", "managedasset", "testdata", "prior"), "figures-VENDOR.md.txt"},
 	{"Figure engine", "tools/figures/third_party/interfig/VENDOR.md", filepath.Join("..", "managedasset", "testdata", "prior"), "figures-VENDOR.md-player-bundle.txt"},
 	{"Figure engine", "tools/figures/README.md", filepath.Join("..", "managedasset", "testdata", "prior"), "figures-README.md.txt"},
+	{"Figure engine", "tools/figures/astro.mjs", filepath.Join("..", "managedasset", "testdata", "prior"), "figures-astro-one-player-folder.mjs.txt"},
+	{"Figure engine", "tools/figures/checks.mjs", filepath.Join("..", "managedasset", "testdata", "prior"), "figures-checks-one-player-folder.mjs.txt"},
+	{"Figure engine", "tools/figures/third_party/interfig/VENDOR.md", filepath.Join("..", "managedasset", "testdata", "prior"), "figures-VENDOR.md-one-player-folder.txt"},
 }
 
 func lintPriorFamily(t *testing.T, name string) managedasset.Family {
