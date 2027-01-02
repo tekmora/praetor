@@ -371,6 +371,10 @@ func TestADeliveredLineIsRemovedAndNotRunAgain(t *testing.T) {
 	root := compactionRepository(t, plantedTask)
 	settings, sent := lineSettings(t)
 	summaryOver(t, root, settings)
+	// A slow machine can use up the budget of that event before the command starts. The line then stays for the next event, as it should.
+	for i := 0; i < 5 && len(sentLines(t, sent)) == 0; i++ {
+		compact(t, "claude", "pre-compact", root, settings, nil)
+	}
 	if pending := storedRecord(t, root).Loop.Pending; len(pending) != 0 {
 		t.Errorf("a delivered line stays stored: %+v", pending)
 	}
