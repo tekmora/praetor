@@ -12,11 +12,11 @@ import (
 )
 
 // These tests check the claude-local records at the tribunus/catalog
-// boundary the router's window governor reads: a subscription_cli record
-// whose usage_window carries used_percent and resets_at, or omits
-// used_percent with the reason in absent. tribunus imports no praetor
-// internal package, so the governor's own tests (internal/router) cover the
-// other side of this contract.
+// boundary: a subscription_cli record whose usage_window carries
+// used_percent and resets_at, or omits used_percent with the reason in
+// absent. The router's window governor no longer reads them: it takes
+// Epitrop catalog snapshots alone (internal/router), and tribunusctl goes
+// with issue 890.
 
 // claudeLogLine is a synthetic assistant line; units are claude-opus-5-5 input at 4 per million tokens.
 func claudeLogLine(at time.Time, id string, units float64) string {

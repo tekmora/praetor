@@ -868,10 +868,10 @@ func TestPraetorAdoptAction_Boundary_GoVersionDefaultBuildsThisModule(t *testing
 	if !ok {
 		t.Fatal("praetor-adopt no longer declares a go-version input")
 	}
-	want := goDirectiveOfEngine(t)
+	want := goReleaseOfEngine(t)
 	if declared.Default != want {
-		t.Errorf("go-version defaults to %q, but the module it builds declares go %q",
-			declared.Default, want)
+		t.Errorf("go-version defaults to %q, but the module it builds names Go %q: setup-go keeps the build on the version it installs, "+
+			"so a default behind the toolchain directive ships its known vulnerabilities", declared.Default, want)
 	}
 }
 
@@ -938,23 +938,21 @@ func TestPraetorAdoptAction_Positive_CacheInputReachesSetupGo(t *testing.T) {
 	}
 }
 
-// goDirectiveOfEngine returns the major.minor of the go directive in praetor's own go.mod, read
-// with gomanifest.GoDirective, the parser AuditGoToolchain compares every other pin against.
-func goDirectiveOfEngine(t *testing.T) string {
+// goReleaseOfEngine returns the Go release the action default must name: the toolchain directive, or without one the go directive.
+func goReleaseOfEngine(t *testing.T) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(engineRoot, "go.mod")) //nolint:gosec // the module under test
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
+	if release, declared := gomanifest.ToolchainDirective(data); declared {
+		return strings.TrimPrefix(release, "go")
+	}
 	directive, declared := gomanifest.GoDirective(data)
 	if !declared {
 		t.Fatal("go.mod declares no go directive")
 	}
-	parts := strings.Split(directive, ".")
-	if len(parts) < 2 {
-		t.Fatalf("go.mod declares an unreadable go directive %q", directive)
-	}
-	return parts[0] + "." + parts[1]
+	return directive
 }
 
 // TestPraetorAdoptBuild_Boundary_WindowsRunnerGetsAnExeSuffix keeps the published path executable
