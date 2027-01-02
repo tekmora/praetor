@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -143,7 +144,14 @@ func TestPortabilityTiming_CheckReadsTheFile(t *testing.T) {
 
 // establishedActions are the local actions from before this rule. The youngest is test-toolchain, on main since 25 December 2026: a branch from
 // before it has to take main in. No later action belongs here.
-var establishedActions = []string{"changed-paths", "go-cache", "praetor-adopt", "test-toolchain"}
+var establishedActions = []string{".github/actions/changed-paths", ".github/actions/go-cache", ".github/actions/praetor-adopt", ".github/actions/test-toolchain"}
+
+// asksForAction tells whether a condition has the one accepted form: a single expression without "|", with "&&" and the question for the file of the
+// local action in folder at its end, and no text around it. Such a step runs nowhere without the file.
+func asksForAction(condition, folder string) bool {
+	form := regexp.MustCompile(`\A\$\{\{ [^|}]+ && ` + regexp.QuoteMeta("hashFiles('"+folder+"/action.yml') != '' }}") + `\z`)
+	return form.MatchString(condition)
+}
 
 // olderBranchProblems names each step of a job that ends it on a branch without one of its local actions. The workflow of a pull request comes from
 // the merge with main, and the files from the head where the checkout names one. So an action that is new on main is missing on each branch from
@@ -154,10 +162,10 @@ func olderBranchProblems(job ghworkflow.Job) (problems []string) {
 		ref := step.With["ref"]
 		pinned = pinned || strings.HasPrefix(step.Uses, "actions/checkout@") && ref != nil && ref != ""
 		folder, local := strings.CutPrefix(step.Uses, "./")
-		if !pinned || !local || slices.Contains(establishedActions, strings.TrimPrefix(folder, ".github/actions/")) {
+		if !pinned || !local || slices.Contains(establishedActions, folder) {
 			continue
 		}
-		if strings.Contains(step.If, "||") || !strings.Contains(step.If, "&& hashFiles('"+folder+"/action.yml') != ''") {
+		if !asksForAction(step.If, folder) {
 			problems = append(problems, cmp.Or(step.Name, step.Uses))
 		}
 	}
@@ -180,6 +188,12 @@ func TestWorkflowsKeepOlderBranchesGreen(t *testing.T) {
 		"a step without a name":     {[]ghworkflow.Step{checkout, {Uses: "./.github/actions/fresh"}, {Name: "x", Uses: "./.github/actions/other"}}, "./.github/actions/fresh x"},
 		"a head from an output":     {[]ghworkflow.Step{{Uses: "actions/checkout@v7", With: map[string]any{"ref": "${{ steps.head.outputs.sha }}"}}, {Name: "x", Uses: "./.github/actions/fresh"}}, "x"},
 		"an action elsewhere":       {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./tools/fresh"}}, "x"},
+		"a negated question":        {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: "${{ !(!cancelled() && hashFiles('.github/actions/fresh/action.yml') != '') }}"}}, "x"},
+		"a compared question":       {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: "${{ (!cancelled() && hashFiles('.github/actions/fresh/action.yml') != '') == false }}"}}, "x"},
+		"two expressions":           {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: "${{ !cancelled() }} && ${{ true && hashFiles('.github/actions/fresh/action.yml') != '' }}"}}, "x"},
+		"text after the question":   {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: asks + "\n"}}, "x"},
+		"text before the question":  {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: "success() && " + asks}}, "x"},
+		"an old name elsewhere":     {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./go-cache"}}, "x"},
 		"another way in":            {[]ghworkflow.Step{checkout, {Name: "x", Uses: "./.github/actions/fresh", If: strings.Replace(asks, "!cancelled()", "always() || x", 1)}}, "x"},
 		"files of the merge itself": {[]ghworkflow.Step{{Uses: "actions/checkout@v7"}, {Name: "x", Uses: "./.github/actions/fresh"}}, ""},
 	} {
@@ -195,7 +209,7 @@ func TestWorkflowsKeepOlderBranchesGreen(t *testing.T) {
 		}
 		for id, job := range spec.Jobs {
 			for _, step := range olderBranchProblems(job) {
-				t.Errorf("%s, job %s, step %q: its action is missing on older branches: add && hashFiles('.github/actions/NAME/action.yml') != '' to its condition", file, id, step)
+				t.Errorf("%s, job %s, step %q: its action is missing on older branches: make its condition one ${{ }} without || that ends with && hashFiles('.github/actions/NAME/action.yml') != ''", file, id, step)
 			}
 		}
 	}
