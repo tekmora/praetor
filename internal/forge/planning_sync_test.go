@@ -18,6 +18,7 @@ type fakePlanningForge struct {
 	milestones map[int]PlanningMilestone
 	writes     []string
 	editErr    error
+	onRead     func(number int) // runs before each reading of an issue
 }
 
 func newFakePlanningForge(issues []IssueSpec, milestones []PlanningMilestone) *fakePlanningForge {
@@ -32,6 +33,9 @@ func newFakePlanningForge(issues []IssueSpec, milestones []PlanningMilestone) *f
 }
 
 func (f *fakePlanningForge) GetIssue(_ context.Context, number int) (IssueSpec, error) {
+	if f.onRead != nil {
+		f.onRead(number)
+	}
 	issue, ok := f.issues[number]
 	if !ok {
 		return IssueSpec{}, fmt.Errorf("issue #%d does not exist", number)
@@ -429,5 +433,138 @@ func TestPlanningSync_Boundary_UnreadableTaskList(t *testing.T) {
 	}
 	if len(report.Writes) != 0 || !slices.Equal(findingKinds(report), []string{FindingUnreadableTaskList + " #1"}) {
 		t.Fatalf("writes %v findings %v", writeKinds(report), findingKinds(report))
+	}
+}
+
+// assertTickOf checks the box of child in body, and that an applied tick names it as ticked or as left out, for the state it had at the write.
+func assertTickOf(t *testing.T, name, child, state, body string, w PlanningWrite) {
+	t.Helper()
+	if strings.Contains(body, "- [x] "+child) != (state == "closed") {
+		t.Errorf("%s: body %q", name, body)
+	}
+	if w.Status != PlanningApplied {
+		return
+	}
+	if slices.Contains(w.Children, child) != (state == "closed") || strings.Contains(w.Detail, child) != (state == "open") {
+		t.Errorf("%s: the log names %q as ticked, detail %q", name, w.Children, w.Detail)
+	}
+}
+
+// Planted (#837): between the listing and the write a child was reopened, or cannot be read any more, and the parent was ticked and closed all the
+// same. The children stand in two repositories. Both directions: with the child still closed both writes are made.
+func TestPlanningSync_RereadsTheChildren(t *testing.T) {
+	const provider = "tekmora/praetor"
+	for name, tc := range map[string]struct {
+		now    string // the state of the foreign child at the write, "" for one that is gone
+		writes []string
+		failed int
+	}{
+		"still closed": {"closed", []string{"edit #1", "close #1"}, 0},
+		"reopened":     {"open", []string{"edit #1"}, 0}, // the box of #2, which is still closed
+		"unreadable":   {"", nil, 1},                     // the tick fails, and the close behind it is left out
+	} {
+		engine, fake := planningEngine([]IssueSpec{epicIssue(1, "- [ ] #2\n- [ ] "+provider+"#837\n- [x] #1", "epic"), childIssue(2, "closed")}, nil)
+		engine.TrackIssue(provider, childIssue(837, "closed"))
+		report, err := engine.PlanPlanning(DefaultPlanningWriteCap)
+		if err != nil || len(report.Writes) != 2 {
+			t.Fatalf("%s: planned %v, %v", name, writeKinds(report), err)
+		}
+		foreign := newFakePlanningForge(nil, nil)
+		if tc.now != "" {
+			foreign.issues[837] = childIssue(837, tc.now)
+		}
+		failed := engine.ApplyPlanning(t.Context(), report, func(repo string) (PlanningForge, error) {
+			if repo == provider {
+				return foreign, nil
+			}
+			return fake, nil
+		})
+		if failed != tc.failed || !slices.Equal(fake.writes, tc.writes) || len(foreign.writes) != 0 {
+			t.Errorf("%s: %d failed, writes %v and %v, log %+v", name, failed, fake.writes, foreign.writes, report.Writes)
+		}
+		assertTickOf(t, name, provider+"#837", tc.now, fake.issues[1].Body, report.Writes[0])
+	}
+}
+
+// Negative: a reopened child alone leaves the tick out as well, and a repository that no forge serves fails the write and names the child.
+func TestPlanningSync_RereadsTheOnlyChild(t *testing.T) {
+	engine, fake := planningEngine([]IssueSpec{epicIssue(1, "- [ ] #2", "epic"), childIssue(2, "closed")}, nil)
+	report, err := engine.PlanPlanning(DefaultPlanningWriteCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.issues[2] = childIssue(2, "open")
+	if failed := engine.ApplyPlanning(t.Context(), report, forgeOf(fake)); failed != 0 || len(fake.writes) != 0 {
+		t.Errorf("reopened: %d failed, writes %v", failed, fake.writes)
+	}
+	for _, w := range report.Writes {
+		if w.Status != PlanningSkipped || !strings.Contains(w.Detail, "since the listing") {
+			t.Errorf("%s: %s %q", w.Kind, w.Status, w.Detail)
+		}
+	}
+
+	engine, fake = planningEngine([]IssueSpec{epicIssue(1, "- [ ] other/repo#9", "epic")}, nil)
+	engine.TrackIssue("other/repo", childIssue(9, "closed"))
+	if report, err = engine.PlanPlanning(DefaultPlanningWriteCap); err != nil {
+		t.Fatal(err)
+	}
+	if failed := engine.ApplyPlanning(t.Context(), report, forgeOf(fake)); failed != 1 || len(fake.writes) != 0 || !strings.Contains(report.Writes[0].Detail, "other/repo#9") {
+		t.Errorf("no forge: %d failed, writes %v, log %+v", failed, fake.writes, report.Writes)
+	}
+}
+
+// Planted (review): the children were read between the reading of the parent and the write, so what somebody did to the parent meanwhile was
+// overwritten or not seen. The change comes while child 2 is read. A note is kept beside the tick, and a new open child, a lost label and an open
+// sub-issue keep the parent open. A closed child that the parent names only then was not read, so it does not count either.
+func TestPlanningSync_ParentChangesWhileChildrenAreRead(t *testing.T) {
+	const open = "- [x] #2"
+	for name, tc := range map[string]struct {
+		body, now string
+		labels    []string
+		sub       *SubIssueSummary
+		writes    []string
+		after     string
+	}{
+		"a note":              {"- [ ] #2", "a note\n- [ ] #2", []string{"epic"}, nil, []string{"edit #1", "close #1"}, "a note\n- [x] #2"},
+		"a new open child":    {open, open + "\n- [ ] #9", []string{"epic"}, nil, nil, open + "\n- [ ] #9"},
+		"a new closed child":  {open, open + "\n- [x] #3", []string{"epic"}, nil, nil, open + "\n- [x] #3"},
+		"no label any more":   {open, open, nil, nil, nil, open},
+		"an open sub-issue":   {open, open, []string{"epic"}, &SubIssueSummary{Total: 2, Completed: 1}, nil, open},
+		"nothing changes":     {open, open, []string{"epic"}, nil, []string{"close #1"}, open},
+		"the list is gone":    {"- [ ] #2", "no list", []string{"epic"}, nil, nil, "no list"},
+		"the child is ticked": {"- [ ] #2", open, []string{"epic"}, nil, []string{"close #1"}, open},
+	} {
+		engine, fake := planningEngine([]IssueSpec{epicIssue(1, tc.body, "epic"), childIssue(2, "closed"), childIssue(3, "closed"), childIssue(9, "open")}, nil)
+		report, err := engine.PlanPlanning(DefaultPlanningWriteCap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake.onRead = func(number int) {
+			if number == 2 && fake.issues[1].Body == tc.body {
+				fake.issues[1] = IssueSpec{ID: 1, Body: tc.now, State: "open", Labels: tc.labels, SubIssues: tc.sub}
+			}
+		}
+		if failed := engine.ApplyPlanning(t.Context(), report, forgeOf(fake)); failed != 0 || !slices.Equal(fake.writes, tc.writes) || fake.issues[1].Body != tc.after {
+			t.Errorf("%s: %d failed, writes %v, body %q, log %+v", name, failed, fake.writes, fake.issues[1].Body, report.Writes)
+		}
+	}
+}
+
+// Negative: a child in the parent's own repository that is reopened between the tick and the close, or cannot be read for the close alone, keeps the
+// parent open.
+func TestPlanningSync_ChildChangesBeforeTheClose(t *testing.T) {
+	for name, failures := range map[string]int{"reopened": 0, "unreadable": 1} {
+		engine, fake := planningEngine([]IssueSpec{epicIssue(1, "- [x] #2", "epic"), childIssue(2, "closed")}, nil)
+		report, err := engine.PlanPlanning(DefaultPlanningWriteCap)
+		if err != nil || len(report.Writes) != 1 {
+			t.Fatalf("%v, %v", writeKinds(report), err)
+		}
+		fake.issues[2] = childIssue(2, "open")
+		if failures > 0 {
+			delete(fake.issues, 2)
+		}
+		if failed := engine.ApplyPlanning(t.Context(), report, forgeOf(fake)); failed != failures || len(fake.writes) != 0 {
+			t.Errorf("%s: %d failed, writes %v, log %+v", name, failed, fake.writes, report.Writes)
+		}
 	}
 }

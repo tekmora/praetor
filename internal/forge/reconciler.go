@@ -384,8 +384,9 @@ const (
 	// maxPlanningWrites bounds every walk over a report's writes (HISS-02): at most a tick
 	// and a close per listed issue, plus one close per milestone.
 	maxPlanningWrites = 2*MaxListedIssuesLimit + maxPlanningMilestones
-	// planningWriteTimeout bounds the read and the write one planned write makes (HISS-02).
-	planningWriteTimeout = 30 * time.Second
+	// planningWriteTimeout bounds the reads and the write one planned write makes (HISS-02): the parent and up to MaxDependenciesLimit
+	// children of it, or one milestone.
+	planningWriteTimeout = 2 * time.Minute
 )
 
 // PlanningWriteKind names one kind of forge write the planning sync makes.
@@ -792,15 +793,24 @@ type PlanningForgeFor func(repo string) (PlanningForge, error)
 // records each outcome in the write itself: applied, skipped with the reason a fresh read
 // gave, or failed with the error. Each write first re-reads its issue or milestone, so a
 // box ticked or a milestone that gained an open issue since the listing is left alone.
+// A tick and the close of a parent also re-read the children they rest on (readParent): a child
+// reopened since the listing counts as open, and one that cannot be read fails the write. A parent
+// whose tick failed is not closed.
 // Each write runs under its own planningWriteTimeout. It returns how many writes failed.
 func (e *ReconcileEngine) ApplyPlanning(ctx context.Context, report *PlanningReport, forgeFor PlanningForgeFor) int {
-	failed := 0
+	failed, unticked := 0, map[string]bool{}
 	for i := 0; i < len(report.Writes) && i < maxPlanningWrites; i++ {
 		w := &report.Writes[i]
 		if w.Status != PlanningPlanned {
 			continue
 		}
+		parent := fmt.Sprintf("%s#%d", w.Repo, w.Number)
+		if w.Kind == PlanningCloseParent && unticked[parent] {
+			w.Status, w.Detail = PlanningSkipped, "its boxes could not be ticked; left open"
+			continue
+		}
 		status, detail := e.applyPlanningWrite(ctx, forgeFor, w)
+		unticked[parent] = unticked[parent] || w.Kind == PlanningTick && status == PlanningFailed
 		w.Status = status
 		if detail != "" {
 			w.Detail = detail
@@ -826,9 +836,9 @@ func (e *ReconcileEngine) applyPlanningWrite(ctx context.Context, forgeFor Plann
 	var status, detail string
 	switch w.Kind {
 	case PlanningTick:
-		status, detail, err = e.applyTick(wctx, f, w)
+		status, detail, err = e.applyTick(wctx, f, forgeFor, w)
 	case PlanningCloseParent:
-		status, detail, err = e.applyCloseParent(wctx, f, w)
+		status, detail, err = e.applyCloseParent(wctx, f, forgeFor, w)
 	case PlanningCloseMilestone:
 		status, detail, err = applyCloseMilestone(wctx, f, w)
 	default:
@@ -840,45 +850,112 @@ func (e *ReconcileEngine) applyPlanningWrite(ctx context.Context, forgeFor Plann
 	return status, detail
 }
 
-// applyTick re-reads the parent and ticks the boxes of the planned children that are
-// still unticked.
-func (e *ReconcileEngine) applyTick(ctx context.Context, f PlanningForge, w *PlanningWrite) (string, string, error) {
-	fresh, err := f.GetIssue(ctx, w.Number)
+// liveParent is a parent as it is directly before a write, with the children whose state was read for that write.
+type liveParent struct {
+	issue    IssueSpec
+	items    []TaskItem
+	complete bool // the task list is readable
+	read     map[string]bool
+}
+
+// readParent reads the parent of w, then each child in it that is tracked as closed, in its own repository, and then the parent again, so that
+// nothing stands between its last reading and the write. keep names the children that matter, and nil means every one. The listing behind the plan
+// can be minutes old, and a write on it ticked and closed for a child that somebody had reopened (#837).
+func (e *ReconcileEngine) readParent(ctx context.Context, f PlanningForge, forgeFor PlanningForgeFor, w *PlanningWrite, keep []string) (liveParent, error) {
+	parent := liveParent{read: map[string]bool{}}
+	var err error
+	if parent.issue, err = f.GetIssue(ctx, w.Number); err != nil {
+		return parent, err
+	}
+	if parent.items, parent.complete = ParseTaskItems(parent.issue.Body); !parent.complete {
+		return parent, nil
+	}
+	for i := 0; i < len(parent.items) && i < MaxDependenciesLimit; i++ {
+		if err := e.readClosedChild(ctx, forgeFor, w, parent.items[i], keep, parent.read); err != nil {
+			return parent, err
+		}
+	}
+	if len(parent.read) == 0 {
+		return parent, nil
+	}
+	if parent.issue, err = f.GetIssue(ctx, w.Number); err != nil {
+		return parent, err
+	}
+	parent.items, parent.complete = ParseTaskItems(parent.issue.Body)
+	return parent, nil
+}
+
+// readClosedChild records the state that the child of item has now, when it is tracked as closed and keep names it, and adds it to read.
+func (e *ReconcileEngine) readClosedChild(ctx context.Context, forgeFor PlanningForgeFor, w *PlanningWrite, item TaskItem, keep []string, read map[string]bool) error {
+	state, target := e.resolveDependency(item.Ref, w.Repo)
+	key := fmt.Sprintf("%s#%d", target, item.Ref.Number)
+	if state != depStateClosed || read[key] || keep != nil && !slices.Contains(keep, key) || key == fmt.Sprintf("%s#%d", w.Repo, w.Number) {
+		return nil
+	}
+	f, err := forgeFor(target)
+	if err != nil {
+		return fmt.Errorf("child %s: %w", key, err)
+	}
+	child, err := f.GetIssue(ctx, item.Ref.Number)
+	if err != nil {
+		return fmt.Errorf("child %s: %w", key, err)
+	}
+	read[key] = true
+	e.SetIssueState(target, item.Ref.Number, child.State)
+	return nil
+}
+
+// unreadClosedChild reports a child that counts as closed by the listing alone, because the parent named it only after the children were read.
+func (e *ReconcileEngine) unreadClosedChild(w *PlanningWrite, parent liveParent) bool {
+	return slices.ContainsFunc(parent.items, func(item TaskItem) bool {
+		state, target := e.resolveDependency(item.Ref, w.Repo)
+		key := fmt.Sprintf("%s#%d", target, item.Ref.Number)
+		return state == depStateClosed && !parent.read[key] && key != fmt.Sprintf("%s#%d", w.Repo, w.Number)
+	})
+}
+
+// applyTick ticks the boxes of the planned children that are still unticked and still closed. The write then names those alone, and its detail the
+// planned ones it left as they are.
+func (e *ReconcileEngine) applyTick(ctx context.Context, f PlanningForge, forgeFor PlanningForgeFor, w *PlanningWrite) (string, string, error) {
+	parent, err := e.readParent(ctx, f, forgeFor, w, w.Children)
 	if err != nil {
 		return "", "", err
 	}
-	items, complete := ParseTaskItems(fresh.Body)
-	if !complete {
+	if !parent.complete {
 		return PlanningSkipped, "the task list is no longer readable", nil
 	}
-	lines := make(map[int]bool)
-	for line, key := range e.evaluateParent(w.Repo, fresh, items).tickLines {
-		if slices.Contains(w.Children, key) {
-			lines[line] = true
+	lines, ticked := make(map[int]bool), make(map[string]bool)
+	for line, key := range e.evaluateParent(w.Repo, parent.issue, parent.items).tickLines {
+		if parent.read[key] {
+			lines[line], ticked[key] = true, true
 		}
 	}
 	if len(lines) == 0 {
-		return PlanningSkipped, "already ticked since the listing", nil
+		return PlanningSkipped, "ticked or reopened since the listing", nil
 	}
-	if err := f.EditIssueBody(ctx, w.Number, TickTaskLines(fresh.Body, lines)); err != nil {
+	if err := f.EditIssueBody(ctx, w.Number, TickTaskLines(parent.issue.Body, lines)); err != nil {
 		return "", "", err
+	}
+	left := slices.DeleteFunc(slices.Clone(w.Children), func(key string) bool { return ticked[key] })
+	w.Children = slices.DeleteFunc(slices.Clone(w.Children), func(key string) bool { return !ticked[key] })
+	if len(left) > 0 {
+		return PlanningApplied, "left as they are, ticked or reopened since the listing: " + strings.Join(left, ", "), nil
 	}
 	return PlanningApplied, "", nil
 }
 
-// applyCloseParent re-reads the parent and closes it when it is open, still carries a
-// parent label and every child it names is closed.
-func (e *ReconcileEngine) applyCloseParent(ctx context.Context, f PlanningForge, w *PlanningWrite) (string, string, error) {
-	fresh, err := f.GetIssue(ctx, w.Number)
+// applyCloseParent closes the parent when it is open, still carries a parent label and every child it names is closed.
+func (e *ReconcileEngine) applyCloseParent(ctx context.Context, f PlanningForge, forgeFor PlanningForgeFor, w *PlanningWrite) (string, string, error) {
+	parent, err := e.readParent(ctx, f, forgeFor, w, nil)
 	if err != nil {
 		return "", "", err
 	}
-	if isClosedState(fresh.State) {
+	if isClosedState(parent.issue.State) {
 		return PlanningSkipped, "already closed", nil
 	}
-	items, complete := ParseTaskItems(fresh.Body)
-	if !complete || !hasParentLabel(fresh.Labels) || !e.evaluateParent(w.Repo, fresh, items).allClosed() {
-		return PlanningSkipped, "the parent changed since the listing; left open", nil
+	if !parent.complete || !hasParentLabel(parent.issue.Labels) || e.unreadClosedChild(w, parent) ||
+		!e.evaluateParent(w.Repo, parent.issue, parent.items).allClosed() {
+		return PlanningSkipped, "the parent or a child changed since the listing; left open", nil
 	}
 	if err := f.CloseIssue(ctx, w.Number); err != nil {
 		return "", "", err
