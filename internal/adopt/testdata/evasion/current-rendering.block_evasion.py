@@ -27,7 +27,8 @@ MAX_REASON_BYTES = 4096
 BLOCK_EXIT = 2
 
 NO_INPUT_REFUSAL = (
-    "[BLOCKED BY HISS] input: PreToolUse JSON " "on stdin or command arguments required"
+    "[BLOCKED BY HISS] input: PreToolUse JSON on stdin or command arguments required; "
+    "none given"
 )
 INVALID_INPUT_REFUSAL = "[BLOCKED BY HISS] Invalid hook input: "
 NARROWING_REFUSAL = "[BLOCKED BY HISS] hook exclusions: prohibited."
@@ -36,8 +37,8 @@ SCAN_BOUND_REFUSAL = (
     "line; split command or write long content to file first"
 )
 WORDS_REFUSAL = (
-    "[BLOCKED BY HISS] shell_words.py beside this hook: missing or damaged; restore: "
-    "praetorctl adopt"
+    "[BLOCKED BY HISS] shell_words.py beside this hook: missing, damaged or of another "
+    "release; delete it, then: praetorctl adopt"
 )
 HISS_REFUSAL = (
     "[BLOCKED BY HISS] verification evasion prohibited; commits, pushes and tool calls "
@@ -64,11 +65,13 @@ with suppress(BaseException):
     SPEC.loader.exec_module(sys.modules["shell_words"])
     from shell_words import (
         ARITHMETIC,
+        BODY,
         CLOSERS,
         CONDITION,
         DATA_PROGRAMS,
         DEFINES,
         ESCAPED,
+        EXPANSIONS,
         FILE_OPTION,
         INTERPRETER,
         INVALID,
@@ -76,15 +79,18 @@ with suppress(BaseException):
         LISTED,
         MESSAGE_OPTION,
         OPENERS,
-        PART,
         PLAIN_COMMIT,
         PLAIN_EDITORS,
         PREFIX_WORDS,
+        PROGRAM,
         READERS,
         REDEFINES_GIT,
         REDIRECTORS,
+        REVISION,
         SCRIPT_NAME,
+        SHELL,
         SHELL_TOKEN,
+        UNKNOWN_ARGUMENTS,
         arithmetic_word,
         bare,
         command_word,
@@ -96,14 +102,18 @@ with suppress(BaseException):
         prefix_word,
         program,
         reads_data,
+        recalled_texts,
+        recalls_command,
         running_editors,
         script_words,
         starts_editor,
+        unquoted,
+        unread,
         unwrapped,
         written,
     )
 
-    WORDS_LOADED = PART == "1"
+    WORDS_LOADED = REVISION == "2"
 
 # The rules judged without the words of read-only commands chained after a commit have names
 # of their own: wrapped inside a list, one would read as two items with the comma forgotten.
@@ -507,45 +517,62 @@ def commit_command(command, short_pattern):
     return search(domain, join_line_continuations(command))
 
 
-# What a queued text is: commands, a here-document with expansions, one that a program can run, or
-# one that an interpreter such as python or node can run.
-SHELL, EXPANSIONS, BODY, PROGRAM = 0, 1, 2, 3
-UNKNOWN_ARGUMENTS = (
-    "argument list unknown at scan time: write arguments literally or quote expansion"
-)
 # Follows the refusals that a text which only names the skip flag can cause.
 WAY_OUT = "; message naming such flag goes through file: git commit -F FILE, gh --body-file FILE"
 
 
 def command_segments(command, short_pattern):
-    """Scan executable message bodies iteratively, with no recursive parser calls."""
+    """The spans of a command, then, apart from them, the ones of each text that $_ runs again."""
     if PLAIN_COMMIT.fullmatch(command):
         return []
-    queue, parts, seen = [(command, SHELL, 0)], [], set()
-    bound = len(command) + 1
+    queue, seen, budget = [(command, SHELL, 0)], set(), MAX_SCAN_CHARS
+    parts = read_segments(queue, short_pattern, len(command) + 1)
+    for index in range(MAX_SCAN_CHARS):
+        if index >= len(queue):
+            break
+        for text in recalled(*queue[index][:2], short_pattern) - seen:
+            budget -= len(text)
+            if budget < 0:
+                raise ValueError(UNKNOWN_ARGUMENTS)
+            again = [(text, BODY, 0)]
+            try:
+                found = read_segments(again, short_pattern, len(text) + 1)
+            except ValueError:  # such as an unknown argument list: judged as it stands
+                again, found = [], [(text, True)]
+            parts += found + [(unquoted(part), veto) for part, veto in found]
+            queue += again
+            seen.add(text)
+    return parts
+
+
+def recalled(command, kind, short_pattern):
+    """The texts of one command text that its $_ can run; one that is no shell text has none."""
+    if kind == EXPANSIONS or not recalls_command(command):
+        return set()
+    spans = CommandSpans(command, short_pattern)
+    try:
+        spans.walk(spans.step, True)
+    except ValueError:
+        return set()
+    commands = CommandList(command, "".join(spans.skeleton))
+    bodies = [(at, command[start:end]) for at, start, end, _ in spans.bodies]
+    return recalled_texts(commands, bodies)
+
+
+def read_segments(queue, short_pattern, bound):
+    """Scan executable message bodies iteratively, with no recursive parser calls."""
+    parts, seen = [], set()
     for index in range(bound):
         if index >= len(queue):
             break
         text, kind, depth = queue[index]
         spans, found = scan_shell_input((text, kind), short_pattern)
         parts.extend(spans)
-        nested = unread(seen, found, depth)
+        nested = unread(seen, found, depth, CommandSpans.nesting_limit)
         queue.extend(nested)
         if len(queue) > bound:
             raise ValueError(f"{INVALID}executable span bound exceeded: {bound}")
     return parts
-
-
-def unread(seen, found, depth):
-    """The nested texts not queued yet; a document that a program runs is one level deeper."""
-    nested = []
-    for text, kind in found:
-        if (text, kind) not in seen:
-            seen.add((text, kind))
-            nested.append((text, kind, depth + (kind >= BODY)))
-            if depth + (kind >= BODY) > CommandSpans.nesting_limit:
-                raise ValueError(INVALID + "document nesting bound exceeded: 16")
-    return nested
 
 
 def scan_body(text, short_pattern, foreign):
@@ -855,7 +882,8 @@ class CommandList:
                 makers.setdefault(file, []).append(index)
         # A command is read once for a file that runs, once more where an interpreter runs it.
         while names:
-            foreign = ran[name := names.pop()]
+            name = names.pop()
+            foreign = ran[name]
             for index in makers.get(name, ()):
                 if index in seen and (seen[index] or not foreign):
                     continue

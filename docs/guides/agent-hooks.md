@@ -1449,6 +1449,28 @@ Everywhere else the text is read as commands: a variable, `+=`, `export`, `decla
 it is not looked at. A command that reads `$_` has no such place. A document inside backquotes
 is judged as it stands, and `git commit -F <(...)` stays refused for its unknown argument list.
 
+#### A text that the last argument runs again
+
+`$_` holds the last argument of the command before, so a quoted commit message can run behind it, as
+in `eval "$_"`. Where a command reads `$_`, each quoted text and each last word of the other commands
+is judged as commands of its own, wherever it stands, since a loop or a function can read `$_` later.
+The skip flag itself refuses such a text: one with an open argument list, such as
+`docs: git commit $FILE`, passes unless `-n` stands behind it, also on a later line and for another
+program. Texts of more than 64 Ki characters together are refused as well, and a text glued to its
+option, as in `--body="..."`, counts twice. This is a second step behind the reading above, which knows nothing
+of it, so it can only add a refusal (`internal/agenthook/shell_recalls.go`, `TestShellDifferential`).
+
+A message that holds a commit with the skip flag is refused beside any use of `$_`, also a harmless
+`echo "$_"`; a message from a file is not.
+
+Not seen is a commit put together from the words of two commands, as in `echo commit; eval "git $_ ..."`
+or `${_:-git commit $_}`. The same holds for a text that the shell changes on the way (`${_:4}`,
+`${_//a/b}`, `printf %b`), one that it runs in arithmetic or in `[[ $_ ]]`, one that comes through
+another variable, a file or a nested document with expansions, and the texts of the reading command
+itself when a loop repeats it. A message inside a message is read once. Where the second step cannot
+read the command itself, as with a document of 256 lines or more beside it, it adds nothing, and
+the first reading stands alone.
+
 A text refused this way goes through a file: write it with the client's file tool, then use
 `git commit -F FILE` or `gh ... --body-file FILE`.
 

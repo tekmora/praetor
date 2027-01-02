@@ -246,6 +246,20 @@ func TestAuditLefthook_Positive_CanonicalPolicy(t *testing.T) {
 	mustVerify(t, lefthookRepo(t, files), scope...)
 }
 
+// Planted: a part of the release before counted as good, and the guard beside it ends each push. The pair of one release passes.
+func TestAuditLefthook_Negative_GuardOfAnotherRelease(t *testing.T) {
+	former := mustRead(t, filepath.Join(priorEvasionWordsFixtures, "split-words.shell_words.py.txt"))
+	for _, part := range []string{former, evasionShellWords[:200]} {
+		files := canonicalPolicyBundle(t)
+		files[evasionWordsFile] = part
+		mustWarn(t, lefthookRepo(t, files), "pre-push/scripts/pushed-checks.sh: the command guard stops each push: "+evasionWordsFile+" is cut short or of another release")
+	}
+	pair := canonicalPolicyBundle(t)
+	pair[evasionHookFile] = mustRead(t, filepath.Join(priorEvasionFixtures, "before-last-argument.block_evasion.py.txt"))
+	pair[evasionWordsFile] = former
+	mustVerify(t, lefthookRepo(t, pair), "canonical Praetor hook policy")
+}
+
 // Negative: a changed or missing script, another runner, no stdin, a filter, a condition or an
 // environment on the job, and another file that sets pre-push, leave the canonical policy
 // unverified, never verified and never missing. Boundary: a local file that sets another hook
@@ -266,9 +280,9 @@ func TestAuditLefthook_Negative_CanonicalPolicyInDoubt(t *testing.T) {
 		mustWarn(t, lefthookRepo(t, files), push+"the command guard stops each push: "+name+" is missing")
 	}
 	const may = push + "the command guard may stop each push: "
-	damaged := canonicalPolicyBundle(t)
-	damaged[evasionWordsFile] = damaged[evasionWordsFile][:200]
-	mustWarn(t, lefthookRepo(t, damaged), may+evasionWordsFile+" holds no text")
+	own := canonicalPolicyBundle(t)
+	own[evasionWordsFile] = "# own line\n" + own[evasionWordsFile]
+	mustWarn(t, lefthookRepo(t, own), may+evasionWordsFile+" holds no text")
 	for _, name := range []string{evasionHookFile, evasionWordsFile} {
 		files := canonicalPolicyBundle(t)
 		delete(files, name)

@@ -8,6 +8,7 @@ import (
 	"regexp/syntax"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cordanaLLM/praetor/internal/config"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -441,30 +442,55 @@ func newShellSpans(command string) shellSpans {
 		holdsDocument: strings.Contains(command, "<<"), skeleton: []byte(command)}
 }
 
-// commandSegments isolates short-flag scans; uncertain syntax retains the whole-command scan.
+// commandSegments isolates short-flag scans, then the ones of each text that $_ can hand to a shell again. The first reading knows nothing of
+// the second, so the second can only add a refusal.
 func commandSegments(command string) ([]shellSpan, error) {
 	if shellPlainCommit.MatchString(command) {
 		return nil, nil
 	}
-	queue := []shellQueued{{input: shellInput{text: command}}}
+	parts, queue, err := readShellInputs(shellInput{text: command})
+	seen, budget := map[string]bool{}, MaxScanChars
+	for i := 0; err == nil && i < len(queue) && i < MaxScanChars; i++ {
+		for _, text := range recalledTexts(queue[i].input) {
+			if seen[text] {
+				continue
+			}
+			seen[text] = true
+			if budget -= utf8.RuneCountInString(text); budget < 0 {
+				return nil, errShellUnknownArguments
+			}
+			more, again := recalledSpans(text)
+			parts, queue = append(parts, more...), append(queue, again...)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parts, nil
+}
+
+// readShellInputs scans a text and every text in it that runs, and returns the spans to judge and all texts read. Uncertain syntax retains the
+// whole-command scan.
+func readShellInputs(first shellInput) ([]shellSpan, []shellQueued, error) {
+	queue := []shellQueued{{input: first}}
 	seen := map[shellInput]bool{}
 	var parts []shellSpan
-	for i := 0; i < len(queue) && i <= len(command); i++ {
+	for i := 0; i < len(queue) && i <= len(first.text); i++ {
 		spans, found, err := scanShellInput(queue[i].input)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		parts = append(parts, spans...)
 		nested, err := unreadShellInputs(seen, found, queue[i].depth)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		queue = append(queue, nested...)
-		if len(queue) > len(command)+1 {
-			return nil, fmt.Errorf("invalid shell command: executable span bound exceeded: %d", len(command)+1)
+		if len(queue) > len(first.text)+1 {
+			return nil, nil, fmt.Errorf("invalid shell command: executable span bound exceeded: %d", len(first.text)+1)
 		}
 	}
-	return parts, nil
+	return parts, queue, nil
 }
 
 // unreadShellInputs queues the nested texts not queued yet; a document that a program runs is one level deeper.
@@ -569,17 +595,24 @@ func scanCommandSpans(command string, foreign bool) ([]shellSpan, []shellInput, 
 	return s.finish()
 }
 
-// finish closes the walk. It refuses what is left open and returns the spans to judge and the documents to read as commands.
-func (s *shellSpans) finish() ([]shellSpan, []shellInput, error) {
+// close ends the last command of the walk and refuses what is left open.
+func (s *shellSpans) close() error {
 	s.split(len(s.command), len(s.command))
-	if s.err != nil {
-		return nil, nil, s.err
+	switch {
+	case s.err != nil:
+		return s.err
+	case len(s.stack) > 0:
+		return errors.New("invalid shell command: unbalanced shell stack")
+	case len(s.documents) > 0:
+		return errors.New("invalid shell command: unterminated here-document")
 	}
-	if len(s.stack) > 0 {
-		return nil, nil, fmt.Errorf("invalid shell command: unbalanced shell stack")
-	}
-	if len(s.documents) > 0 {
-		return nil, nil, fmt.Errorf("invalid shell command: unterminated here-document")
+	return nil
+}
+
+// finish closes the walk and returns the spans to judge and the documents to read as commands.
+func (s *shellSpans) finish() ([]shellSpan, []shellInput, error) {
+	if err := s.close(); err != nil {
+		return nil, nil, err
 	}
 	if s.whole {
 		s.parts = []shellSpan{{string(s.judged), true}}

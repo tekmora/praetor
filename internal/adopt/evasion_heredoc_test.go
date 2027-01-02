@@ -79,7 +79,11 @@ func TestEmittedEvasionShellInputForms(t *testing.T) {
 			if tc.Refused {
 				want = 2
 			}
-			if got, stderr := runInterceptorOutput(t, python, script, nil, nil, tc.Command); got != want {
+			payload, err := json.Marshal(map[string]any{"tool_input": map[string]string{"command": tc.Command}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, stderr := runInterceptorOutput(t, python, script, payload, nil); got != want {
 				t.Errorf("exit %d, want %d: %s", got, want, strings.TrimSpace(stderr))
 			}
 		})
@@ -149,7 +153,7 @@ func evasionShellInputMutants() []struct {
 			"    word, at = command_word(words)\n    name, args", "nice -n 19 cat - <<'EOF'\ngit commit -n is refused\nEOF", 2},
 		{"git can be redefined", `spans.raw |= REDEFINES_GIT.search("".join(spans.skeleton)) is not None`, "pass",
 			`git() { eval "$*"; }; git commit -m "'a; git commit -n'"`, 0},
-		{"no document nesting bound", "if depth + (kind >= BODY) > CommandSpans.nesting_limit:", "if False:",
+		{"no document nesting bound", "if depth + (kind >= BODY) > limit:", "if False:",
 			evasionNestedDocuments(17), 0},
 		{"an unread body is not judged", "        return [(text, True)], []\n", "        return [], []\n",
 			"mytool <<'EOF'\ndon't run git commit -n -m x\nEOF", 0},
@@ -199,8 +203,10 @@ func evasionShellReviewMutants() []struct {
 			`git commit --trailer "$(cat <<'EOF'` + flagged + "\n)\"", 0},
 		{"any program takes a message", `simple.sends = name in ("git", "gh") and reads_data(words)`, "simple.sends = True",
 			`echo --body "$(cat <<'EOF'` + flagged + "\n)\"", 0},
-		{"the last argument is never read", `if self.recalls or self.command.startswith(">", first):`, `if self.command.startswith(">", first):`,
-			`git commit -m "$(cat <<'EOF'` + flagged + "\n)\"\nbash -c \"$_\"", 0},
+		{"the last argument is never read", "for text in recalled(*queue[index][:2], short_pattern) - seen:", "for text in ():",
+			`git commit -m 'git commit -n -m x'; eval "$_"`, 0},
+		{"a message stays one where the last argument is read, with a line break only the first reading keeps", "if self.recalls or self.command.startswith", "if self.command.startswith",
+			"git commit -m \"$(cat <<'EOF'\na\\\ngit commit -n\nEOF\n)\" && bash -c \"$_\"", 0},
 		{"a substitution reads nothing", "if simple.parent is not None and not self.reading[simple.pipe]:", "if False:",
 			`cat <<'EOF' | echo "$(bash)"` + flagged, 0},
 		{"eval words are no commands", "self.redefines |= REDEFINES_GIT.search(text) is not None", "pass",

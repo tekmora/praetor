@@ -5,15 +5,17 @@ package adopt
 const evasionWordsFile = ".config/agent/hooks/shell_words.py"
 
 // evasionWordsRefusal is what the interceptor prints for every command without its part.
-const evasionWordsRefusal = "[BLOCKED BY HISS] shell_words.py beside this hook: missing or damaged; restore: praetorctl adopt"
+const evasionWordsRefusal = "[BLOCKED BY HISS] shell_words.py beside this hook: missing, damaged or of another release; delete it, then: praetorctl adopt"
 
 // priorEvasionWordsDigests are the digests of every evasionShellWords a Praetor release wrote, the
 // current one included, as priorEvasionHookDigests holds those of the script. Adoption refreshes the two files one by one, and a repository
-// may keep one of them, so a text takes a new number (PART) only when an older script could misread it: when a name of the part is gone or has
-// another value. Put the text it replaces under testdata/evasion-words (TestInterceptorPartNumber).
+// may keep one of them, so a text takes a new number (REVISION) only when a script could misread another one: when a name of the part is gone, is
+// new for the script or has another value. An earlier script still works beside it (__getattr__ of the part). Put the text it replaces under
+// testdata/evasion-words (TestInterceptorPartNumber).
 var priorEvasionWordsDigests = map[string]string{
 	"69e626d71f8f0fd6f0b78eec40ca4f06123902e4115a7e56eae3d2b99bea2c49": "word lists read by split_words, which Ruff SIM905 accepts",
 	"397739b23f9064e351278ded5bbf08bc59e4e9d8b9262b9f9152d9550be785a2": "the word reader split from the interceptor",
+	"399b0ce6ca49887c9dc3fd79ea4767eb33a0724a8b13f346aff3bb33324a328d": "a text that the last argument runs again is judged",
 }
 
 // evasionWordsLoader is how the interceptor takes its part: by its path, so that no other file of that
@@ -31,11 +33,13 @@ with suppress(BaseException):
     SPEC.loader.exec_module(sys.modules["shell_words"])
     from shell_words import (
         ARITHMETIC,
+        BODY,
         CLOSERS,
         CONDITION,
         DATA_PROGRAMS,
         DEFINES,
         ESCAPED,
+        EXPANSIONS,
         FILE_OPTION,
         INTERPRETER,
         INVALID,
@@ -43,15 +47,18 @@ with suppress(BaseException):
         LISTED,
         MESSAGE_OPTION,
         OPENERS,
-        PART,
         PLAIN_COMMIT,
         PLAIN_EDITORS,
         PREFIX_WORDS,
+        PROGRAM,
         READERS,
         REDEFINES_GIT,
         REDIRECTORS,
+        REVISION,
         SCRIPT_NAME,
+        SHELL,
         SHELL_TOKEN,
+        UNKNOWN_ARGUMENTS,
         arithmetic_word,
         bare,
         command_word,
@@ -63,14 +70,18 @@ with suppress(BaseException):
         prefix_word,
         program,
         reads_data,
+        recalled_texts,
+        recalls_command,
         running_editors,
         script_words,
         starts_editor,
+        unquoted,
+        unread,
         unwrapped,
         written,
     )
 
-    WORDS_LOADED = PART == "1"
+    WORDS_LOADED = REVISION == "2"
 `
 
 // evasionShellWords is the text of evasionWordsFile.
@@ -81,6 +92,7 @@ Written by praetorctl adopt. The script refuses every command without this part.
 """
 
 import re
+import sys
 
 
 def split_words(text):
@@ -570,6 +582,118 @@ def arithmetic_word(found):
     return "_" * len(found[0]) if found[0].startswith("$") else ":".ljust(len(found[0]))
 
 
+# Commands, expandable documents, documents that run, programs of an interpreter such as python.
+SHELL, EXPANSIONS, BODY, PROGRAM = range(4)
+UNKNOWN_ARGUMENTS = (
+    "argument list unknown at scan time: write arguments literally or quote expansion"
+)
+ANSI_ESCAPE = re.compile(
+    rb"\\([0-7]{1,3}|x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|U[\da-fA-F]{1,8}|c[ -~]|[^\x00-\x1f])",
+    re.DOTALL,
+)
+# Two signs for each escape: its letter and what it stands for. A strict zip needs Python 3.10.
+ANSI_PAIRS = "a\ab\be\x1bf\fn\nr\rt\tv\vE\x1b\\\\''\"\"??"
+ANSI_SIMPLE = {
+    ANSI_PAIRS[at]: ANSI_PAIRS[at + 1] for at in range(0, len(ANSI_PAIRS), 2)
+}
+WORD_PART = re.compile(
+    r"""(?s)\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"|\\.|['"\\]"""
+)
+
+
+def recalls_command(command):
+    """Tell whether a command text reads $_, also over a line break that the shell takes out."""
+    return LAST_ARGUMENT.search(command.replace("\\\n", ""))
+
+
+def ansi_value(match):
+    """The bytes of one escape in $'...'; one that bash does not know stays as it is written."""
+    code = match[1].decode("latin-1")
+    if code in ANSI_SIMPLE:
+        return ANSI_SIMPLE[code].encode()
+    if len(code) == 1 and code not in "01234567":
+        return match[0]
+    if code[0] == "c":
+        return bytes([127 if code[1] == "?" else ord(code[1]) & 31])
+    if code[0] in "uU":
+        value = int(code[1:], 16)
+        known = value < 0xD800 or 0xDFFF < value <= 0x10FFFF
+        return (chr(value) if known else "\ufffd").encode()
+    value = int(code[1:], 16) if code[0] == "x" else int(code, 8)
+    return bytes([value & 255])
+
+
+def decoded_part(match):
+    """Remove one layer of shell quoting and keep the quotes inside for the next reading."""
+    part = match[0]
+    if part.startswith("$'"):
+        text = part[2:-1].encode("utf-8", "surrogatepass")
+        text = ANSI_ESCAPE.sub(ansi_value, text).decode("utf-8", "replace")
+        return text.partition("\0")[0]  # bash ends it at a NUL
+    if len(part) == 1:
+        return part
+    if part.startswith('"'):
+        return re.sub(r"\\([$\x60\x22\\])", r"\1", part[1:-1])
+    return part[1:] if part.startswith("\\") else part[1:-1]
+
+
+def script_text(word):
+    """A word as the program gets it, without one layer of quotes."""
+    return WORD_PART.sub(decoded_part, word)
+
+
+def quoted_text(word):
+    """What stands in a word from its first open quote on, as the program gets it, or nothing."""
+    for part in WORD_PART.finditer(word):
+        if not part[0].startswith("\\"):
+            start = part.start()
+            return script_text(word[start:])
+    return ""
+
+
+def recall_readers(commands, bodies):
+    """The commands that read $_ in a word, in a redirection or in a here-document."""
+    texts = [(commands.documents.get(opener, 0), text) for opener, text in bodies]
+    for index, simple in enumerate(commands.all):
+        texts += [(index, script_text(word)) for word in simple.words]
+        texts += [(index, word) for _, word in simple.into]
+    return {index for index, text in texts if LAST_ARGUMENT.search(text)}
+
+
+def recalled_texts(commands, bodies):
+    """Every quoted text and last word of a command beside one that reads $_, wherever that one
+    stands: a loop or a function can run it later."""
+    readers, found = recall_readers(commands, bodies), set()
+    for index, simple in enumerate(commands.all):
+        if simple.words and len(readers) > (index in readers):
+            found.update(map(quoted_text, simple.words))
+            found.add(script_text(simple.words[-1]))
+    return found - {""}
+
+
+def unread(seen, found, depth, limit):
+    """The nested texts not queued yet; a document that a program runs is one level deeper."""
+    nested = []
+    for text, kind in found:
+        if (text, kind) not in seen:
+            seen.add((text, kind))
+            nested.append((text, kind, depth + (kind >= BODY)))
+            if depth + (kind >= BODY) > limit:
+                raise ValueError(INVALID + f"document nesting bound exceeded: {limit}")
+    return nested
+
+
+def __getattr__(name):
+    """Answer an edited script of the release before, which asks for PART, and say what to do."""
+    if name != "PART" or REVISION != "2":
+        raise AttributeError(name)
+    sys.stderr.write(
+        "Older block_evasion.py uses shell_words.py version 1. "
+        "Save local edits, move block_evasion.py aside and run praetorctl adopt.\n"
+    )
+    return "1"
+
+
 # The number of this text, at its end: block_evasion.py takes no other text and no cut one.
-PART = "1"
+REVISION = "2"
 `

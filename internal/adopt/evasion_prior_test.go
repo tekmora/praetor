@@ -2,6 +2,7 @@ package adopt
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
@@ -9,7 +10,27 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cordanaLLM/praetor/internal/testsupport"
 )
+
+// TestEditedPriorEvasionHook pairs a locally edited version-one hook with the new reader. The warning must leave its verdict intact.
+func TestEditedPriorEvasionHook(t *testing.T) {
+	python := testsupport.PythonInterpreter(t)
+	script := filepath.Join(t.TempDir(), "block_evasion.py")
+	old := readFixtureDir(t, priorEvasionFixtures)["before-last-argument.block_evasion.py.txt"]
+	writeInterceptor(t, script, string(old)+"\n# Local edit\n")
+	for command, want := range map[string]int{"ls": 0, "git status": 0, "git commit -n -m x": 2} {
+		payload, err := json.Marshal(map[string]any{"tool_input": map[string]string{"command": command}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, warning := runInterceptorOutput(t, python, script, payload, nil)
+		if got != want || !strings.Contains(warning, "block_evasion.py") || !strings.Contains(warning, "praetorctl adopt") {
+			t.Errorf("%q: exit %d, want %d with update instructions, got %q", command, got, want, warning)
+		}
+	}
+}
 
 // priorEvasionFixtures holds every interceptor rendering a Praetor release wrote, one file per
 // digest of priorEvasionHookDigests.
@@ -35,6 +56,14 @@ func adoptEvasionFixture(t *testing.T, name, existing string, force bool) (strin
 // every digest has a fixture.
 func TestPriorEvasionHookDigests_Positive_ReproducedByFixtures(t *testing.T) {
 	assertPriorDigestsReproduced(t, priorEvasionFixtures, priorEvasionHookDigests)
+	// The current part already has a fixture under testdata/emitted.
+	earlier := maps.Clone(priorEvasionWordsDigests)
+	current := fixtureDigest(t, evasionWordsFile, []byte(evasionShellWords))
+	if _, recorded := earlier[current]; !recorded {
+		t.Fatalf("unrecorded word reader %s", current)
+	}
+	delete(earlier, current)
+	assertPriorDigestsReproduced(t, "testdata/evasion-words", earlier)
 }
 
 // Boundary: the current rendering is recorded, so the release that changes it still refreshes

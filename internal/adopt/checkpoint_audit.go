@@ -31,7 +31,7 @@ var currentCheckpointDigests = map[string]string{
 	checkpointPolicyModule:  "25e5297c5cac2480eb3c42f5bac0e694aac21775d5c2e4c5793692584d694500",
 	checkpointTree:          "ad30fce04c7bf969150cbcdfbe84344f9fd3799f5754474d7bbe031736f13d31",
 	checkpointLanded:        "090424a9d0aa5a2074176e6f42f82a60bb59d9c675e0cc94dfef8f4006d289c1",
-	checkpointPublication:   "e785978a672d56366d5b36bf42a742a0da78cf94dfd67237a171baea4ae4036e",
+	checkpointPublication:   "50952509675a425b269af6288863580eca565c02d05b5718ecf6bd99ceb0b8a0",
 }
 
 // AuditCheckpointBundle returns one warning line per checkpoint bundle file of the repository

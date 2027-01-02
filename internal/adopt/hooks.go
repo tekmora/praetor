@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -605,45 +606,62 @@ const evasionCommandSegments = `def commit_command(command, short_pattern):
     return search(domain, join_line_continuations(command))
 
 
-# What a queued text is: commands, a here-document with expansions, one that a program can run, or
-# one that an interpreter such as python or node can run.
-SHELL, EXPANSIONS, BODY, PROGRAM = 0, 1, 2, 3
-UNKNOWN_ARGUMENTS = (
-    "argument list unknown at scan time: write arguments literally or quote expansion"
-)
 # Follows the refusals that a text which only names the skip flag can cause.
 WAY_OUT = "; message naming such flag goes through file: git commit -F FILE, gh --body-file FILE"
 
 
 def command_segments(command, short_pattern):
-    """Scan executable message bodies iteratively, with no recursive parser calls."""
+    """The spans of a command, then, apart from them, the ones of each text that $_ runs again."""
     if PLAIN_COMMIT.fullmatch(command):
         return []
-    queue, parts, seen = [(command, SHELL, 0)], [], set()
-    bound = len(command) + 1
+    queue, seen, budget = [(command, SHELL, 0)], set(), MAX_SCAN_CHARS
+    parts = read_segments(queue, short_pattern, len(command) + 1)
+    for index in range(MAX_SCAN_CHARS):
+        if index >= len(queue):
+            break
+        for text in recalled(*queue[index][:2], short_pattern) - seen:
+            budget -= len(text)
+            if budget < 0:
+                raise ValueError(UNKNOWN_ARGUMENTS)
+            again = [(text, BODY, 0)]
+            try:
+                found = read_segments(again, short_pattern, len(text) + 1)
+            except ValueError:  # such as an unknown argument list: judged as it stands
+                again, found = [], [(text, True)]
+            parts += found + [(unquoted(part), veto) for part, veto in found]
+            queue += again
+            seen.add(text)
+    return parts
+
+
+def recalled(command, kind, short_pattern):
+    """The texts of one command text that its $_ can run; one that is no shell text has none."""
+    if kind == EXPANSIONS or not recalls_command(command):
+        return set()
+    spans = CommandSpans(command, short_pattern)
+    try:
+        spans.walk(spans.step, True)
+    except ValueError:
+        return set()
+    commands = CommandList(command, "".join(spans.skeleton))
+    bodies = [(at, command[start:end]) for at, start, end, _ in spans.bodies]
+    return recalled_texts(commands, bodies)
+
+
+def read_segments(queue, short_pattern, bound):
+    """Scan executable message bodies iteratively, with no recursive parser calls."""
+    parts, seen = [], set()
     for index in range(bound):
         if index >= len(queue):
             break
         text, kind, depth = queue[index]
         spans, found = scan_shell_input((text, kind), short_pattern)
         parts.extend(spans)
-        nested = unread(seen, found, depth)
+        nested = unread(seen, found, depth, CommandSpans.nesting_limit)
         queue.extend(nested)
         if len(queue) > bound:
             raise ValueError(f"{INVALID}executable span bound exceeded: {bound}")
     return parts
-
-
-def unread(seen, found, depth):
-    """The nested texts not queued yet; a document that a program runs is one level deeper."""
-    nested = []
-    for text, kind in found:
-        if (text, kind) not in seen:
-            seen.add((text, kind))
-            nested.append((text, kind, depth + (kind >= BODY)))
-            if depth + (kind >= BODY) > CommandSpans.nesting_limit:
-                raise ValueError(INVALID + "document nesting bound exceeded: 16")
-    return nested
 
 
 def scan_body(text, short_pattern, foreign):
@@ -953,7 +971,8 @@ class CommandList:
                 makers.setdefault(file, []).append(index)
         # A command is read once for a file that runs, once more where an interpreter runs it.
         while names:
-            foreign = ran[name := names.pop()]
+            name = names.pop()
+            foreign = ran[name]
             for index in makers.get(name, ()):
                 if index in seen and (seen[index] or not foreign):
                     continue
@@ -1561,7 +1580,7 @@ def search_command(pattern, text, segments, short_pattern):
 
 // noInputRefusal is the refusal of a call with neither arguments nor piped input. It is the
 // interceptor's own: the Go engine always reads the payload its client pipes in.
-const noInputRefusal = "[BLOCKED BY HISS] input: PreToolUse JSON on stdin or command arguments required"
+const noInputRefusal = "[BLOCKED BY HISS] input: PreToolUse JSON on stdin or command arguments required; none given"
 
 // interceptorRefusal is one refusal text the interceptor prints, under its Python name.
 type interceptorRefusal struct {
@@ -1967,13 +1986,15 @@ var priorEvasionHookDigests = map[string]string{
 	"d3dcb48d31aed45db876298e355fe4a815c688d1cac59ff4ec90b7d5b42cd669": "privilege escalation refusal and bounded diagnostics",
 	"1adce72984aa3c355370298290876e99f536007ee486663eef61634659d0e55a": "whole-word literal boundary without codespell split",
 	"8c0977a2af2ca2431af4dad5df5e59cc18fb94f43c1372ae0abaf71fbde54d32": "a document or quoted words that a program can run are read as commands",
+	"4f98d67fd3c59d0a8c43b15d776878a5713cac031b70bd91c85a3e8e43f8865e": "a text that the last argument runs again is judged",
 }
 
 // reconcileEvasionHook scaffolds the interceptor. It is generated, not audit-verified, so an
 // edited copy is kept, --force included, and an unedited earlier rendering is refreshed
 // (priorEvasionHookDigests). With vendored set, the repository carries the canonical hook
 // policy, whose interceptor belongs to that vendored bundle: an existing copy is never
-// refreshed, so the policy and its interceptor stay one version.
+// refreshed, so the policy and its interceptor stay one version. None is written there either
+// beside a part of another release.
 func reconcileEvasionHook(ctx context.Context, s *adoptSession, vendored bool) error {
 	sc := scaffold{
 		rel:       evasionHookFile,
@@ -1996,11 +2017,54 @@ func reconcileEvasionHook(ctx context.Context, s *adoptSession, vendored bool) e
 	if !vendored {
 		sc.prior, words.prior = priorEvasionHookDigests, priorEvasionWordsDigests
 	}
-	// The part comes first: a script without it refuses every command.
-	if _, err := s.scaffoldFile(ctx, words); err != nil {
+	// The part comes first: a script without it refuses every command, and so does one beside the part of an earlier release.
+	state, err := s.scaffoldFile(ctx, words)
+	if err != nil {
 		return err
 	}
-	_, err := s.scaffoldFile(ctx, sc)
+	if state != scaffoldWritten && state != scaffoldIdentical && !s.hasCurrentPart() && (!vendored || s.lacksEvasionHook()) {
+		return s.keepEvasionHook(ctx, sc)
+	}
+	_, err = s.scaffoldFile(ctx, sc)
+	return err
+}
+
+// lacksEvasionHook reports whether the repository holds no script.
+func (s *adoptSession) lacksEvasionHook() bool {
+	full, err := repoFile(s.repoPath, evasionHookFile)
+	return err == nil && !fileExists(full)
+}
+
+// maxEvasionPart bounds the read of a part that the repository edited.
+const maxEvasionPart = 1 << 20
+
+// hasCurrentPart reports whether the part that adoption kept, with the repository's own edits or behind a link, still holds the number the
+// script asks for. Python follows the link too.
+func (s *adoptSession) hasCurrentPart() bool {
+	full, err := repoFile(s.repoPath, evasionWordsFile)
+	if err != nil {
+		return false
+	}
+	text, err := util.ReadFileLimited(full, maxEvasionPart)
+	return err == nil && holdsCurrentNumber(text)
+}
+
+// holdsCurrentNumber reports whether a line of text is the one that ends the part of this release, with its number.
+func holdsCurrentNumber(text []byte) bool {
+	lines := strings.Split(strings.TrimSpace(evasionShellWords), "\n")
+	return slices.Contains(strings.Split(strings.ReplaceAll(string(text), "\r\n", "\n"), "\n"), lines[len(lines)-1])
+}
+
+// keepEvasionHook leaves the script sc as it is beside a part that adoption kept, and writes none where there is none.
+func (s *adoptSession) keepEvasionHook(ctx context.Context, sc scaffold) error {
+	s.report.addWarning("%s is not the word reader this release writes, so %s is left as it is: the current one would refuse every command beside it. "+
+		"To get the current pair, save your edits, delete %s and re-run adopt", evasionWordsFile, sc.rel, evasionWordsFile)
+	full, err := repoFile(s.repoPath, sc.rel)
+	if err != nil || !fileExists(full) {
+		return err
+	}
+	sc.prior = nil
+	_, err = s.scaffoldFile(ctx, sc)
 	return err
 }
 

@@ -558,7 +558,7 @@ func TestEmittedEvasionQueueBoundMutant(t *testing.T) {
 	const bound = "        if len(queue) > bound:\n" +
 		"            raise ValueError(f\"{INVALID}executable span bound exceeded: {bound}\")\n"
 	rendered := strings.Replace(buildBlockEvasionPY(), "queue.extend(nested)",
-		"queue.extend([queue[0]] * (len(command) + 1))", 1)
+		"queue.extend([queue[0]] * bound)", 1)
 	mutant := strings.Replace(rendered, bound, "", 1)
 	if mutant == rendered {
 		t.Fatal("queue-bound mutation did not change the rendering")
@@ -1317,5 +1317,17 @@ func TestEmittedInterceptorSearchesLikeTheEngineGuard(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "return search(pattern, text)") || strings.Contains(rendered, "        if re.search(pattern, text):\n") {
 		t.Fatal("the rendered interceptor does not judge its rules through search")
+	}
+}
+
+// Planted: one refusal fitted a line of its own but not behind its name. black and Ruff lay that out in two ways, so one of them always
+// found something in the file.
+func TestInterceptorTextsSuitBothFormatters(t *testing.T) {
+	adjacent := regexp.MustCompile(`(?m)^ +r?"[^"\n]*" r?"`)
+	if found := adjacent.FindString(buildBlockEvasionPY()); found != "" {
+		t.Errorf("two literals on one line: %s: give the text another length", found)
+	}
+	if laid := pythonAssignment("NAME_OF_A_REFUSAL", pyToken{strings.Repeat("a b ", 20), pyString}); !adjacent.MatchString(laid) {
+		t.Errorf("the pattern does not see the layout it is for: %s", laid)
 	}
 }

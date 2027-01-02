@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -64,7 +65,7 @@ func damagedWords() map[string]func(t *testing.T, words string) {
 		},
 		"empty":            text(""),
 		"cut at its end":   text(strings.TrimSuffix(evasionShellWords, evasionWordsNumber(evasionShellWords)+"\n")),
-		"another number":   text(strings.Replace(evasionShellWords, evasionWordsNumber(evasionShellWords), `PART = "0"`, 1)),
+		"another number":   text(strings.Replace(evasionShellWords, evasionWordsNumber(evasionShellWords), `REVISION = "0"`, 1)),
 		"cut in a word":    text(evasionShellWords[:len(evasionShellWords)/2]),
 		"without one name": text(strings.Replace(evasionShellWords, "def hands_on(", "def hands_off(", 1)),
 		"no text":          text("\xff\xfe\x00"),
@@ -100,7 +101,7 @@ print(" ".join(k for k in older if k not in newer or newer[k] != older[k]))
 // gone or has another value. Every text a release wrote stands in the fixtures, apart from the current one. One of another number is only recorded.
 func TestInterceptorPartNumber(t *testing.T) {
 	python, number := testsupport.PythonInterpreter(t), evasionWordsNumber(evasionShellWords)
-	if !strings.Contains(evasionWordsLoader, "WORDS_LOADED = PART == "+strings.TrimPrefix(number, "PART = ")) {
+	if !strings.Contains(evasionWordsLoader, "WORDS_LOADED = REVISION == "+strings.TrimPrefix(number, "REVISION = ")) {
 		t.Errorf("evasionWordsLoader asks for another number than %q", number)
 	}
 	older, err := filepath.Glob(filepath.Join(priorEvasionWordsFixtures, "*.shell_words.py.txt"))
@@ -126,25 +127,97 @@ func TestInterceptorPartNumber(t *testing.T) {
 	}
 }
 
-// Planted: adoption refreshed one file of the interceptor beside an edited, linked or read-only other one, and the script then refused every
-// command, since the part had got a new number for the same content. Each mixture judges commands.
-func TestInterceptorWorksBesideThePartOfAnotherRelease(t *testing.T) {
+// Planted: a part of another release locked the shell tool: the script beside it refused every command. An earlier script works beside the
+// current part, which answers it with a hint. The current script needs names that an earlier part lacks, so it refuses, and adoption never
+// leaves the two together (TestAdoptLeavesNoScriptBesideAnEarlierPart).
+func TestInterceptorBesideThePartOfAnotherRelease(t *testing.T) {
 	python, _ := emittedInterceptor(t)
-	script, part := mustRead(t, filepath.Join(priorEvasionFixtures, "before-ruff-collections.block_evasion.py.txt")),
-		mustRead(t, filepath.Join(priorEvasionWordsFixtures, "split-literals.shell_words.py.txt"))
-	for name, pair := range map[string][2]string{
-		"earlier script": {script, evasionShellWords},
-		"earlier part":   {buildBlockEvasionPY(), part},
-		"both earlier":   {script, part},
+	earlier := func(folder, name string) string { return mustRead(t, filepath.Join(folder, name)) }
+	part := earlier(priorEvasionWordsFixtures, "split-words.shell_words.py.txt")
+	for name, tc := range map[string]struct {
+		script, words string
+		harmless      int
+	}{
+		"first script":                    {earlier(priorEvasionFixtures, "before-ruff-collections.block_evasion.py.txt"), evasionShellWords, 0},
+		"script of the release before":    {earlier(priorEvasionFixtures, "before-last-argument.block_evasion.py.txt"), evasionShellWords, 0},
+		"both of the release before":      {earlier(priorEvasionFixtures, "before-last-argument.block_evasion.py.txt"), part, 0},
+		"current script, an earlier part": {buildBlockEvasionPY(), part, 2},
 	} {
 		dir := t.TempDir()
 		hook := filepath.Join(dir, filepath.Base(evasionHookFile))
-		mustWrite(t, hook, pair[0])
-		mustWrite(t, filepath.Join(dir, filepath.Base(evasionWordsFile)), pair[1])
-		for command, want := range map[string]int{"git status": 0, "git commit --no-" + "verify": 2} {
-			if code, stderr := runInterceptorOutput(t, python, hook, []byte(`{"tool_input":{"command":"`+command+`"}}`), nil); code != want {
+		mustWrite(t, hook, tc.script)
+		mustWrite(t, filepath.Join(dir, filepath.Base(evasionWordsFile)), tc.words)
+		for command, want := range map[string]int{"git status": tc.harmless, "git commit --no-" + "verify": 2} {
+			if code, stderr := runInterceptorOutput(t, python, hook, []byte(`{"tool_input":{"command":"`+command+`"}}`), nil); (code != 0) != (want != 0) {
 				t.Errorf("%s, %s: exit %d, want %d, %s", name, command, code, want, stderr)
 			}
+		}
+	}
+}
+
+// adoptBesidePart runs the interceptor step over a repository that holds script and words, each left out when it is empty, the second behind a
+// link when linked. It returns the path of the script and the warnings.
+func adoptBesidePart(t *testing.T, script, words string, linked, vendored bool) (hook, said string) {
+	t.Helper()
+	repo := t.TempDir()
+	hook, part := filepath.Join(repo, filepath.FromSlash(evasionHookFile)), filepath.Join(repo, filepath.FromSlash(evasionWordsFile))
+	for path, text := range map[string]string{hook: script, part: words} {
+		if text != "" {
+			mustWrite(t, path, text)
+		}
+	}
+	if linked {
+		if err := errors.Join(os.Rename(part, part+".own"), os.Symlink(filepath.Base(part)+".own", part)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &adoptSession{repoPath: repo, report: &AdoptReport{DebtBreakdown: map[string]int{}}}
+	if err := reconcileEvasionHook(t.Context(), s, vendored); err != nil {
+		t.Fatal(err)
+	}
+	return hook, strings.Join(s.report.Warnings, "\n")
+}
+
+// Planted: adoption refreshed the script beside a part it kept, an edited, a linked or an unreadable one, and the script then refused every
+// command. It stays as it is there, a new one is not written, and the report says what to do. Each pair that is left judges a command.
+// Beside the canonical policy, which keeps its files, the missing script was written beside the part of the release before.
+func TestAdoptLeavesNoScriptBesideAnEarlierPart(t *testing.T) {
+	python, _ := emittedInterceptor(t)
+	script := mustRead(t, filepath.Join(priorEvasionFixtures, "before-last-argument.block_evasion.py.txt"))
+	part := mustRead(t, filepath.Join(priorEvasionWordsFixtures, "split-words.shell_words.py.txt"))
+	edited := strings.Replace(part, "\nPART = ", "\n# own line\nPART = ", 1)
+	for name, tc := range map[string]struct {
+		script, words                  string
+		linked, vendored, warns, stays bool
+	}{
+		"both earlier":                 {script: script, words: part},
+		"an edited part":               {script: script, words: edited, warns: true, stays: true},
+		"a linked part":                {script: script, words: part, linked: true, warns: true, stays: true},
+		"an edited part and no script": {words: edited, warns: true},
+		"no part":                      {script: script},
+		"an edited current part":       {script: script, words: "# own line\n" + evasionShellWords},
+		"a line behind a current part": {script: script, words: evasionShellWords + "# own line\n"},
+		"a linked current part":        {script: script, words: evasionShellWords, linked: true},
+		"vendored, both earlier":       {script: script, words: part, vendored: true, stays: true},
+		"vendored, no script":          {words: part, vendored: true, warns: true},
+		"vendored, edited, no script":  {words: edited, vendored: true, warns: true},
+	} {
+		if tc.linked && runtime.GOOS == "windows" {
+			continue // a link needs a right of its own there
+		}
+		hook, said := adoptBesidePart(t, tc.script, tc.words, tc.linked, tc.vendored)
+		if strings.Contains(said, "delete "+evasionWordsFile) != tc.warns {
+			t.Errorf("%s: warnings %q", name, said)
+		}
+		if tc.script == "" {
+			if fileExists(hook) {
+				t.Errorf("%s: a script was written beside it", name)
+			}
+			continue
+		}
+		code, stderr := runInterceptorOutput(t, python, hook, []byte(`{"tool_input":{"command":"git status"}}`), nil)
+		if got := mustRead(t, hook) == buildBlockEvasionPY(); got == tc.stays || code != 0 {
+			t.Errorf("%s: script refreshed %t, a harmless command ends with %d, %s", name, got, code, stderr)
 		}
 	}
 }
