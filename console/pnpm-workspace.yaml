@@ -16,4 +16,4 @@ minimumReleaseAgeExclude:
 saveExact: true
 engineStrict: true
 overrides:
-  minimatch: 11.0.25
+  minimatch: 11.0.31

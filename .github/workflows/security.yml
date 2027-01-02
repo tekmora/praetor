@@ -130,7 +130,7 @@ jobs:
       # Pinned binary archive with sha256 checksum verification before use.
       - name: Install Trivy
         run: |
-          TRIVY_VERSION="0.75.0"
+          TRIVY_VERSION="0.77.0"
           TRIVY_SHA256="c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f"
           curl -sSfL --max-time 60 "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "${RUNNER_TEMP}/trivy.tar.gz"
           echo "${TRIVY_SHA256}  ${RUNNER_TEMP}/trivy.tar.gz" | sha256sum -c -

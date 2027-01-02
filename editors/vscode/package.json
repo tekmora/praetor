@@ -126,9 +126,9 @@
     "test:host": "npm run compile && node scripts/host-smoke.mjs"
   },
   "devDependencies": {
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.12",
     "@types/vscode": "1.107.0",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "capabilities": {
     "untrustedWorkspaces": {
