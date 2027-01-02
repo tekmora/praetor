@@ -35,10 +35,11 @@ var (
 	errHookOperatorForgeSettings = errors.New("operator forge settings unavailable")
 	ghAPIScopedPath              = regexp.MustCompile(`(?i)(?:^|/)(?:issues|pulls|comments)(?:/|$|\?)`)
 	ghWriteWordPattern           = regexp.MustCompile(ghWriteWordSource(scopedGHActions))
+	ghWordPattern                = regexp.MustCompile(`\bg(?:['"\\]|\\\r?\n)*h\b`)
 	catSubstPattern              = regexp.MustCompile(`\$\(\s*cat(?:\s+--)?\s+([^\s<>|;&)]+)\s*\)`)
 	scopedGHActions              = map[string]map[string]bool{
 		"issue":   {"create": true, "edit": true, "comment": true, "close": true, "reopen": true},
-		"pr":      {"create": true, "edit": true, "comment": true, "review": true, "close": true, "reopen": true, "merge": true},
+		"pr":      {"create": true, "new": true, "edit": true, "comment": true, "review": true, "close": true, "reopen": true, "merge": true},
 		"release": {"create": true, "edit": true},
 	}
 	ghAPIValueFlags = map[string]bool{
@@ -90,6 +91,9 @@ type ghDirPolicy struct {
 // refuses unreadable text and foreign references. Manifest defects are stated findings,
 // never a refusal of a write containing no active reference.
 func evaluateForgeTextRefs(ctx context.Context, canonical Canonical, root string, in Invocation) Verdict {
+	if !ghWordPattern.MatchString(canonical.Command) {
+		return Verdict{Outcome: Allow}
+	}
 	ctx, cancel := context.WithTimeout(ctx, forgeTextReadTimeout)
 	defer cancel()
 	baseDir := commandBase(canonical, in.WorkDir)
@@ -108,7 +112,7 @@ func evaluateForgeTextRefs(ctx context.Context, canonical Canonical, root string
 	for i := 0; i < len(calls) && i < maxForgeTextSegments; i++ {
 		dirPolicy, ok := dirPolicies[calls[i].dir]
 		if !ok {
-			dirPolicy = resolveGHDirPolicy(ctx, calls[i].dir, in.Getenv)
+			dirPolicy = resolveGHDirPolicy(ctx, calls[i].dir, in)
 			dirPolicies[calls[i].dir] = dirPolicy
 		}
 		verdict := judgeResolvedGHWriteCall(ctx, calls[i], dirPolicy)
@@ -130,12 +134,12 @@ func appendUniqueNotice(notices []string, notice string) []string {
 
 // resolveGHDirPolicy resolves the repository root and trusted organisations for dir once.
 // Commands outside any git repository keep an empty root so no arbitrary directory manifest is loaded.
-func resolveGHDirPolicy(ctx context.Context, dir string, getenv func(string) string) ghDirPolicy {
+func resolveGHDirPolicy(ctx context.Context, dir string, in Invocation) ghDirPolicy {
 	root, err := repositoryRoot(ctx, dir)
 	if err != nil {
 		return ghDirPolicy{err: err}
 	}
-	own, noOrgList, notice, err := resolveHookOwnOrganizations(ctx, root, getenv)
+	own, noOrgList, notice, err := resolveHookOwnOrganizations(ctx, root, in)
 	if errors.Is(err, errHookOperatorForgeSettings) {
 		return ghDirPolicy{err: err}
 	}
@@ -196,8 +200,8 @@ func forgeTextDeny(detail string, noOrgList bool) Verdict {
 // resolveHookOwnOrganizations resolves the trusted forge organisations from operator
 // settings, the command manifest and repository identity. Invalid manifests contribute only a
 // finding; their organisations are never trusted.
-func resolveHookOwnOrganizations(ctx context.Context, root string, getenv func(string) string) ([]string, bool, string, error) {
-	opForge, err := loadOperatorForgeSettings(ctx, getenv)
+func resolveHookOwnOrganizations(ctx context.Context, root string, in Invocation) ([]string, bool, string, error) {
+	opForge, err := loadOperatorForgeSettings(ctx, in)
 	if err != nil {
 		return nil, false, "", fmt.Errorf("%w: %w", errHookOperatorForgeSettings, err)
 	}
@@ -205,7 +209,7 @@ func resolveHookOwnOrganizations(ctx context.Context, root string, getenv func(s
 	if root != "" {
 		manifestPath = filepath.Join(root, manifestName)
 	}
-	resolved, err := forge.ResolveOwnOrganizationSources(ctx, root, manifestPath, opForge.OwnOrganizations, getenv)
+	resolved, err := forge.ResolveOwnOrganizationSources(ctx, root, manifestPath, opForge.OwnOrganizations, in.Getenv)
 	notice := ""
 	if resolved.ManifestProblem != nil {
 		sources := strings.Join(resolved.Sources, ", ")
@@ -218,9 +222,16 @@ func resolveHookOwnOrganizations(ctx context.Context, root string, getenv func(s
 	return resolved.Organizations, noOrgList, notice, err
 }
 
-// loadOperatorForgeSettings loads operator-level forge settings when fleet or workstation
-// config environment variables are set, refusing invalid operator policy files.
-func loadOperatorForgeSettings(ctx context.Context, getenv func(string) string) (config.ForgeSettings, error) {
+// loadOperatorForgeSettings uses CLI-selected settings, refusing selection errors; callers
+// without selected settings retain environment-only loading and validation.
+func loadOperatorForgeSettings(ctx context.Context, in Invocation) (config.ForgeSettings, error) {
+	if in.SettingsError != nil {
+		return config.ForgeSettings{}, in.SettingsError
+	}
+	if in.Forge != nil {
+		return *in.Forge, nil
+	}
+	getenv := in.Getenv
 	if getenv == nil {
 		return config.ForgeSettings{}, nil
 	}
@@ -257,9 +268,7 @@ func collectGHWriteCalls(command, baseDir string) ([]ghWriteCall, error) {
 		segWords := fields[start:i]
 		dirStack = pushSubshellLevel(dirStack, countSubshellOpeners(segWords))
 		closers := min(subshellClosers(segWords, countSubshellClosers(segWords)), max(0, len(dirStack)-1))
-		if closers > 0 {
-			segWords = trimSegmentTrailingParens(segWords, closers)
-		}
+		segWords = trimSegmentTrailingParens(segWords, closers)
 		call, nextDir, ok := parseSegmentGHCall(command, segWords, dirStack[len(dirStack)-1])
 		dirStack[len(dirStack)-1] = nextDir
 		if ok {
@@ -546,9 +555,16 @@ func shellWordsText(words []string) string {
 	return strings.Join(unquoted, " ")
 }
 
-// shellFieldsForGH splits command into shell words with forge.ShellFields, refusing any
-// forge.ErrShellReadLimit error, commands over maxForgeTextWords, or parse errors on commands matching ghWriteWordPattern.
+// shellFieldsForGH separates redirects from a simple gh command before the
+// general shell reader can mistake body data for syntax. parseSegmentGHCall
+// still checks the original input when a body flag reads standard input.
+// Compound commands still use the bounded general reader and its write checks.
 func shellFieldsForGH(command string) ([]string, error) {
+	if strings.ContainsAny(command, "<>") {
+		if _, words, err := literalGHCommand(command); err == nil {
+			return words, nil
+		}
+	}
 	fields, err := forge.ShellFields(command)
 	if err != nil {
 		if errors.Is(err, forge.ErrShellReadLimit) || ghWriteWordPattern.MatchString(command) {
@@ -605,11 +621,11 @@ func classifyGHCall(args []string) (string, []string, bool) {
 }
 
 // nextGHPositional returns the next non-flag positional token in args starting at start,
-// skipping -R/--repo values and flag tokens and refusing when no positional token remains.
+// skipping value-taking global options and flag tokens, refusing absent positional tokens.
 func nextGHPositional(args []string, start int) (string, int, bool) {
 	for i := start; i < len(args) && i < maxForgeTextWords; i++ {
-		tok := unquoteTarget(args[i])
-		if tok == "-R" || tok == "--repo" {
+		tok := unquoteShellWord(args[i])
+		if tok == "-R" || tok == "--repo" || tok == "--hostname" {
 			i++
 			continue
 		}
@@ -630,55 +646,77 @@ func isScopedGHSubcommand(subcmd, action string) bool {
 // isScopedGHAPI reports whether a gh api argument list targets an issues, pulls or comments
 // endpoint with a non-read method or field flags, refusing GET/HEAD reads and unscoped paths.
 func isScopedGHAPI(args []string) bool {
-	hasPath, hasFields, method := scanGHAPIArgs(args)
-	if !hasPath || method == "GET" || method == "HEAD" {
+	request := scanGHAPIArgs(args)
+	return request.scoped && request.writes()
+}
+
+// ghAPIRequest retains the literal endpoint and payload flags for both forge guards.
+type ghAPIRequest struct {
+	endpoint, method string
+	scoped, input    bool
+	fields           []ghAPIField
+}
+
+// ghAPIField distinguishes typed fields (which can load files) from raw values.
+type ghAPIField struct {
+	key, value string
+	typed      bool
+}
+
+// writes follows gh api's implicit POST for fields and explicit read overrides.
+func (request ghAPIRequest) writes() bool {
+	if request.method == "GET" || request.method == "HEAD" {
 		return false
 	}
-	return method != "" || hasFields
+	return request.method != "" || request.input || len(request.fields) != 0
 }
 
-// scanGHAPIArgs scans gh api arguments for a scoped endpoint path, field/input flags and
-// an explicit HTTP method, skipping non-field option values.
-func scanGHAPIArgs(args []string) (bool, bool, string) {
-	hasPath, hasFields := false, false
-	method := ""
+// scanGHAPIArgs skips option operands so only positional words supply the endpoint.
+func scanGHAPIArgs(args []string) ghAPIRequest {
+	var request ghAPIRequest
 	for i := 0; i < len(args) && i < maxForgeTextWords; i++ {
-		tok := unquoteTarget(args[i])
-		if val, next, ok, _ := flagValue(args, i, "-X", "-X", "--method"); ok {
-			method, i = strings.ToUpper(unquoteTarget(val)), next
+		tok := unquoteShellWord(args[i])
+		if val, _, next, ok := ghDecodedFlag(args, i, "-X", "--method"); ok {
+			request.method, i = strings.ToUpper(val), next
 			continue
 		}
-		if next, ok := parseGHAPIFieldFlag(args, i, tok); ok {
-			hasFields, i = true, next
+		if field, next, ok := parseGHAPIFieldFlag(args, i, tok); ok {
+			request.addField(field)
+			i = next
 			continue
 		}
-		i, hasPath = stepGHAPIOtherArg(tok, i, hasPath)
+		if ghAPIValueFlags[tok] {
+			i++
+		} else if !strings.HasPrefix(tok, "-") {
+			request.endpoint = tok
+			request.scoped = request.scoped || ghAPIScopedPath.MatchString(tok)
+		}
 	}
-	return hasPath, hasFields, method
+	return request
 }
 
-// stepGHAPIOtherArg advances past value-taking gh api flags and records whether tok matches
-// a scoped issues, pulls or comments endpoint path.
-func stepGHAPIOtherArg(tok string, i int, hasPath bool) (int, bool) {
-	if ghAPIValueFlags[tok] {
-		return i + 1, hasPath
+// addField distinguishes opaque input from individual fields.
+func (request *ghAPIRequest) addField(field ghAPIField) {
+	if field.key == "" {
+		request.input = true
+		return
 	}
-	if !strings.HasPrefix(tok, "-") && ghAPIScopedPath.MatchString(tok) {
-		return i, true
-	}
-	return i, hasPath
+	request.fields = append(request.fields, field)
 }
 
-// parseGHAPIFieldFlag checks whether args[i] is a gh api field or input flag (-f, -F,
-// --field, --raw-field, --input) and returns the next index when matched, refusing other flags.
-func parseGHAPIFieldFlag(args []string, i int, tok string) (int, bool) {
-	if _, next, ok, _ := flagValue(args, i, "-f", "-f", "--raw-field", "--input"); ok {
-		return next, true
+// parseGHAPIFieldFlag returns a decoded field or an empty key for opaque input.
+func parseGHAPIFieldFlag(args []string, i int, tok string) (ghAPIField, int, bool) {
+	if tok == "--input" || strings.HasPrefix(tok, "--input=") {
+		_, next, ok, _ := flagValue(args, i, "", "--input")
+		return ghAPIField{}, next, ok
 	}
-	if _, next, ok, _ := flagValue(args, i, "-F", "-F", "--field"); ok {
-		return next, true
+	value, _, next, typed := ghDecodedFlag(args, i, "-F", "--field")
+	matched := typed
+	if !typed {
+		value, _, next, matched = ghDecodedFlag(args, i, "-f", "--raw-field")
 	}
-	return i, false
+	key, value, _ := strings.Cut(value, "=")
+	return ghAPIField{key, value, typed}, next, matched
 }
 
 // extractGHCallFiles collects file paths referenced by gh flags and $(cat <path>)
@@ -774,7 +812,7 @@ func extractFlagFile(subcmd string, args []string, i int) (string, int, bool, bo
 // flagValue parses separate, inline (=) or attached short flag values at args[i] for
 // names, refusing a matched flag whose value is missing or empty.
 func flagValue(args []string, i int, short string, names ...string) (string, int, bool, bool) {
-	tok := unquoteTarget(args[i])
+	tok := unquoteShellWord(args[i])
 	for j := 0; j < len(names) && j < 4; j++ {
 		if tok == names[j] {
 			if i+1 >= len(args) {
@@ -786,10 +824,51 @@ func flagValue(args []string, i int, short string, names ...string) (string, int
 			return val, i, true, val != ""
 		}
 	}
-	if short != "" && strings.HasPrefix(tok, short) && len(tok) > len(short) {
+	return shortFlagValue(args, i, tok, short)
+}
+
+// shortFlagValue preserves direct shorthands and reads a value after create's boolean cluster.
+func shortFlagValue(args []string, i int, tok, short string) (string, int, bool, bool) {
+	if short == "" || strings.HasPrefix(tok, "--") {
+		return "", i, false, false
+	}
+	if strings.HasPrefix(tok, short) && len(tok) > len(short) {
 		return tok[len(short):], i, true, true
 	}
-	return "", i, false, false
+	option, tail, _ := ghCreateShortOption(tok)
+	if option != short {
+		return "", i, false, false
+	}
+	if tail != "" {
+		value := strings.TrimPrefix(tail, "=")
+		return value, i, true, value != ""
+	}
+	if i+1 < len(args) {
+		return args[i+1], i + 1, true, true
+	}
+	return tok, i, true, false
+}
+
+// ghCreateShortOption stops at the first value shorthand or unknown cluster member.
+// Create shorthands: cli/cli v2.104.0 pkg/cmd/pr/create/create.go; R: pkg/cmd/pr/pr.go.
+// https://github.com/cli/cli/blob/v2.104.0/pkg/cmd/pr/create/create.go
+// Cobra v1.10.2 command.go adds boolean h. pflag v1.1.0 flag.go consumes the remaining value.
+func ghCreateShortOption(tok string) (option, tail, unknown string) {
+	if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") {
+		return "", "", ""
+	}
+	for j := 1; j < len(tok); j++ {
+		if strings.ContainsRune("tRabFBHrlpmT", rune(tok[j])) {
+			return "-" + tok[j:j+1], tok[j+1:], ""
+		}
+		if !strings.ContainsRune("defwh", rune(tok[j])) {
+			return "", "", "-" + tok[j:j+1]
+		}
+		if j+1 < len(tok) && tok[j+1] == '=' {
+			return "", "", ""
+		}
+	}
+	return "", "", ""
 }
 
 // extractAPIFieldFile extracts the file path from a gh api key=@path field assignment,

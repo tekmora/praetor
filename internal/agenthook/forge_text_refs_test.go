@@ -103,6 +103,7 @@ func TestForgeTextRefsRefusedPerForm(t *testing.T) {
 
 	cases := []struct{ name, command, wantSpan string }{
 		{"inline owner/repo#N in --body", `gh issue create --title "Bug report" --body "Reproduces outside-org/project#42 on Linux"`, `outside-org/project#42`},
+		{"new alias with foreign title", `gh pr new --title "See outside-org/project#43"`, "outside-org/project#43"},
 		{"github.com/<outside>/<repo>/issues/N in --title", `gh pr create --title "Follow up on https://github.com/outside-org/project/issues/19" --body "Clean fix"`, `https://github.com/outside-org/project/issues/19`},
 		{"github.com/<outside>/<repo>/pull/N in --body-file", `gh pr edit 12 --body-file pr-body.md`, `https://github.com/outside-org/project/pull/77`},
 		{"owner/repo#N in gh api -f body=", `gh api repos/fleet-org/governed-repo/issues/5/comments -f body="Upstream issue outside-org/project#63"`, `outside-org/project#63`},
@@ -161,6 +162,10 @@ func TestForgeTextRefsAcceptedCases(t *testing.T) {
 		{
 			name:    "body file with fleet refs and code spans",
 			command: `gh pr create --title "Clean PR" --body-file good-body.md`,
+		},
+		{
+			name:    "new alias with local title",
+			command: `gh pr new --title "Track fleet-org/other#12"`,
 		},
 		{
 			name:    "gh pr view read command",

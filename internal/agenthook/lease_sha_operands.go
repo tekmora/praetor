@@ -105,7 +105,7 @@ func apiArgumentSHAs(args []string) []commitSHAOperand {
 			i = next
 			continue
 		}
-		if next, matched := parseGHAPIFieldFlag(args, i, tok); matched {
+		if _, next, matched := parseGHAPIFieldFlag(args, i, tok); matched {
 			i = next
 			continue
 		}
