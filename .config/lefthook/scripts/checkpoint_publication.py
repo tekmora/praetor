@@ -438,7 +438,7 @@ def _review_state(checks, required, draft_gates=frozenset()):
             "hosted check coverage is invalid or reaches its observation bound"
         )
     states = ("passed", "failed", "pending", "draft_pending", "skipped")
-    counts = {name: 0 for name in states}
+    counts = dict.fromkeys(states, 0)
     passed = set()
     for check in _latest_runs(checks):
         name, state = _check_observation(check)

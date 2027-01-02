@@ -5,6 +5,7 @@
 package adopt
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -107,6 +108,10 @@ var evasionWordsLoad = regexp.MustCompile(`(?m)^[ \t]*\w+ = spec_from_file_locat
 // evasionWordsName matches the name of the part as a module, which an import has without .py.
 var evasionWordsName = regexp.MustCompile(`\bshell_words\b`)
 
+// evasionNumberName is the name by which the guard asks for the number of its part. Guards before the one of this release asked for PART,
+// which every later part answers.
+const evasionNumberName = "REVISION"
+
 // commandGuardDoubt says why the command guard ends each push before governance runs, or may do so, and "" where nothing says that. pre_push of
 // hooks.py starts it first (guard), and a missing guard file fails there. A guard with the statement that loads shell_words.py
 // (evasionWordsLoad) refuses everything without that part. One that names it in another way, as in a comment, may need it, and one that
@@ -123,19 +128,33 @@ func commandGuardDoubt(ctx context.Context, rootDir string) string {
 		return ""
 	}
 	part, err := guardText(ctx, rootDir, evasionWordsFile)
-	switch {
-	case err != nil:
+	if err != nil {
 		return may + err.Error()
-	case part == nil && evasionWordsLoad.Match(guard):
-		return stops + evasionWordsFile + " is missing"
-	case part == nil:
-		return may + evasionWordsFile + " is missing"
+	}
+	why, certain := guardPartDoubt(guard, part)
+	switch {
+	case why == "":
+		return ""
+	case certain:
+		return stops + why
+	}
+	return may + why
+}
+
+// guardPartDoubt says what is wrong with the part beside a guard that names it, "" for nothing, and whether that is certain to end each push.
+func guardPartDoubt(guard, part []byte) (why string, certain bool) {
+	loads := evasionWordsLoad.Match(guard)
+	if part == nil {
+		return evasionWordsFile + " is missing", loads
+	}
+	if loads && bytes.Contains(guard, []byte(evasionNumberName)) && !holdsCurrentNumber(part) {
+		return evasionWordsFile + " is cut short or of another release than " + evasionHookFile, true
 	}
 	digest, _ := util.CheckoutTextDigest(part)
 	if _, known := priorEvasionWordsDigests[digest]; !known {
-		return may + evasionWordsFile + " holds no text a Praetor release wrote"
+		return evasionWordsFile + " holds no text a Praetor release wrote", false
 	}
-	return ""
+	return "", false
 }
 
 // guardText returns the text of the guard file rel, nil when there is none.

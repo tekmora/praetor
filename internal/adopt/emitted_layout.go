@@ -231,7 +231,9 @@ func pythonItemLines(indent string, item pyToken, suffix string) string {
 // wrapped in parentheses as adjacent literals, one per line. A value that fits one line
 // inside the parentheses is split in two literals kept on that line: black removes the
 // parentheses around a single literal, leaving a line past flake8's limit, and joins
-// literals that fit one line together.
+// literals that fit one line together. Ruff's formatter joins the two and keeps the parentheses,
+// so no form of such a value passes both: no text of the interceptor may have that length
+// (TestInterceptorTextsSuitBothFormatters).
 func pythonAssignment(name string, value pyToken) string {
 	if line := name + " = " + value.whole(); len(line) <= blackLineLimit || value.kind == pyName {
 		return line + "\n"

@@ -102,7 +102,7 @@ SYSTEM_TOOLS = ("go", "gofmt", "shellcheck")
 # Lint names whose executable is not their own name.
 EXECUTABLE = {"ruff-check": "ruff", "ruff-format": "ruff", "ruff-plr": "ruff",
               "ruff-pairs-imports": "ruff", "ruff-process": "ruff", "ruff-ruf100": "ruff",
-              "ruff-default": "ruff", "go-vet": "go"}
+              "ruff-default": "ruff", "ruff-oldest": "ruff", "go-vet": "go"}
 # One lint run over a handful of small files; a hung tool must fail, not hang the gate.
 LINT_TIMEOUT_SECONDS = 120
 # Building and running the export compiles the registry's packages once.
@@ -495,13 +495,14 @@ class LintCase(unittest.TestCase):
             "ruff-plr": [[executable, "check", *ruff[1:], "--select", "PLR",
                           "--ignore", ",".join(RUFF_HOOK_PLR_IGNORE), *paths]],
             "ruff-pairs-imports": [[executable, "check", *ruff[1:], "--target-version",
-                                    RUFF_TARGET, "--select", "B905,PLC0415", *paths]],
+                                    RUFF_TARGET, "--select", "B905,C4,PLC0415", *paths]],
             "ruff-process": [[executable, "check", *ruff[1:], "--select",
                               ",".join(RUFF_PROCESS_RULES), *paths]],
             "ruff-ruf100": [[executable, "check", *ruff[1:], "--select", "RUF100", *paths]],
             # Each target an adopter may set: a rule such as UP036 reads it.
             "ruff-default": [[executable, "check", *ruff[1:], "--target-version", target, "--ignore", "EXE001",
                               "--extend-select", "ISC004,PIE810,SIM905,TRY004", *paths] for target in RUFF_TARGETS],
+            "ruff-oldest": [[executable, "check", *ruff[1:], "--target-version", "py39", "--select", "F", *paths]],
             "gofmt": [[executable, "-l", "."]],
             "gofumpt": [[executable, "-l", "."]],
             "go-vet": [[executable, "vet", f"./{directory}"] for directory in go_package_dirs(paths)],
@@ -571,6 +572,19 @@ def checkpoint_paths():
             and path.endswith(".py")]
 
 
+def newer_than_39(text):
+    """Return the line and name of what Python 3.9 refuses and no rule of ruff reports: an assignment expression
+    without parentheses in an index or a set, and the strict argument of zip."""
+    found, lines = [], text.splitlines()
+    for node in ast.walk(ast.parse(text)):
+        places = [node.slice] if isinstance(node, ast.Subscript) else node.elts if isinstance(node, ast.Set) else []
+        found += [(place.lineno, "assignment") for place in places if isinstance(place, ast.NamedExpr)
+                  and not lines[place.lineno - 1].encode()[:place.col_offset].rstrip().endswith(b"(")]
+        if isinstance(node, ast.Call):
+            found += [(node.lineno, "strict") for word in node.keywords if word.arg == "strict"]
+    return [f"{line} {name}" for line, name in sorted(found)]
+
+
 def planted_scripts(start, checkpoint="VALUE = 1\n"):
     """Return {path: text} of a planted checkpoint bundle: start as the script that starts
     programs, checkpoint as checkpoint.py, and a script without either rule's subject elsewhere."""
@@ -629,6 +643,10 @@ class EmittedSourcesTest(LintCase):
     def test_ruff_plr_accepts_hook_python(self):
         self.assertLintPasses("ruff-plr", self.hooks((".py",)))
 
+    def test_ruff_format_accepts_hook_python(self):
+        """Positive: an adopter that checks the format with Ruff and not with black has nothing to change."""
+        self.assertLintPasses("ruff-format", self.hooks((".py",)))
+
     def test_ruff_accepts_hook_pairs_and_imports(self):
         files = self.hooks(("block_evasion.py", "shell_words.py", "checkpoint_publication.py"))
         self.assertEqual(len(files), 3)
@@ -639,6 +657,18 @@ class EmittedSourcesTest(LintCase):
         here are named, since the default set changes with a release. EXE001 reads the file mode:
         TestEmittedScripts_AreExecutable in internal/adopt."""
         self.assertLintPasses("ruff-default", self.hooks((".py",)))
+
+    def test_the_command_guard_runs_on_the_oldest_python(self):
+        """Planted: a client starts the guard with the python3 it finds, which is 3.9 on macOS. Two forms of Python
+        3.10 had it refuse every command there, with advice that did not help. The checkpoint scripts go through
+        python.sh, which wants 3.10."""
+        files = {path: text for path, text in self.hooks((".py",)).items() if path.endswith(("block_evasion.py", "shell_words.py"))}
+        self.assertEqual(len(files), 2)
+        self.assertLintPasses("ruff-oldest", files)
+        self.assertEqual({path: newer_than_39(text) for path, text in files.items()}, dict.fromkeys(files, []))
+        self.assertLintFails("ruff-oldest", {"hook.py": "match 1:\n    case 1:\n        pass\n"}, "Python 3.9")
+        planted = "A = [1][name := 0]\nB = {other := 1}\nC = dict(zip('a', 'b', strict=True))\nD = [1][(last := 0)]\n"
+        self.assertEqual(newer_than_39(planted), ["1 assignment", "2 assignment", "3 strict"])
 
     def test_every_rendered_script_is_linted(self):
         """Negative (review of 08a2f7b40): shell_words.py was rendered and in no list here, so no linter read

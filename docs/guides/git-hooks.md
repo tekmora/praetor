@@ -1004,8 +1004,9 @@ the job.
 
 The script starts the command guard first, `.config/agent/hooks/block_evasion.py`. Without that file
 every push ends there, and so it does without `shell_words.py` beside a guard of Praetor that reads
-this part. A part with a text that no Praetor release wrote may stop the push, and so may a missing
-part that a guard of your own names. The audit does not judge what a guard of your own decides.
+this part, or with that part from an earlier release than the guard. A part with a text that no Praetor
+release wrote may stop the push, and so may a missing part that a guard of your own names. The audit
+does not judge what a guard of your own decides.
 
 A `pre-push/pushed-checks.sh` of your own in another folder that lefthook reads (`source_dir`,
 `source_dir_local`, `.lefthook`, `.lefthook-local`, `.config/lefthook-local`) runs beside the canonical
@@ -1344,7 +1345,7 @@ in its own line endings. An edited one is kept, `--force` included, with a warni
 | File | Unedited earlier text | Edited copy | Tests (`internal/adopt`) |
 | --- | --- | --- | --- |
 | `.config/agent/hooks/block_evasion.py` (made executable) | refreshed to the current rendering (`priorEvasionHookDigests`, `testdata/evasion`) | kept | `TestAdopt_Positive_PriorEvasionHookRefreshedOnPlainRun`, `TestAdopt_Negative_EditedEvasionHookKeptUnderForce` |
-| `.config/agent/hooks/shell_words.py` | refreshed to the current text (`priorEvasionWordsDigests`), before the script that loads it; either file works beside the other one of an earlier release with the same `PART` number | kept | `TestAdoptWritesThePartBesideTheInterceptor`, `TestInterceptorWorksBesideThePartOfAnotherRelease` |
+| `.config/agent/hooks/shell_words.py` | refreshed to the current text (`priorEvasionWordsDigests`), before the script that loads it. A script of an earlier release works beside the current part. The current script refuses every command beside an earlier part, so adoption neither refreshes nor writes the script beside an edited one, and says what to delete | kept | `TestAdoptWritesThePartBesideTheInterceptor`, `TestInterceptorBesideThePartOfAnotherRelease`, `TestAdoptLeavesNoScriptBesideAnEarlierPart` |
 | `.config/lefthook/scripts/checkpoint.py` and `common.py`, the modules they import, and `.config/lefthook/python.sh` | refreshed to the `--lock-source-root` bundle (`priorCheckpointDigests`, `testdata/checkpoint`) | kept; the checkpoint lifecycle is unavailable and no other bundle file is written | `TestReconcileCheckpointBundle_Positive_PriorScriptRefreshedOnPlainRun`, `TestReconcileCheckpointBundle_Negative_NoHalfRefreshBesideAKeptFile`, `TestAdopt_Boundary_ForceKeepsDriftedCheckpointScriptLifecycleUnavailable` |
 | `.config/lefthook/engine.sh` ([the engine the hooks run](#the-engine-the-hooks-run), made executable) | refreshed to the current text (`priorEngineLauncherDigests`) | kept | `TestAdopt_EngineLauncher_InstalledAndRefreshed`, `TestAdopt_EngineLauncher_EditedCopyKept`, `TestPriorEngineLauncherDigests_Boundary_CurrentTextRecorded`, `TestEngineMakefile_Positive_KeptCustomLefthookInstallsLauncherAndEngineMk`, `TestEngineMakefile_Boundary_KeptCustomLefthookKeepsEditedLauncherWithWarning` |
 | `.lefthook/commit-msg/praetor-message.sh` (the script of the `commit-msg` job, written executable) | refreshed to the current text (`priorCommitMessageScriptDigests`); a lost mode is set again | kept | `TestAdopt_CommitMessageScript_Installed`, `TestAdopt_CommitMessageScript_EarlierTextRefreshed`, `TestAdopt_CommitMessageScript_OwnScriptsKept`, `TestPriorCommitMessageScriptDigests_Boundary_CurrentTextRecorded` |

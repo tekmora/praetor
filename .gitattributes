@@ -104,6 +104,8 @@ templates/** text eol=lf
 # until #166 un-skipped the hermetic fixtures on Windows (train 4, #1369). Every file there is
 # LF text in the index.
 internal/adopt/testdata/** text eol=lf
+# The same for the former interceptor that the differential test of internal/agenthook pins by its digest.
+internal/agenthook/testdata/shell-input/*.py.txt text eol=lf
 
 # internal/flavor/testdata/security-prior holds the Security Scan texts earlier adoptions wrote; their
 # digests (priorGoSecurityDigests) are taken over these exact bytes, so a CRLF checkout must not touch them.
