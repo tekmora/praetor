@@ -210,7 +210,7 @@ func (r Runner) runControls(ctx context.Context, absRepo, scratchBase string, sp
 		freeScratch(controlDir)
 		var startErr *boxStartError
 		if errors.As(err, &startErr) {
-			return &NoBoxError{Reason: startErr.Error(), Cause: startErr.cause}
+			return &NoBoxError{Reason: startErr.Error() + withDevices(spec.Devices), Cause: startErr.cause}
 		}
 		if err != nil {
 			return err
@@ -268,7 +268,7 @@ func (r Runner) runMutants(ctx context.Context, absRepo, scratchBase string, spe
 			var startErr *boxStartError
 			if errors.As(err, &startErr) {
 				if !started {
-					return nil, &NoBoxError{Reason: startErr.Error(), Cause: startErr.cause}
+					return nil, &NoBoxError{Reason: startErr.Error() + withDevices(spec.Devices), Cause: startErr.cause}
 				}
 				return appendBoxFailureResults(results, spec.Cases[i:], startErr.Error()), nil
 			}
