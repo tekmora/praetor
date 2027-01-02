@@ -378,8 +378,9 @@ func TestMeasureProvenanceSkipsWhatNeverRuns(t *testing.T) {
 	}{
 		"a step with if: false":         {sbomJob("      - if: false\n        " + attest), 0, false},
 		"a step with if: False":         {sbomJob("      - if: False\n        " + attest), 0, false},
-		"a step with an empty text":     {sbomJob("      - if: ${{ '' }}\n        " + attest), 0, false},
-		"a step with a text of false":   {sbomJob("      - if: ${{ 'false' }}\n        " + attest), SLSABuildL2, false}, // no empty text, so it runs
+		"a step with an empty text":     {sbomJob("      - if: ${{ '' }}\n        " + attest), SLSABuildL2, false}, // the runner reads success()
+		"a step with a bare empty text": {sbomJob("      - if: \"''\"\n        " + attest), 0, false},
+		"a step with a text of false":   {sbomJob("      - if: ${{ 'false' }}\n        " + attest), 0, false}, // and here false
 		"a step with a negated false":   {sbomJob("      - if: ${{ !false }}\n        " + attest), SLSABuildL2, false},
 		"a step with a block if":        {sbomJob("      - if: |\n          false\n        " + attest), 0, false},
 		"a blank behind the expression": {sbomJob("      - if: \"${{ false }} \"\n        " + attest), SLSABuildL2, false},

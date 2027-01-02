@@ -31,6 +31,15 @@ func oneJob(head, job string) string {
 	return "on: push\n" + head + "jobs:\n  check:\n    runs-on: self-hosted\n" + job
 }
 
+// calledWith is a job that calls a workflow of another repository with these secrets, and buildWith the steps of an image build with these outputs.
+func calledWith(secrets string) string {
+	return "on: push\n" + readOnly + "jobs:\n  check:\n    uses: acme/a/.github/workflows/b.yml@v1\n    secrets: " + secrets + "\n"
+}
+
+func buildWith(outputs string) string {
+	return "    steps:\n      - uses: docker/build-push-action@v7\n        with:\n          push: false\n          outputs: " + outputs + "\n"
+}
+
 const (
 	readOnly = "permissions:\n  contents: read\n"
 	runMake  = "    steps:\n      - run: make check\n"
@@ -39,24 +48,27 @@ const (
 // Positive: workflows that have nothing to publish with, a job without a permissions key among them as long as nothing is given its token.
 func TestMeasureArtifactPublishers_NothingToPublishWith(t *testing.T) {
 	for name, workflow := range map[string]string{
-		"no workflow":                        "",
-		"read-only":                          oneJob(readOnly, runMake),
-		"read-all":                           oneJob("permissions: read-all\n", runMake),
-		"no scope":                           oneJob("permissions: {}\n", "    steps:\n      - uses: acme/scan@v1\n"),
-		"harmless writes":                    oneJob(readOnly, "    permissions:\n      issues: write\n      security-events: write\n"+runMake),
-		"limited token":                      oneJob(readOnly, "    steps:\n      - run: gh api /rate_limit\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"),
-		"no key, scripts":                    oneJob("", "    if: ${{ github.event_name != 'x' }}\n    steps:\n      - uses: actions/checkout@v7\n        with: {persist-credentials: false}\n      - run: echo \"${{ github.ref }}\"\n"),
-		"prose on secrets":                   oneJob(readOnly, "    steps:\n      - name: Scan for secrets\n        run: echo 'no secrets.X here' ${{ 'secrets.Y' }}\n"),
-		"a build only":                       oneJob(readOnly, "    steps:\n      - uses: docker/build-push-action@v7\n        with:\n          push: false\n"),
-		"never runs, bare":                   oneJob(readOnly, "    if: |\n      false\n    permissions: write-all\n"+runMake),
-		"never runs":                         oneJob(readOnly, "    if: false\n    permissions: write-all\n    steps:\n      - run: docker push x\n"),
-		"a skipped step with a secret":       oneJob(readOnly, runMake+"      - if: false\n        run: x ${{ secrets.NPM }}\n"),
-		"a skipped safe action":              oneJob("", runMake+"      - if: ${{ false }}\n        uses: actions/setup-go@v6\n"),
-		"a skipped checkout":                 oneJob("", runMake+"      - if: |\n          false\n        uses: actions/checkout@v7\n"),
-		"the token by its index":             oneJob(readOnly, "    steps:\n      - run: x ${{ secrets['GITHUB_TOKEN'] }} ${{ secrets[ 'github_token' ] }}\n"),
-		"secrets a caller may pass":          "on:\n  workflow_call:\n    secrets:\n      NPM: {required: false}\n" + strings.TrimPrefix(oneJob(readOnly, runMake), "on: push\n"),
-		"a called workflow, the token alone": "on: push\n" + readOnly + "jobs:\n  check:\n    uses: acme/a/.github/workflows/b.yml@v1\n    secrets:\n      T: ${{ secrets.GITHUB_TOKEN }}\n",
-		"printed":                            oneJob(readOnly, "    steps:\n      - run: echo docker push x\n"),
+		"no workflow":                     "",
+		"read-only":                       oneJob(readOnly, runMake),
+		"read-all":                        oneJob("permissions: read-all\n", runMake),
+		"no scope":                        oneJob("permissions: {}\n", "    steps:\n      - uses: acme/scan@v1\n"),
+		"harmless writes":                 oneJob(readOnly, "    permissions:\n      issues: write\n      security-events: write\n"+runMake),
+		"limited token":                   oneJob(readOnly, "    steps:\n      - run: gh api /rate_limit\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"),
+		"no key, scripts":                 oneJob("", "    if: ${{ github.event_name != 'x' }}\n    steps:\n      - uses: actions/checkout@v7\n        with: {persist-credentials: false}\n      - run: echo \"${{ github.ref }}\"\n"),
+		"prose on secrets":                oneJob(readOnly, "    steps:\n      - name: Scan for secrets\n        run: echo 'no secrets.X here' ${{ 'secrets.Y' }}\n"),
+		"a build only":                    oneJob(readOnly, "    steps:\n      - uses: docker/build-push-action@v7\n        with:\n          push: false\n"),
+		"never runs, bare":                oneJob(readOnly, "    if: |\n      false\n    permissions: write-all\n"+runMake),
+		"never runs":                      oneJob(readOnly, "    if: false\n    permissions: write-all\n    steps:\n      - run: docker push x\n"),
+		"a skipped step with a secret":    oneJob(readOnly, runMake+"      - if: false\n        run: x ${{ secrets.NPM }}\n"),
+		"a skipped safe action":           oneJob("", runMake+"      - if: ${{ false }}\n        uses: actions/setup-go@v6\n"),
+		"a skipped checkout":              oneJob("", runMake+"      - if: |\n          false\n        uses: actions/checkout@v7\n"),
+		"the token by its index":          oneJob(readOnly, "    steps:\n      - run: x ${{ secrets['GITHUB_TOKEN'] }} ${{ secrets[ 'github_token' ] }}\n"),
+		"secrets a caller may pass":       "on:\n  workflow_call:\n    secrets:\n      NPM: {required: false}\n" + strings.TrimPrefix(oneJob(readOnly, runMake), "on: push\n"),
+		"a called workflow":               calledWith("{}"),
+		"a called workflow, an empty key": calledWith(""),
+		"a build into a folder":           oneJob(readOnly, buildWith("type=local,dest=/tmp/build")),
+		"a build into files":              oneJob(readOnly, buildWith("|\n            type=tar,dest=a.tar\n\n            type=local,mode=delete,platform-split=false,dest=out")),
+		"printed":                         oneJob(readOnly, "    steps:\n      - run: echo docker push x\n"),
 	} {
 		if reasons, err := publishersOf(t, workflow); err != nil || len(reasons) != 0 {
 			t.Errorf("%s: %q, %v", name, reasons, err)
@@ -114,6 +126,24 @@ func TestMeasureArtifactPublishers_CouldPublish(t *testing.T) {
 		reasons, err := publishersOf(t, workflow)
 		if err != nil || !strings.Contains(strings.Join(reasons, "\n"), want) {
 			t.Errorf("%s: %q, %v", want, reasons, err)
+		}
+	}
+}
+
+// Negative: whatever a job gives a called workflow counts, the token under another name and a text written out among it, and so does each output of
+// an image build that is not known to write files alone.
+func TestMeasureArtifactPublishers_HandedOutAndBuilt(t *testing.T) {
+	for _, secrets := range []string{"inherit", "{T: \"${{ secrets.GITHUB_TOKEN }}\"}", "{T: written-out}", "{T: }", "\"${{ fromJSON('{}') }}\""} {
+		reasons, err := publishersOf(t, calledWith(secrets))
+		if err != nil || len(reasons) != 1 || !strings.Contains(reasons[0], "given to a called workflow") {
+			t.Errorf("secrets: %s: %q, %v", secrets, reasons, err)
+		}
+	}
+	for _, outputs := range []string{"type=registry", "type=image,push=true", "type=local,dest=a,type=registry", "type=local,TYPE=registry,dest=a", "out",
+		"type=local,dest=${{ github.ref }}", "'\"type=registry\"'", "type=local,name=x", "|\n            type=local,dest=a\n            type=registry,name=x"} {
+		reasons, err := publishersOf(t, oneJob(readOnly, buildWith(outputs)))
+		if err != nil || len(reasons) != 1 || !strings.Contains(reasons[0], "docker/build-push-action publishes") {
+			t.Errorf("outputs: %s: %q, %v", outputs, reasons, err)
 		}
 	}
 }

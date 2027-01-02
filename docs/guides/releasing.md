@@ -268,7 +268,8 @@ reusable workflow of this repository whose attestation does not follow a build o
 A job or step whose `if:` holds on no run counts for nothing (`ghworkflow.CanRun`). The condition is
 evaluated as GitHub does it, with every context and function left open: `false`, `!true`, `0`, `1 == 2`
 and `false && github.actor` are false on every run, while `!false` and `'false'`, a text that is not
-empty, hold. What only a run decides is read as running, and so is a comparison of two different texts with letters beyond ASCII (`TestExpressionTruth_Decided`). A command an `echo` or `printf` prints does not
+empty, hold. Around one text, `${{ }}` takes the quotes off and the rest is the condition, as the runner reads it: `${{ 'false' }}` is false, and
+`${{ '' }}` is the same as no condition. What only a run decides is read as running, and so is a comparison of two different texts with letters beyond ASCII (`TestExpressionTruth_Decided`). A command an `echo` or `printf` prints does not
 run, so `echo cosign sign is todo` signs nothing (`TestMeasureProvenanceSkipsWhatNeverRuns`).
 Every workflow is measured, not only the ones a tag push starts, and the failure line names the
 one it read.
@@ -311,8 +312,10 @@ The first workflow that could publish brings the whole declaration back. Each of
   workflow or an action outside a short list (checkout, the `setup-` actions, cache, the artifact
   actions) is given; a checkout without `persist-credentials: false` keeps the token for every script
   behind it, so it counts as well
-- a secret other than `GITHUB_TOKEN`, also one passed to a called workflow, and `secrets: inherit`
-- a step that publishes a release, signs in at a registry or pushes to one
+- a secret other than `GITHUB_TOKEN`, and whatever `secrets:` gives to a called workflow, the token under another name included: an
+  environment of the called job can hold a secret of that name, which then wins
+- a step that publishes a release, signs in at a registry or pushes to one; an image build with `push: false` whose `outputs` are all
+  `type=local` or `type=tar`, written out without an expression, only writes files and does not count
 - a workflow or a job with `release` or `publish` in its name, and a workflow that a release starts
 - a GoReleaser configuration, and the pipeline of another CI system, which this gate does not read
 - whatever it cannot decide, such as a permission that an expression fills in

@@ -164,7 +164,8 @@ func TestNeverRuns(t *testing.T) {
 // calls a function (positive), and true for an empty one and a text around an expression (boundary).
 func TestCanRun(t *testing.T) {
 	for condition, want := range map[string]bool{
-		"false": false, "False": false, "FALSE": false, "${{ false }}": false, "${{ 'false' }}": true, "'false'": true, "false\n": false,
+		"false": false, "False": false, "FALSE": false, "${{ false }}": false, "${{ 'false' }}": false, "'false'": true, "false\n": false,
+		"${{ '' }}": true, "${{ ' ' }}": true, "${{ ' False ' }}": false, "${{ '''''' }}": false, "${{ 'false' }} ": true, "${{ ('false') }}": true, // quotes off once
 		"${{\n  False\n}}": false, "!true": false, "${{ !true }}": false, "0": false, "${{ 0 }}": false, "${{ null }}": false, "''": false,
 		"(false)": false, "${{ (false) }}": false, "false && always()": false, "always() && (false)": false, "false || null": false,
 		"!false": true, "1": true, "${{ 1 == 1 }}": true, "${{ 'github.ref' }}": true, "'it''s github.ref'": true, // a text that is not empty

@@ -137,12 +137,12 @@ func workflowPublishers(name string, data []byte) ([]string, error) {
 		return nil, err
 	}
 	reasons := releaseSigns(name, &spec, &document)
-	shared := readCredentials(withoutKey(&document, "jobs"))
+	shared := readCredentials(withoutKey(&document, "jobs"), false)
 	jobs := util.YAMLMappingValue(mappingOf(&document), "jobs")
 	for _, id := range ghworkflow.SortedJobIDs(spec.Jobs) {
 		used := credentialUse{secret: true, token: true} // for a job the document names in a form that is not found here, such as an alias
 		if node := util.YAMLMappingValue(mappingOf(jobs), id); node != nil {
-			used = readCredentials(withoutSkippedSteps(node))
+			used = readCredentials(withoutSkippedSteps(node), true)
 		}
 		reason, err := jobPublisher(&spec, id, credentialUse{secret: shared.secret || used.secret, token: shared.token || used.token})
 		if err != nil {
@@ -204,9 +204,9 @@ func withoutSkippedSteps(job *yaml.Node) *yaml.Node {
 	return rest
 }
 
-// readCredentials reads every expression below node, aliases included. A secrets: key with the word inherit hands every secret to a called
-// workflow. A text that opens an expression this reader cannot delimit counts as both.
-func readCredentials(node *yaml.Node) credentialUse {
+// readCredentials reads every expression below node, aliases included; inJob says that node is a job. A secrets: key of a job hands a secret to a
+// called workflow. A text that opens an expression this reader cannot delimit counts as both.
+func readCredentials(node *yaml.Node, inJob bool) credentialUse {
 	var use credentialUse
 	pending := []*yaml.Node{node}
 	for read := 0; len(pending) > 0; read++ {
@@ -221,21 +221,26 @@ func readCredentials(node *yaml.Node) credentialUse {
 		if node.Kind == yaml.ScalarNode {
 			use.readText(node.Value)
 		}
-		use.secret = use.secret || handsSecrets(node)
+		use.secret = use.secret || handsSecrets(node, inJob)
 		pending = append(append(pending, node.Alias), node.Content...)
 	}
 	return use
 }
 
-// handsSecrets reports a mapping whose secrets: key has a value that is a word, such as inherit. One that lists secrets hands out what its
-// expressions name, and below workflow_call it only says what a caller may pass.
-func handsSecrets(node *yaml.Node) bool {
+// handsSecrets reports a mapping whose secrets: key has a value that is a word, such as inherit, or in a job one that lists anything. The called
+// workflow may be out of reach, a text written out can be a credential, and a token under another name is no safe case either: an environment of
+// the called job can hold a secret of that name, which wins (GitHub, reusing workflows). Outside the jobs, below workflow_call, a list only says
+// what a caller may pass.
+func handsSecrets(node *yaml.Node, inJob bool) bool {
 	if node.Kind != yaml.MappingNode {
 		return false
 	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		value := resolved(node.Content[i+1])
-		if resolved(node.Content[i]).Value == "secrets" && value.Kind != yaml.MappingNode && value.Tag != "!!null" {
+		if resolved(node.Content[i]).Value != "secrets" || value.Tag == "!!null" {
+			continue
+		}
+		if value.Kind != yaml.MappingNode || inJob && len(value.Content) > 0 {
 			return true
 		}
 	}
@@ -277,7 +282,7 @@ func jobPublisher(spec *workflowSpec, id string, used credentialUse) (string, er
 		return "its name is that of a release", nil
 	}
 	if used.secret {
-		return "a secret other than GITHUB_TOKEN", nil
+		return "a secret other than GITHUB_TOKEN, or one given to a called workflow", nil
 	}
 	permissions := &job.Permissions
 	if permissions.IsZero() {
@@ -364,13 +369,24 @@ func stepPublisher(job ghworkflow.Job) (string, error) {
 	return "", nil
 }
 
-// pushesImage reports a build-push-action whose push or outputs input is set to anything but false.
+// fileOutput is one line of the outputs input that writes files on the runner and nothing else, as buildx reads it (util/buildflags/export.go): a
+// later type= would win, so only keys that are known to be harmless stand behind the type. An expression is no such line.
+var fileOutput = regexp.MustCompile(`^type=(?:local|tar)(?:,(?:dest|mode|platform-split)=[^,"'#${}\s]+)*$`)
+
+// pushesImage reports a build-push-action whose push input is set to anything but false, or whose outputs do more than write files.
 func pushesImage(action string, step ghworkflow.Step) bool {
 	if action != dockerBuildPushAction {
 		return false
 	}
-	push := stepInput(step, "push")
-	return push != "" && push != "false" || stepInput(step, "outputs") != ""
+	if push := stepInput(step, "push"); push != "" && push != "false" {
+		return true
+	}
+	for line := range strings.Lines(stepInput(step, "outputs")) {
+		if line = strings.TrimSpace(line); line != "" && !fileOutput.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
 
 // registryCommand returns the first of registryCommands that a script runs, options between the words of the command aside.

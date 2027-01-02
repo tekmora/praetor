@@ -3,7 +3,10 @@
 
 package ghworkflow
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // Two questions about the if: condition of a job or step. NeverRuns is for what must not be overlooked, such as a job that could publish: it
 // takes the literal false alone. CanRun is for what earns credit, such as a step that signs: it evaluates the condition, and one that is false
@@ -37,5 +40,12 @@ func NeverRuns(condition string) bool {
 // counts as one that can.
 func CanRun(condition string) bool {
 	expression, ok := ConditionExpression(condition)
+	if text := quotedText.FindStringSubmatch(expression); ok && text != nil && strings.Contains(condition, expressionOpen) {
+		expression = strings.TrimSpace(strings.ReplaceAll(text[1], "''", "'"))
+	}
 	return !ok || expression == "" || expressionTruth(expression) != falsy
 }
+
+// quotedText is an expression that is one text. Inside ${{ }} the runner takes the quotes off and reads what is left as the condition, an empty
+// one as success() (TemplateReader.ParseScalar and ConvertToIfCondition of actions/runner), so ${{ 'false' }} is false. A bare 'false' stays a text.
+var quotedText = regexp.MustCompile(`^'((?:[^']|'')*)'$`)
