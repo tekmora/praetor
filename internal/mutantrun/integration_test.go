@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cordanaLLM/praetor/internal/sandbox"
@@ -64,6 +65,25 @@ func TestRunnerRealBox_CommandLeadsItsSession(t *testing.T) {
 	}
 }
 
+// Planted: a test that signals its parent ended the whole box, and nothing said why.
+func TestRunnerRealBox_SignalToTheParentIsNamed(t *testing.T) {
+	skipIfRealMutantBoxUnavailable(t)
+	repo := realBoxRepo(t, "[ $code = 1 ] && kill -TERM \"$PPID\" && sleep 5\nexit 0\n")
+	c := Case{Name: "parent", File: "check.sh", Old: "code=0;", New: "code=1;", Command: []string{"/bin/sh", "check.sh"}}
+	rep, err := (Runner{}).Run(t.Context(), repo, Spec{Copy: []string{"check.sh"}, TimeoutSeconds: 15, Cases: []Case{c}})
+	if err != nil || len(rep.Cases) != 1 || !strings.Contains(rep.Cases[0].Reason, boxParentEnded) {
+		t.Fatalf("report = %+v, %v, want the ended parent named", rep, err)
+	}
+	// Without the line of the shell each failure would be blamed on the parent.
+	if rep := runRealBox(t, "exit 0\n", nil); rep.Summary.Killed != 1 || strings.Contains(rep.Cases[0].Reason, boxParentEnded) {
+		t.Fatalf("a plain failure: %+v", rep)
+	}
+	repo = realBoxRepo(t, "kill -TERM \"$PPID\"; sleep 5\n")
+	if _, err := (Runner{}).Run(t.Context(), repo, Spec{Copy: []string{"check.sh"}, TimeoutSeconds: 15, Cases: []Case{c}}); err == nil || !strings.Contains(err.Error(), boxParentEnded) {
+		t.Fatalf("control run: %v, want the ended parent named", err)
+	}
+}
+
 // A named device opens in the box, and no other node of the host is there.
 func TestRunnerRealBox_NamedDeviceAlone(t *testing.T) {
 	skipIfRealMutantBoxUnavailable(t)
@@ -86,16 +106,23 @@ func TestRunnerRealBox_NamedDeviceAlone(t *testing.T) {
 	}
 }
 
-// runRealBox runs script as control and behind one mutation that makes it exit 3.
-func runRealBox(t *testing.T, script string, devices []string) Report {
+// realBoxRepo makes a folder with check.sh, which sets code to 0 and runs script.
+func realBoxRepo(t *testing.T, script string) string {
 	t.Helper()
 	repo, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := util.WriteFileSecure(filepath.Join(repo, "check.sh"), []byte("code=0; [ $code = 0 ] || exit 3\n"+script), 0); err != nil {
+	if err := util.WriteFileSecure(filepath.Join(repo, "check.sh"), []byte("code=0;\n"+script), 0); err != nil {
 		t.Fatal(err)
 	}
+	return repo
+}
+
+// runRealBox runs script as control and behind one mutation that makes it exit 3.
+func runRealBox(t *testing.T, script string, devices []string) Report {
+	t.Helper()
+	repo := realBoxRepo(t, "[ $code = 0 ] || exit 3\n"+script)
 	rep, err := (Runner{}).Run(t.Context(), repo, Spec{Copy: []string{"check.sh"}, Devices: devices, TimeoutSeconds: 15,
 		Cases: []Case{{Name: "red", File: "check.sh", Old: "code=0;", New: "code=1;", Command: []string{"/bin/sh", "check.sh"}}}})
 	if err != nil {

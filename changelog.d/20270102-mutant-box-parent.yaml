@@ -1,0 +1,2 @@
+type: fixed
+title: Name the cause when a command in the box of `praetorctl mutant run` ends its parent, the shell that starts it, and the whole box with it

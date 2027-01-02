@@ -59,12 +59,20 @@ func assertStartScript(t *testing.T, shell []string) {
 		t.Fatal(err)
 	}
 	var exit exitCodeError
-	if !errors.As(runErr, &exit) || exit.ExitCode() != 7 || string(result.Stdout) != "in|a b||*|" || !watch.started || watch.text() != "loud\n" {
-		t.Errorf("%v: err=%v out=%q started=%t stderr=%q", shell, runErr, result.Stdout, watch.started, watch.text())
+	if !errors.As(runErr, &exit) || exit.ExitCode() != 7 || string(result.Stdout) != "in|a b||*|" || !watch.started || !watch.ended || watch.text() != "loud\n" {
+		t.Errorf("%v: err=%v out=%q started=%t ended=%t stderr=%q", shell, runErr, result.Stdout, watch.started, watch.ended, watch.text())
 	}
-	argv = append(slices.Clone(shell), proof.command([]string{"/bin/sh", "-c", "kill -9 $$"})[1:]...)
-	if _, runErr = util.RunCommandBytes(ctx, "", argv[0], maxOutputBytes, argv[1:]...); !errors.As(runErr, &exit) || exit.ExitCode() != 137 {
-		t.Errorf("%v: a command that a signal ended: %v, want exit code 137", shell, runErr)
+	assertSignalledCommand(ctx, t, shell, proof)
+}
+
+// assertSignalledCommand ends a command by a signal under one shell: its exit code comes through, and the shell outlives it.
+func assertSignalledCommand(ctx context.Context, t *testing.T, shell []string, proof startProof) {
+	t.Helper()
+	argv := append(slices.Clone(shell), proof.command([]string{"/bin/sh", "-c", "kill -9 $$"})[1:]...)
+	result, err := util.RunCommandBytes(ctx, "", argv[0], maxOutputBytes, argv[1:]...)
+	var exit exitCodeError
+	if !errors.As(err, &exit) || exit.ExitCode() != 137 || !strings.Contains(string(result.Stderr), proof.token+" ended\n") {
+		t.Errorf("%v: a command that a signal ended: %v, %q, want exit code 137 and the line of the shell", shell, err, result.Stderr)
 	}
 }
 
@@ -135,7 +143,7 @@ func TestStartWatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	line := proof.token + "\n"
+	line, end := proof.token+"\n", proof.token+" ended\n"
 	for name, tc := range map[string]struct {
 		writes  []string
 		started bool
@@ -144,6 +152,10 @@ func TestStartWatch(t *testing.T) {
 		"in one piece":         {[]string{line + "red"}, true, "red"},
 		"in two pieces":        {[]string{"noise " + line[:9], line[9:], "red"}, true, "noise red"},
 		"after much noise":     {[]string{strings.Repeat("x", maxOutputBytes+500), line[:20], line[20:] + "red"}, true, strings.Repeat("x", maxOutputBytes-3) + "red"},
+		"both lines":           {[]string{line + "red" + end}, true, "red"},
+		"end in two pieces":    {[]string{line, "red" + end[:30], end[30:] + "late"}, true, "redlate"},
+		"end half written":     {[]string{line + "red" + end[:30]}, true, "red" + end[:30]},
+		"all of a full tail":   {[]string{line + strings.Repeat("x", maxOutputBytes), end}, true, strings.Repeat("x", maxOutputBytes)},
 		"never":                {[]string{"bwrap: no room"}, false, "bwrap: no room"},
 		"another token":        {[]string{boxStartName + "-00\n"}, false, boxStartName + "-00\n"},
 		"the line is not over": {[]string{proof.token}, false, proof.token},
@@ -156,6 +168,50 @@ func TestStartWatch(t *testing.T) {
 		}
 		if watch.started != tc.started || watch.text() != tc.text {
 			t.Errorf("%s: started=%t text of %d bytes, want %t and %d", name, watch.started, len(watch.text()), tc.started, len(tc.text))
+		}
+	}
+}
+
+// The shell of a command writes a line behind it. Without that line the reason says that the shell ended first, for a case and for the control run;
+// with it nothing is said, however much output is around it. Planted: a command that signals its parent ended the box,
+// and the report held its exit code alone.
+func TestRunnerNamesTheEndedParent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		behind string
+		code   int
+		named  bool
+	}{
+		"parent ended":       {"", 143, true},
+		"killed in the box":  {"", 137, true},
+		"command failed":     {"TOKEN ended\n", 1, false},
+		"late output":        {"TOKEN ended\nlate\n", 1, false},
+		"glued to a message": {"noTOKEN ended\n", 1, false},
+		"behind much output": {strings.Repeat("x", maxOutputBytes+500) + "TOKEN ended\n" + strings.Repeat("y", maxOutputBytes+500), 1, false},
+		"much output alone":  {strings.Repeat("x", maxOutputBytes+500), 143, true},
+	} {
+		runner, _ := newRecordingRunner(t, "procs=2\nns=pid:[4026539001]\noutside=refused\n", nil)
+		probe, red := runner.runSandbox, 2
+		runner.runSandbox = func(ctx context.Context, spec sandbox.Spec, stdout, stderr io.Writer) error {
+			if slices.Contains(spec.Command, "mutant-box-probe") {
+				return probe(ctx, spec, stdout, stderr)
+			}
+			red--
+			behind, result := "TOKEN ended\n", error(nil)
+			if red == 0 {
+				behind, result = tc.behind, stubExitError{code: tc.code}
+			}
+			_, err := io.WriteString(stderr, spec.Command[4]+"\n"+strings.ReplaceAll(behind, "TOKEN", spec.Command[4]))
+			return errors.Join(result, err)
+		}
+		spec := validSpecFixture()
+		spec.Cases = spec.Cases[:1]
+		rep, err := runner.Run(t.Context(), createFixtureRepo(t), spec)
+		if err != nil || len(rep.Cases) != 1 || strings.Contains(rep.Cases[0].Reason, boxParentEnded) != tc.named || strings.Contains(rep.Cases[0].Reason, boxStartName) {
+			t.Errorf("%s: %+v, %v, want the ended parent named: %t", name, rep.Cases, err, tc.named)
+		}
+		red = 1
+		if _, err := runner.Run(t.Context(), createFixtureRepo(t), spec); err == nil || strings.Contains(err.Error(), boxParentEnded) != tc.named {
+			t.Errorf("%s, control run: %v, want the ended parent named: %t", name, err, tc.named)
 		}
 	}
 }
