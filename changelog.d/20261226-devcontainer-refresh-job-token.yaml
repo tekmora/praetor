@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@proton.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+type: fixed
+title: "Without PRAETOR_PR_TOKEN and with no refresh pull request open, the weekly DevContainer bundle refresh now tries to open one with GITHUB_TOKEN; where the repository setting forbids that, it pushes the branch, stays green and warns that the pull request has to be opened apart from the job. The refresh no longer overwrites a commit on its branch that carries another author or committer address (the run fails and names it), no longer takes a pull request from a fork for its own, and no longer opens a second one beside one that was retargeted to another branch."
+issue: "#338"
+breaking: false

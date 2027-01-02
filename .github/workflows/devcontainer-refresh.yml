@@ -3,27 +3,37 @@ name: Refresh DevContainer Bundle
 # The committed .devcontainer bundle carries a snapshot of the Go source `go build
 # ./cmd/standardsctl` reads. `make devcontainer-freshness`, in verify-all and in CI, reports how
 # far that snapshot is behind and fails past the devcontainer.freshness bounds in .standards.yaml
-# (#338). This job is the owned refresh that keeps it inside them: once a week it regenerates the
-# bundle from main and opens one pull request with the result, or updates the one already open,
-# so the regeneration is a reviewed change of its own instead of a large unrelated diff inside
-# whatever change next touches the bundle.
+# (#338). This job is the owned refresh for that: once a week it regenerates the bundle from main
+# and publishes a change as one commit on its refresh branch, for a pull request of its own, so the
+# regeneration is reviewed by itself instead of arriving as a large unrelated diff inside whatever
+# change next touches the bundle. How far the job gets on its own depends on what it finds and on
+# the token, as follows.
 #
-# Token. GITHUB_TOKEN can push the refresh branch, but this repository does not let it open pull
-# requests (sync-models.yml), and GitHub starts no workflow for a push or pull request made with
-# GITHUB_TOKEN, so that pull request would carry no checks. The job therefore publishes with the
-# PRAETOR_PR_TOKEN secret, a token with contents and pull-requests write on this repository, when
-# one is configured. Without it the run stays green and warns instead: it pushes the branch and
-# links the pull request for a person to open, or, while a refresh pull request is open, pushes
-# nothing and asks for that one to land. scripts/devcontainer_refresh_publish.sh holds that logic
-# and scripts/test_devcontainer_refresh_publish.py pins it, this step's wiring included.
+# Token. With the PRAETOR_PR_TOKEN secret, a token with contents and pull-requests write on this
+# repository, the job pushes the branch and opens the pull request or updates the open one; the
+# checks of a pull request opened that way start by themselves. Without the secret, and with no
+# refresh pull request open, GITHUB_TOKEN pushes the branch and opens the pull request, which
+# GitHub allows only while the repository setting "Allow GitHub Actions to create and approve pull
+# requests" is on; the checks then wait for a person to approve them
+# (https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
+# With the setting off the run stays green and warns, with the link, that the pull request has to
+# be opened apart from the job. Without the secret and with a refresh pull request open, the run
+# pushes nothing and asks for that one to land.
+#
+# Whatever the token, a commit on the refresh branch that does not carry the job's author and
+# committer address is never overwritten: the run fails and names it. A pull request from a fork is
+# ignored and one into another branch is never edited; with no refresh pull request open beside
+# that one, the run publishes nothing. scripts/devcontainer_refresh_publish.sh holds this logic and
+# scripts/test_devcontainer_refresh_publish.py pins it, this step's wiring included.
 #
 # Identity, sign-off and landing follow adopt.yml: the commit is signed off (DCO 1.1) under the
-# PRAETOR_BOT_NAME / PRAETOR_BOT_EMAIL identity. It carries no receipt, so like a Renovate pull
-# request it is landed by the landing pipeline taking it over (docs/guides/contributing.md).
+# PRAETOR_BOT_NAME / PRAETOR_BOT_EMAIL identity, and that address tells the job's commits from
+# others. It carries no receipt, so like a Renovate pull request it is landed by the landing
+# pipeline taking it over (docs/guides/contributing.md).
 #
-# Linux only (HISS-21): the job regenerates committed files and opens a pull request; it checks
-# nothing a macOS or Windows leg could disagree about. The checks, Platform Neutrality legs
-# included, run on that pull request.
+# Linux only (HISS-21): the job regenerates committed files and publishes them for a pull request;
+# it checks nothing a macOS or Windows leg could disagree about. The checks, Platform Neutrality
+# legs included, run on that pull request.
 on:
   schedule:
     - cron: '0 5 * * 1' # Weekly on Monday at 05:00 UTC
@@ -89,10 +99,12 @@ jobs:
           go run ./cmd/standardsctl devcontainer verify
           go run ./cmd/standardsctl devcontainer freshness
 
-      # The refresh branch belongs to this job: each run rebuilds it from the default branch and
-      # force-pushes it, so an open refresh pull request always carries one regeneration of the
-      # current tip. PR_TOKEN has no GITHUB_TOKEN fallback on purpose: an empty one is how the
-      # script knows it may push and warn but not open the pull request.
+      # The publisher reads the refresh branch and its pull requests before it writes. What it
+      # pushes is one regeneration of this run's checkout, over no branch or over one whose commits
+      # beyond that checkout are all the job's own; the script's header says when it pushes nothing.
+      # PR_TOKEN has no GITHUB_TOKEN fallback on purpose: an empty one is how the script knows to
+      # publish with PUSH_TOKEN, which leaves an open refresh pull request alone and opens one only
+      # where GitHub lets it.
       - name: Open Or Update The Refresh Pull Request
         timeout-minutes: 5
         env:

@@ -473,33 +473,69 @@ the light CI runs that skip verify-all. It is not part of `verify` on purpose:
 self-consistency check that freshness backstops, so verification needs no Git
 history.
 
-`.github/workflows/devcontainer-refresh.yml` keeps the bundle inside the bounds.
-Every Monday at 05:00 UTC, and on dispatch, in the canonical repository only, it
-records the freshness report, regenerates the bundle with
+`.github/workflows/devcontainer-refresh.yml` regenerates the bundle so that it
+stays inside the bounds once the result lands. Every Monday at 05:00 UTC, and on
+dispatch, in the canonical repository only, it records the freshness report,
+regenerates the bundle with
 `praetorctl devcontainer generate --source-root . --force`, verifies it, and
-commits the `.devcontainer` changes on `chore/devcontainer-bundle-refresh`. The
-commit is signed off under the `PRAETOR_BOT_NAME` and `PRAETOR_BOT_EMAIL`
-identity `adopt.yml` uses. What it publishes depends on the `PRAETOR_PR_TOKEN`
-secret, a token with contents and pull-requests write on the repository:
+publishes a change under `.devcontainer` as one commit on
+`chore/devcontainer-bundle-refresh`. The commit is signed off under the
+`PRAETOR_BOT_NAME` and `PRAETOR_BOT_EMAIL` identity `adopt.yml` uses. A
+regeneration that changes nothing publishes nothing. Otherwise, unless one of the
+guards below stops it, what the job does depends on the `PRAETOR_PR_TOKEN`
+secret, a token with contents and pull-requests write on the repository, and,
+without that secret, on the repository setting **Allow GitHub Actions to create
+and approve pull requests** (Settings, Actions, General, Workflow permissions;
+off by default, and an organization can keep it off):
 
-| `PRAETOR_PR_TOKEN` | Refresh pull request | Result |
-| :--- | :--- | :--- |
-| set | none open | force-pushes the branch and opens the pull request, with the freshness report in its body |
-| set | open | force-pushes the branch and updates that pull request |
-| unset | none open | pushes the branch with `GITHUB_TOKEN`, stays green, and warns with the link that opens the pull request |
-| unset | open | pushes nothing and warns that the open pull request should land |
+| `PRAETOR_PR_TOKEN` | Refresh pull request | Setting | Result |
+| :--- | :--- | :--- | :--- |
+| set | none open | any | pushes the branch and opens the pull request, with the freshness report in its body |
+| set | open | any | pushes the branch and updates that pull request |
+| unset | none open | on | pushes the branch and opens the pull request with `GITHUB_TOKEN`, and warns that its checks wait for approval |
+| unset | none open | off | pushes the branch with `GITHUB_TOKEN`, stays green, and warns, with the link, that the pull request has to be opened apart from the job |
+| unset | open | any | pushes nothing, stays green, and warns that the open pull request should land |
 
-`GITHUB_TOKEN` cannot stand in for the secret: this repository does not let it
-open pull requests, and GitHub starts no workflow for a push it makes. A pull
-request a person opens from the warning's link runs its checks; a later push
-with `GITHUB_TOKEN` would move it to a head no check ran on, so the job leaves an
-open one alone. Until the secret is configured, someone has to open and land the
-refresh pull request before the bundle passes a bound, or the freshness gate
-fails in verify-all and CI. With the secret set, a refused push or pull request
-fails the run. The warnings also appear in the run's step summary.
-`scripts/devcontainer_refresh_publish.sh` implements this step and
-`scripts/test_devcontainer_refresh_publish.py` (`make devcontainer-refresh-test`,
-part of verify-all) covers each row and the workflow wiring.
+A closed refresh pull request counts as none. The next run with a change then
+opens a new one where it can open any (with the secret, or with the setting on);
+otherwise it pushes the branch and warns.
+
+People can write to the branch and open pull requests from it, so the job reads
+both before it writes either:
+
+- The branch is overwritten only while every commit it holds beyond the default
+  branch carries the job's author and committer address, and there are at most 20
+  of them. Otherwise, for instance with a fix a person added or an **Update
+  branch** merge, the run pushes nothing, warns and fails. To clear it, first land or close any pull request open from the branch (deleting a
+  branch
+  [closes them](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-and-deleting-branches-within-your-repository)),
+  then move work still needed to another branch and delete
+  `chore/devcontainer-bundle-refresh`. The push also carries a lease on the head
+  that was read, so a branch that moved since is refused. After a change of
+  `PRAETOR_BOT_EMAIL`, a commit the job left on the branch counts as another
+  person's.
+- A pull request from a fork is never the refresh pull request, whatever its
+  branch is called, and is left as it is.
+- A pull request of this repository from the branch into another branch than the
+  default one is never edited. With no refresh pull request open beside it, the
+  run pushes nothing, stays green, opens none and warns.
+
+`GITHUB_TOKEN` is the weaker path. GitHub creates the workflow runs of a pull
+request it opens in an approval-required state, so a person with write access has
+to select **Approve workflows to run** before any check starts
+([triggering a workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)).
+A pull request opened with the secret, or by a person from the warning's link,
+runs its checks by itself. A later push with `GITHUB_TOKEN` would move an open
+pull request to a head whose checks wait again, so the job leaves it alone.
+While neither the secret nor the setting is in place, the refresh pull request
+has to be opened apart from the job and landed before the bundle passes a bound,
+or the freshness gate fails in verify-all and CI. A read or a push that fails
+fails the run. So does a refused pull request: with the secret for any reason,
+with `GITHUB_TOKEN` for any reason other than that setting. The warnings also
+appear in the run's step summary. `scripts/devcontainer_refresh_publish.sh`
+implements this step and `scripts/test_devcontainer_refresh_publish.py`
+(`make devcontainer-refresh-test`, part of verify-all) covers each row, each
+branch state, the guards above, the text of each outcome and the workflow wiring.
 
 The pull request carries no receipt, so the landing pipeline takes it over like
 a [Renovate pull request](contributing.md#renovate-pull-requests). To refresh by
