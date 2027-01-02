@@ -48,7 +48,7 @@ func createFixtureRepo(t *testing.T) string {
 }
 
 // newRecordingRunner returns a runner over a fake box and the list of commands it gets. The box checks the mutant profile, answers the
-// probe with probeOut, writes the start token and hands each command to eval.
+// probe with probeOut, writes the start token, hands each command to eval and writes that the shell outlived it.
 func newRecordingRunner(t *testing.T, probeOut string, eval func(ws string, cmd []string) error) (Runner, *[][]string) {
 	t.Helper()
 	var calls [][]string
@@ -75,7 +75,9 @@ func newRecordingRunner(t *testing.T, probeOut string, eval func(ws string, cmd 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return eval(spec.Workspace, command)
+			result := eval(spec.Workspace, command)
+			_, err := io.WriteString(stderr, spec.Command[4]+" ended\n")
+			return errors.Join(result, err)
 		},
 	}
 	return runner, &calls

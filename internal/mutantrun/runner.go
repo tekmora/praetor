@@ -397,7 +397,11 @@ func (r Runner) executeCaseCommand(ctx context.Context, workspace string, comman
 	if !stderr.started {
 		return "", 0, "", &boxStartError{reason: probeFailureReason(runErr, stderr.text()), cause: runErr}
 	}
-	return classifyExecution(runCtx, runErr, timeoutSec, stdout.String(), stderr.text(), command)
+	status, code, detail, err := classifyExecution(runCtx, runErr, timeoutSec, stdout.String(), stderr.text(), command)
+	if (status == StatusKilled || status == StatusLimit) && !stderr.ended {
+		detail += "; " + boxParentEnded
+	}
+	return status, code, detail, err
 }
 
 // classifyExecution maps the end of a started command to survived, timeout, killed or limit, and returns an error for a failure that

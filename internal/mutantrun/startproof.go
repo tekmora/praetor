@@ -19,8 +19,11 @@ const (
 	// is a child of the shell and leads no process group, so that no setsid has to fork for it and the shell sees its exit code: the one of
 	// BusyBox knows no --wait. The exit behind it keeps the shell from becoming the command, which could lead a group. It does not run in the
 	// background, where a shell has it ignore SIGINT and SIGQUIT. A box without setsid writes no token, so it is a box that did not start and
-	// no killed case.
-	boxStartScript = `setsid true && printf '%s\n' "$1" >&2 && shift && { setsid -- "$@"; exit "$?"; }`
+	// no killed case. The token stands once more behind the command: without that line the shell ended first.
+	boxStartScript = `setsid true && printf '%s\n' "$1" >&2 && praetor_mutant_token=$1 && shift && ` +
+		`{ setsid -- "$@"; rc=$?; printf '%s ended\n' "$praetor_mutant_token" >&2; exit "$rc"; }`
+	// boxParentEnded is the cause behind a command whose shell ended before it.
+	boxParentEnded = "the shell that starts the command ended before it: a limit does that, and so does a command that signals its parent ($PPID)"
 )
 
 type boxStartError struct {
@@ -51,40 +54,42 @@ func newStartProof() (startProof, error) {
 	return startProof{token: boxStartName + "-" + hex.EncodeToString(raw)}, nil
 }
 
-// command wraps command in a shell that writes the token on standard error, starts the command and ends with its exit code.
+// command wraps command in a shell that writes the token on standard error, starts the command, writes the
+// token once more behind it and ends with its exit code.
 func (p startProof) command(command []string) []string {
 	return append([]string{"/bin/sh", "-c", boxStartScript, boxStartName, p.token}, command...)
 }
 
-// startWatch passes standard error on to tail without the line of the token, and remembers that it came.
+// startWatch passes standard error on to tail without the two lines of the start script, and remembers that they came: the token in front of the
+// command and the one behind it.
 type startWatch struct {
-	line    []byte
-	tail    *util.TailBuffer
-	head    []byte
-	started bool
+	line, end []byte
+	tail      *util.TailBuffer
+	// head holds what may be a part of the line that is waited for: of the first one up to maxOutputBytes more than its length, of the second one as much as it is long.
+	head           []byte
+	started, ended bool
 }
 
-// watch returns a writer for standard error that takes out the token line and passes the rest to tail.
+// watch returns a writer for standard error that takes out both lines of the start script and passes the rest to tail.
 func (p startProof) watch(tail *util.TailBuffer) *startWatch {
-	return &startWatch{line: []byte(p.token + "\n"), tail: tail}
+	return &startWatch{line: []byte(p.token + "\n"), end: []byte(p.token + " ended\n"), tail: tail}
 }
 
 // Write holds bytes back until it finds the token line, which marks the command as started, and hands the oldest to the tail when more than
-// maxOutputBytes wait.
+// maxOutputBytes wait. Behind it, it looks for the line that the shell writes when the command is over.
 func (w *startWatch) Write(p []byte) (int, error) {
-	if w.started {
-		return w.tail.Write(p)
-	}
 	w.head = append(w.head, p...)
-	if at := bytes.Index(w.head, w.line); at >= 0 {
-		rest := append(w.head[:at:at], w.head[at+len(w.line):]...)
-		w.head, w.started = nil, true
-		if _, err := w.tail.Write(rest); err != nil {
-			return 0, err
-		}
-		return len(p), nil
+	keep := len(w.line) + maxOutputBytes // the token may have begun in the last bytes
+	if !w.started {
+		w.started = w.take(w.line)
 	}
-	if past := len(w.head) - len(w.line); past > maxOutputBytes { // keep what the token may have begun in
+	if w.started && !w.ended {
+		w.ended, keep = w.take(w.end), len(w.end)
+	}
+	if w.ended {
+		keep = 0
+	}
+	if past := len(w.head) - keep; past > 0 {
 		if _, err := w.tail.Write(w.head[:past]); err != nil {
 			return 0, err
 		}
@@ -93,8 +98,23 @@ func (w *startWatch) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// text is what the box or the command wrote on standard error.
-func (w *startWatch) text() string { return w.tail.String() + string(w.head) }
+// take cuts line out of the bytes held back and tells whether it was there.
+func (w *startWatch) take(line []byte) bool {
+	at := bytes.Index(w.head, line)
+	if at >= 0 {
+		w.head = append(w.head[:at:at], w.head[at+len(line):]...)
+	}
+	return at >= 0
+}
+
+// text is what the box or the command wrote on standard error, of a started command the last maxOutputBytes.
+func (w *startWatch) text() string {
+	text := w.tail.String() + string(w.head)
+	if past := len(text) - maxOutputBytes; w.started && past > 0 {
+		return text[past:]
+	}
+	return text
+}
 
 // removeScratchPath removes the folder of the start check, which the runner made itself; one that stays is reported with its path.
 func removeScratchPath(path string) error {
