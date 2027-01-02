@@ -1,0 +1,3 @@
+type: fixed
+title: 'The HISS-11 supply-chain gate does not apply to a repository where no workflow could publish an artifact, and says so; adoption records no exception there and takes out the ones it once wrote, apart from one that excuses a container image reference, and one written by hand is stale and has to be removed; the CI workflows for Flutter and for Node with Bun limit their token to reading'
+issue: '#1154'

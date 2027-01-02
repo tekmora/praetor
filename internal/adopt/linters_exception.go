@@ -95,8 +95,10 @@ func (s *adoptSession) reconcileDeclaredLinterManifest(ctx context.Context, full
 	}
 	nextExceptions, changed := reconcileLintersExceptionsList(manifest.Exceptions, missing, time.Now())
 	removed := removedGeneratedDeclaredLinterExceptions(manifest.Exceptions, nextExceptions)
+	nextExceptions, idle := s.withoutIdleSupplyChainException(ctx, nextExceptions)
+	s.supplyChain.resolved, s.supplyChain.entry = false, nil // measured before this run wrote its workflows
 	nextExceptions, recorded := s.withSupplyChainException(ctx, nextExceptions)
-	if !changed && recorded == nil {
+	if !changed && !idle && recorded == nil {
 		return nil
 	}
 	if recorded != nil {

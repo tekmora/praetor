@@ -253,14 +253,14 @@ func (r provenanceReader) measureReusableWorkflows(workflows []namedWorkflow) er
 	return nil
 }
 
-// joinJobs joins what measure finds in each job of spec, in job ID order. A job whose if: is the
-// literal false never runs and shows nothing (ghworkflow.NeverRuns).
+// joinJobs joins what measure finds in each job of spec, in job ID order. A job whose if: holds on no
+// run shows nothing (ghworkflow.CanRun).
 func (r provenanceReader) joinJobs(spec *workflowSpec, measure func(*workflowJob) (workflowEvidence, error)) (workflowEvidence, error) {
 	ids := ghworkflow.SortedJobIDs(spec.Jobs)
 	var evidence workflowEvidence
 	for i := 0; i < len(ids) && i < maxJobsPerFile; i++ {
 		job := spec.Jobs[ids[i]]
-		if ghworkflow.NeverRuns(job.If) {
+		if !ghworkflow.CanRun(job.If) {
 			continue
 		}
 		found, err := measure(&job)
@@ -336,14 +336,14 @@ func remoteReusableWorkflow(uses string) workflowEvidence {
 	return workflowEvidence{level: SLSABuildL3}
 }
 
-// steps reads the steps of one job, leaving out a step whose if: is the literal false.
+// steps reads the steps of one job, leaving out a step whose if: is false on every run (ghworkflow.CanRun).
 func (r provenanceReader) steps(steps []workflowStep) (jobProvenance, error) {
 	if len(steps) > maxStepsPerJob {
 		return jobProvenance{}, fmt.Errorf("job exceeds %d steps", maxStepsPerJob)
 	}
 	var job jobProvenance
 	for i := 0; i < len(steps) && i < maxStepsPerJob; i++ {
-		if ghworkflow.NeverRuns(steps[i].If) {
+		if !ghworkflow.CanRun(steps[i].If) {
 			continue
 		}
 		if err := job.read(r.ctx, r.repoPath, &steps[i]); err != nil {

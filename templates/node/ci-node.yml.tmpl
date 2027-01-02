@@ -7,7 +7,8 @@ neither missing, blank nor the npm init placeholder. Whether the scripts themsel
 repository's own code. .Node names the manager, and each branch below installs exactly what its
 lockfile records and fails when package.json disagrees. pnpm and Yarn come from Corepack, which
 provisions the version packageManager pins, or its own default; it is installed from npm because
-Node 25 and later ship without it. Bun comes from setup-bun, which reads the same field. Adoption
+Node 25 and later ship without it. Bun comes from setup-bun, which reads the same field and is given
+the token of the job like every action, so that rendering limits the token to reading (#1154). Adoption
 makes the test job a required check, so a step this body adds must need only what that
 requirement checks; TestNodeCIJobIsScaffoldedOnlyWhereItRunsAsWritten fails on any command it does
 not model.
@@ -24,6 +25,10 @@ name: CI
 
 <% hostedGateOn %>
 <% hostedGateConcurrency %>
+<%- if eq .Node.Manager "bun" %>
+permissions:
+  contents: read
+<% end %>
 jobs:
   test:
     runs-on: ubuntu-26.04

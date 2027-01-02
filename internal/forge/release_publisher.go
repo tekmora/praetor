@@ -241,7 +241,7 @@ func guardedOutput(prefix, condition string, input any) bool {
 	if !ok || !strings.HasPrefix(raw, "${{") || !tagOutput.MatchString(value) {
 		return false
 	}
-	expr, ok := ghworkflow.UnwrapExpression(condition)
+	expr, ok := ghworkflow.ConditionExpression(condition)
 	match := tagGuard.FindStringSubmatch(expr)
 	if !ok || match == nil || match[1] != value {
 		return false

@@ -44,6 +44,7 @@ var (
 	}
 	// priorFlutterCIDigests are the earlier texts of flutter/ci-flutter.yml.tmpl.
 	priorFlutterCIDigests = map[string]string{
+		"ca3ed8f896fa5b96d1bca7c081def53db1757d17d2707fb30c262ad3540e03ad": "the Flutter CI job before its token was limited to reading (#1154)",
 		"2d2e3003b8a84ea3f59d0a19c52e69b3e318833aa01721f02305001aa776a3c4": "the Flutter CI job before digest-pinned actions (#1409)",
 		"8107d73687d7a3fc4da7bf790db2462d718cf39a3e4e65776cce5cf2145d6813": "the Flutter CI job before review runs shared the pull request group",
 		"87e594b6db9e298b56ca7558ff81828352d40ed550e0134d6baa6b8371785e7e": "the Flutter CI job before its concurrency group",
@@ -64,6 +65,7 @@ var (
 	// priorNodeCIDigests are the earlier texts of node/ci-node.yml.tmpl: the npm job before the
 	// body branched on the package manager, then one text per manager and Yarn facts.
 	priorNodeCIDigests = map[string]string{
+		"b0f1793e9a166523b9947e32770d19bc643dea0097f2b7f08c6a1119b35dcfd8": "the Bun CI job before its token was limited to reading (#1154)",
 		"db74d61766e4703ece410f59f52a20786c846d3509ddc36fb81057a14c0d49f2": "the Node CI job before digest-pinned actions (#1409)",
 		"9bac691320491a7cc5422f931b89a24056fb0d1cb00658323334a6626931c4c4": "the Node CI job before digest-pinned actions (#1409)",
 		"365360fba2746032b041d70aa05d4ad470e82474eb5bd697a1b63925ce69eeb0": "the Node CI job before digest-pinned actions (#1409)",

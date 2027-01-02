@@ -864,14 +864,17 @@ rules:
         runner: audit
         mechanism: >-
           praetorctl audit and the MCP standards_audit, through internal/adopt.AuditSupplyChain
-          over internal/forge.MeasureProvenance and forge.SBOMWorkflow. NOT internal/hiss, which
+          over internal/forge.MeasureProvenance, forge.SBOMWorkflow and
+          forge.MeasureArtifactPublishers. NOT internal/hiss, which
           has no HISS-11 rule.
         rationale: >-
-          internal/adopt TestAuditSupplyChainReplaysTheHISS11Fixtures stages each fixture as the
-          release workflow under a policy declaring SLSA Build Level 3 and enforce_cosign.
+          internal/adopt TestAuditSupplyChainReplaysTheHISS11Fixtures stages each fixture as the one
+          workflow of a repository under a policy declaring SLSA Build Level 3 and enforce_cosign.
           positive/level3-claimed-direct-attestation.yml attests in its build job, which measures
           Level 2, and positive/cosign-installed-never-signs.yml installs cosign and only verifies;
-          both fail. negative/level3-slsa-generator.yml calls the SLSA generator's reusable
+          both fail, as positive/unsigned-release.yml does, which publishes a release with neither.
+          negative/checks-only.yml can publish nothing (internal/forge.MeasureArtifactPublishers), so
+          the gate does not apply and says so. negative/level3-slsa-generator.yml calls the SLSA generator's reusable
           workflow by tag and signs with cosign, and passes. A reusable workflow of the repository
           reaches Level 3 only when its attesting job builds first and downloads no artefact before
           the attestation (internal/forge

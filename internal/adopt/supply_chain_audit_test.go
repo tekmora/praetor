@@ -42,6 +42,36 @@ func releaseSteps(steps string) string {
 	return "on:\n  push:\n    tags: ['v*']\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n" + steps
 }
 
+// unsignedRelease holds a release workflow without provenance, signature or SBOM.
+var unsignedRelease = map[string]string{".github/workflows/release.yml": releaseSteps("      - run: gh release create v1 dist/*\n")}
+
+// checkWorkflow is a workflow that only reads the repository.
+const checkWorkflow = "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n" +
+	"      - uses: actions/checkout@v7\n      - run: make check\n"
+
+// #1154: a repository that publishes nothing failed the provenance its security facet declares, and the exception named a workflow that did not
+// exist. Positive: it passes, and the line names what does not apply and what was not seen. Negative: the same repository with an unsigned
+// release workflow fails as before, and an entry that excuses nothing is stale.
+func TestAuditSupplyChain_RepositoryWithoutArtifacts(t *testing.T) {
+	policy, checks := supplyChainPolicy(3, true, true), map[string]string{".github/workflows/ci.yml": checkWorkflow}
+	out, err := auditWithEntries(t, checks, policy)
+	if err != nil || !strings.HasPrefix(out, "[PASS] Supply chain (HISS-11): not applicable: no artifacts.") ||
+		!strings.Contains(out, "(SLSA Build Level 3, cosign signing, an SBOM)") || !strings.Contains(out, "self-hosted runner") {
+		t.Errorf("no artifacts: %q, %v", out, err)
+	}
+	_, err = auditWithEntries(t, checks, policy, supplyChainEntry(".github/workflows/release.yml", "2026-12-31"))
+	if err == nil || !strings.Contains(err.Error(), "excuse no gap, because the repository publishes no artifact; remove them") {
+		t.Errorf("an entry without a gap: %v", err)
+	}
+	checks[".github/workflows/release.yml"] = unsignedRelease[".github/workflows/release.yml"]
+	_, err = auditWithEntries(t, checks, policy)
+	for _, want := range []string{"workflows reach Level 0", "enforce_cosign", "require_sbom", "could publish an artifact: release.yml", "no exceptions entry"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("an unsigned release: %v does not say %q", err, want)
+		}
+	}
+}
+
 const (
 	directAttestation = "      - run: make dist\n      - uses: actions/attest-build-provenance@v4\n        with:\n          subject-path: dist/*\n"
 	cosignSignBlob    = "      - run: cosign sign-blob --yes --bundle c.sigstore.json dist/checksums.txt\n"
@@ -132,18 +162,27 @@ func TestAuditSupplyChainFailsDeclarationsAboveTheMeasurement(t *testing.T) {
 	}
 }
 
-// Boundary: without a release workflow, Level 0 passes and Level 1 or more fails; an empty or
-// malformed workflow fails closed; a policy that declares nothing reads no workflow at all.
+// Boundary: under Level 0 nothing is read. Without a workflow nothing can be published, so Level 1 does not apply, and with an unsigned release
+// it fails.
 func TestAuditSupplyChainBoundaries(t *testing.T) {
 	bare := map[string]string{"README.md": "x\n"}
 	if line, err := auditSupplyChainAt(context.Background(), supplyChainRepo(t, bare), supplyChainPolicy(0, false, false)); err != nil ||
 		!strings.Contains(line, "declares SLSA Build Level 0, no cosign signing and no SBOM") {
 		t.Fatalf("Level 0 without a workflow = %q, %v; want a pass", line, err)
 	}
-	if _, err := auditSupplyChainAt(context.Background(), supplyChainRepo(t, bare), supplyChainPolicy(1, false, false)); err == nil ||
-		!strings.Contains(err.Error(), "declares SLSA Build Level 1 but the workflows reach Level 0. Level 1 needs") {
-		t.Fatalf("Level 1 without a workflow = %v; want a failure", err)
+	if line, err := auditSupplyChainAt(context.Background(), supplyChainRepo(t, bare), supplyChainPolicy(1, false, false)); err != nil ||
+		!strings.Contains(line, "not applicable: no artifacts") || !strings.Contains(line, "What the policy declares (SLSA Build Level 1) applies as soon as one has") {
+		t.Fatalf("Level 1 without a workflow = %q, %v; want a pass that says why", line, err)
 	}
+	if _, err := auditSupplyChainAt(context.Background(), supplyChainRepo(t, unsignedRelease), supplyChainPolicy(1, false, false)); err == nil ||
+		!strings.Contains(err.Error(), "declares SLSA Build Level 1 but the workflows reach Level 0. Level 1 needs") ||
+		!strings.Contains(err.Error(), "the declaration applies, since this could publish an artifact: release.yml is called a release") {
+		t.Fatalf("Level 1 with an unsigned release = %v; want a failure", err)
+	}
+}
+
+// Boundary: an empty or malformed workflow fails closed, a policy that declares nothing reads none, and a nil context or policy is refused.
+func TestAuditSupplyChainFailsClosed(t *testing.T) {
 	malformed := map[string]string{
 		"empty":     "",
 		"malformed": "jobs: [unclosed\n",
@@ -185,7 +224,7 @@ func TestAuditSupplyChainReplaysTheHISS11Fixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			root := supplyChainRepo(t, map[string]string{".github/workflows/release.yml": string(data)})
+			root := supplyChainRepo(t, map[string]string{".github/workflows/" + entries[i].Name(): string(data)})
 			_, err = auditSupplyChainAt(context.Background(), root, supplyChainPolicy(3, true, false))
 			if (err != nil) != wantFail {
 				t.Errorf("%s/%s: AuditSupplyChain error = %v; want failure %t", bucket, entries[i].Name(), err, wantFail)
@@ -228,7 +267,7 @@ func TestAuditSupplyChainPassesADeclaredGap(t *testing.T) {
 			supplyChainEntry(".github/workflows/release.yml", "2026-12-31"),
 			[]string{"declared gap, excepted until 2026-12-31 by the exceptions entry (rule HISS-11, .github/workflows/release.yml): " +
 				"release provenance not yet built", "policy declares SLSA Build Level 3 but the workflows reach Level 2 (.github/workflows/release.yml)"}},
-		"no provenance workflow yet": {map[string]string{"README.md": "x\n"}, supplyChainPolicy(3, true, true),
+		"no provenance workflow yet": {unsignedRelease, supplyChainPolicy(3, true, true),
 			supplyChainEntry(".github/workflows/release.yml", "2026-12-31"),
 			[]string{"reach Level 0", "enforce_cosign", "require_sbom"}},
 		"an entry on its expires day": {release, supplyChainPolicy(3, false, false),
@@ -296,7 +335,7 @@ func TestAuditSupplyChainRefusesExpiredStaleAndMalformedEntries(t *testing.T) {
 func TestNewSupplyChainExceptionDeclaresTheGap(t *testing.T) {
 	for name, files := range map[string]map[string]string{
 		"a Level 2 release":      {".github/workflows/publish.yml": releaseSteps(directAttestation)},
-		"no provenance workflow": {"README.md": "x\n"},
+		"no provenance workflow": unsignedRelease,
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := supplyChainRepo(t, files)

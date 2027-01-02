@@ -90,11 +90,11 @@ func workflowGeneratesSBOM(ctx context.Context, repoPath string, data []byte) (b
 		return false, fmt.Errorf("workflow exceeds %d jobs", maxJobsPerFile)
 	}
 	for _, job := range spec.Jobs {
-		if ghworkflow.NeverRuns(job.If) {
+		if !ghworkflow.CanRun(job.If) {
 			continue
 		}
 		for i := 0; i < len(job.Steps) && i < maxStepsPerJob; i++ {
-			if ghworkflow.NeverRuns(job.Steps[i].If) {
+			if !ghworkflow.CanRun(job.Steps[i].If) {
 				continue
 			}
 			generates, err := stepGeneratesSBOM(ctx, repoPath, job.Steps[i])

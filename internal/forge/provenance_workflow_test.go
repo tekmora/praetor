@@ -376,12 +376,20 @@ func TestMeasureProvenanceSkipsWhatNeverRuns(t *testing.T) {
 		level    int
 		signed   bool
 	}{
-		"a step with if: false":       {sbomJob("      - if: false\n        " + attest), 0, false},
-		"a job with if: ${{ false }}": {"on: push\njobs:\n  release:\n    if: ${{ false }}\n    runs-on: ubuntu-latest\n    steps:\n      - " + attest, 0, false},
-		"a condition that may hold":   {sbomJob("      - if: startsWith(github.ref, 'refs/tags/')\n        " + attest), SLSABuildL2, false},
-		"cosign an echo prints":       {sbomJob("      - run: echo cosign sign is todo\n"), 0, false},
-		"cosign a printf prints":      {sbomJob("      - run: printf 'cosign sign-blob a.tgz'\n"), 0, false},
-		"cosign after an echo":        {sbomJob("      - run: echo signing && cosign sign-blob --yes a.tgz\n"), 0, true},
+		"a step with if: false":         {sbomJob("      - if: false\n        " + attest), 0, false},
+		"a step with if: False":         {sbomJob("      - if: False\n        " + attest), 0, false},
+		"a step with an empty text":     {sbomJob("      - if: ${{ '' }}\n        " + attest), SLSABuildL2, false}, // the runner reads success()
+		"a step with a bare empty text": {sbomJob("      - if: \"''\"\n        " + attest), 0, false},
+		"a step with a text of false":   {sbomJob("      - if: ${{ 'false' }}\n        " + attest), 0, false}, // and here false
+		"a step with a negated false":   {sbomJob("      - if: ${{ !false }}\n        " + attest), SLSABuildL2, false},
+		"a step with a block if":        {sbomJob("      - if: |\n          false\n        " + attest), 0, false},
+		"a blank behind the expression": {sbomJob("      - if: \"${{ false }} \"\n        " + attest), SLSABuildL2, false},
+		"a job with if: False":          {"on: push\njobs:\n  release:\n    if: False\n    runs-on: ubuntu-latest\n    steps:\n      - " + attest, 0, false},
+		"a job with if: ${{ false }}":   {"on: push\njobs:\n  release:\n    if: ${{ false }}\n    runs-on: ubuntu-latest\n    steps:\n      - " + attest, 0, false},
+		"a condition that may hold":     {sbomJob("      - if: startsWith(github.ref, 'refs/tags/')\n        " + attest), SLSABuildL2, false},
+		"cosign an echo prints":         {sbomJob("      - run: echo cosign sign is todo\n"), 0, false},
+		"cosign a printf prints":        {sbomJob("      - run: printf 'cosign sign-blob a.tgz'\n"), 0, false},
+		"cosign after an echo":          {sbomJob("      - run: echo signing && cosign sign-blob --yes a.tgz\n"), 0, true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -107,7 +107,7 @@ func (scan *linterScan) scanWorkflow(ctx context.Context, repoPath string, file 
 
 // BindingWorkflowRun reports whether a job or step can run and its failure counts.
 func BindingWorkflowRun(condition, continueOnError string) bool {
-	return !ghworkflow.NeverRuns(condition) && !advisoryJob(continueOnError)
+	return ghworkflow.CanRun(condition) && !advisoryJob(continueOnError)
 }
 
 // applyGolangciPresent credits enabled sublinters only after a golangci-lint invocation.

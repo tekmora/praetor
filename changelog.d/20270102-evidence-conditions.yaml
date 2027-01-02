@@ -1,0 +1,3 @@
+type: changed
+title: 'A workflow job or step earns credit for provenance, signing, SBOM, linters and test levels only when its `if:` can hold: the condition is evaluated by the rules of GitHub, so `False`, `!true` and `1 == 2` earn none, and an audit that credited such a step fails now'
+issue: '#1154'

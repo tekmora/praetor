@@ -134,22 +134,50 @@ func TestIsWorkflowPath(t *testing.T) {
 }
 
 // NeverRuns is true only for the literal false, bare or as an expression (positive), false for a
-// condition that may hold or one that merely mentions false (negative), and tolerant of the
-// spacing GitHub accepts around the expression (boundary).
+// condition that may hold, one that merely mentions false or an expression with blanks around it (negative), and
+// tolerant of the spacing GitHub accepts around a bare condition and inside the expression (boundary).
 func TestNeverRuns(t *testing.T) {
 	for condition, want := range map[string]bool{
 		"false":                        true,
 		"${{ false }}":                 true,
-		"  ${{false}}  ":               true,
+		"  ${{false}}  ":               false, // a text with blanks around the expression
+		"${{ false }} ":                false,
+		"${{ false }}\t":               false,
+		"${{\n  false\n}}":             true,
+		"false\n":                      true, // a bare condition as a block scalar
+		" false ":                      true,
 		"":                             false,
 		"true":                         false,
 		"${{ github.ref == 'false' }}": false,
 		"github.event_name == 'push'":  false,
 		"${{ false }} && always()":     false,
 		"${{ false":                    false,
+		"${{ false }}\n":               false, // a block scalar: a text with a line break, which is not false
 	} {
 		if got := NeverRuns(condition); got != want {
 			t.Errorf("NeverRuns(%q) = %t, want %t", condition, got, want)
+		}
+	}
+}
+
+// CanRun is false for a condition that is the same on every run and is not true (negative), true for one that reads a context or
+// calls a function (positive), and true for an empty one and a text around an expression (boundary).
+func TestCanRun(t *testing.T) {
+	for condition, want := range map[string]bool{
+		"false": false, "False": false, "FALSE": false, "${{ false }}": false, "${{ 'false' }}": false, "'false'": true, "false\n": false,
+		"${{ '' }}": true, "${{ ' ' }}": true, "${{ ' False ' }}": false, "${{ '''''' }}": false, "${{ 'false' }} ": true, "${{ ('false') }}": true, // quotes off once
+		"${{\n  False\n}}": false, "!true": false, "${{ !true }}": false, "0": false, "${{ 0 }}": false, "${{ null }}": false, "''": false,
+		"(false)": false, "${{ (false) }}": false, "false && always()": false, "always() && (false)": false, "false || null": false,
+		"!false": true, "1": true, "${{ 1 == 1 }}": true, "${{ 'github.ref' }}": true, "'it''s github.ref'": true, // a text that is not empty
+		"": true, "true": true, "True": true, "${{ true }}": true, "(true) && always()": true, "always()": true, "github.ref == 'false'": true,
+		"!cancelled()": true, "false || always()": true, "false && github.actor || always()": true, "needs.plan.outputs.go == 'true' && github.event_name != 'x && false'": true,
+		"${{ false }} ": true, " ${{ false }}": true, "${{ false }} && false": true, "${{ false }}${{ false }}": true, // texts
+	} {
+		if got := CanRun(condition); got != want {
+			t.Errorf("CanRun(%q) = %t, want %t", condition, got, want)
+		}
+		if NeverRuns(condition) && CanRun(condition) {
+			t.Errorf("%q never runs and can run", condition)
 		}
 	}
 }

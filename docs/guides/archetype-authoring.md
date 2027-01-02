@@ -668,9 +668,11 @@ authors:
 - `supply_chain.slsa_level`, `enforce_cosign` and `require_sbom` are gated: `praetorctl audit`
   fails when the release workflows measure less than the profile declares
   ([How the audit measures the SLSA level](releasing.md#how-the-audit-measures-the-slsa-level)).
-  Declare the level the adopters' releases can reach, and 0 for a repository that releases
-  nothing. A fresh adoption whose workflows fall short gets a HISS-11 exceptions entry that
-  expires in 90 days ([Declaring a gap](releasing.md#declaring-a-gap)).
+  Declare the level the adopters' releases can reach. These three do not apply to a repository
+  where nothing can publish an artifact
+  ([a repository without artifacts](releasing.md#a-repository-without-artifacts)); its container
+  image references are still checked. A fresh adoption
+  whose publishing workflows fall short gets a HISS-11 exceptions entry that expires in 90 days ([Declaring a gap](releasing.md#declaring-a-gap)).
 - `release_test_levels` is gated: `config.ProfileReleaseTestLevels` resolves the union of required
   test levels across a repository's flavor and declared profiles, and `release.AuditTestLevels`
   ([Release test levels gate](release-token.md#release-test-levels-gate-releasetest_levels)) verifies

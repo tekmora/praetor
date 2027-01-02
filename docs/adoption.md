@@ -1211,14 +1211,18 @@ A pin or an engine that identifies no build is not compared.
 ### Exceptions on a re-adoption
 
 A re-adoption keeps the manifest it finds, but it records the dated exceptions a first adoption
-records, in the same `exceptions` list. When the release workflows fall short of the supply chain
+records, in the same `exceptions` list. When a workflow can publish an artifact, the release workflows fall short of the supply chain
 the policy declares and the manifest holds no `HISS-11` entry, as a manifest an older engine wrote
 does not, the run adds the entry a first adoption adds and warns that it did. An entry the
 manifest already declares, renewed or narrowed by hand, or expired, stands without renewal; a
 `declared-linters` entry is recorded the same way while its linter is missing and removed once a
 workflow runs the linter only when adoption wrote the entry; hand-written entries remain for
-operator review. Adoption knows its own entries by their reason, `adoption scaffolds no CI job for ...`,
-and names each one it removes (`syncDeclaredLintersExceptions` in `internal/adopt`,
+operator review. The `HISS-11` entry that adoption wrote goes too, once no workflow can publish an artifact
+([a repository without artifacts](guides/releasing.md#a-repository-without-artifacts)), unless it also
+excuses a container image reference. Adoption knows its own entries by their reason: a `declared-linters` one
+starts with `adoption scaffolds no CI job for` and ends as adoption wrote it, a `HISS-11` one with `adoption found the release workflows
+short of the declared supply chain`. It names each one it removes. A dry run reads the workflows as they are
+on disk, so it does not name an entry that only the refreshed workflows make needless (`syncDeclaredLintersExceptions` in `internal/adopt`,
 `TestGeneratedDeclaredLinterLifecycleNamesRemovalAndPreservesHandWritten`).
 
 At its end an adoption judges the workflows of the repository as `praetorctl audit` does: workflow triggers,

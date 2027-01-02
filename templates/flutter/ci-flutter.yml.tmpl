@@ -11,6 +11,9 @@ name: CI
 
 <% hostedGateOn %>
 <% hostedGateConcurrency %>
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-26.04

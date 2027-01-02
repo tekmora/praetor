@@ -212,14 +212,6 @@ func IsWorkflowPath(rel string) bool {
 	return dir == Dir+"/" && IsYAMLName(name)
 }
 
-// NeverRuns reports whether an if: condition of a job or step is the literal false, bare or as
-// the expression ${{ false }}: GitHub then skips it on every run. Any other condition may hold,
-// so it is read as running.
-func NeverRuns(condition string) bool {
-	expression, closed := UnwrapExpression(condition)
-	return closed && expression == "false"
-}
-
 // OptionalCallSecret reports whether the workflow runs only when another workflow calls it, and
 // declares the secret name with required: false. A secret that states nothing is read as not
 // declared optional.
