@@ -176,6 +176,11 @@ Each of these steps writes the `go test -json` output of its leg to one file. Th
 - The artifact is kept for 14 days. Its name is `go-test-json-` and the leg: `Linux`, `macOS`,
   `Windows-shard1` or `Windows-shard2`.
 
+- The step is skipped on a branch without the action. The workflow of a pull request comes from its merge
+  with `main` and the files from its head, so a branch from before the action does not have it. Every
+  new local action needs such a condition (`TestWorkflowsKeepOlderBranchesGreen`). A branch from before
+  28 December 2026 lacks the scripts of the test step as well: merge `main` into it.
+
 `TestPortabilityTiming_UploadIsForgivenAndTheFileIsNot` and `TestPortabilityTiming_CheckReadsTheFile`
 in `internal/forge` check the action and both jobs.
 

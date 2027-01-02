@@ -550,7 +550,7 @@ jobs:
           PYTHON: ${{ steps.python.outputs.python-path }}
 
       - name: Upload Per-Test Timing
-        if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.go == 'true' }}
+        if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.go == 'true' && hashFiles('.github/actions/per-test-timing/action.yml') != '' }}
         uses: ./.github/actions/per-test-timing
         with:
           name: go-test-json-${{ matrix.name }}
@@ -1007,7 +1007,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
 
       - name: Upload Per-Test Timing
-        if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.go == 'true' }}
+        if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.go == 'true' && hashFiles('.github/actions/per-test-timing/action.yml') != '' }}
         uses: ./.github/actions/per-test-timing
         with:
           name: go-test-json-Windows-shard${{ matrix.shard }}

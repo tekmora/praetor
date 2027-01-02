@@ -1,0 +1,2 @@
+type: fixed
+title: Skip the upload of the per-test timing on a branch from before its local action, so that this step no longer turns the platform jobs of such a pull request red
