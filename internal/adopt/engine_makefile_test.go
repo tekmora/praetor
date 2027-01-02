@@ -402,6 +402,54 @@ func TestEngineMakefile_Positive_AllAssignmentOverrideShapesDetectedAndReported(
 	}
 }
 
+// Only dry runs may print an unresolved engine. The n in --no-print-directory
+// must not count as a short flag when make runs a recipe for real.
+func TestEngineMakefile_Resolution(t *testing.T) {
+	root, makePath := newMakeTestRepo(t, "engine-resolution")
+	ctx, err := util.WithCommandEnvironment(t.Context(), []string{"PATH=" + filepath.Dir(makePath)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(root, engineMakefile), engineMakefileContent)
+	mustWrite(t, filepath.Join(root, "Makefile"), "include "+engineMakefile+"\nshow:\n\t@echo engine=$(PRAETORCTL)\n")
+
+	const (
+		missing  = "exit 1\n"
+		resolved = "echo /pinned/praetorctl\n"
+		failure  = "praetor hooks: engine launcher failed to resolve praetorctl"
+	)
+	for _, tc := range []struct {
+		name, launcher string
+		args           []string
+		want           string
+	}{
+		{"missing/dry", missing, []string{"-n"}, "echo engine=praetorctl"},
+		{"missing/combined", missing, []string{"-kn"}, "echo engine=praetorctl"},
+		{"missing/real", missing, nil, failure},
+		{"resolved/dry", resolved, []string{"-n"}, "echo engine=/pinned/praetorctl"},
+		{"resolved/real", resolved, nil, "engine=/pinned/praetorctl"},
+		{"override/dry", resolved, []string{"-n", "PRAETORCTL=/custom/ctl"}, "echo engine=/custom/ctl"},
+		{"override/real", resolved, []string{"PRAETORCTL=/custom/ctl"}, "engine=/custom/ctl"},
+		{"empty/dry", missing, []string{"-n", "PRAETORCTL="}, "echo engine="},
+		{"empty/real", missing, []string{"PRAETORCTL="}, "engine="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mustWrite(t, filepath.Join(root, engineLauncherFile), tc.launcher)
+			args := append([]string{"--no-print-directory", "show"}, tc.args...)
+			out, err := util.RunCommand(ctx, root, makePath, args...)
+			if tc.want == failure {
+				if err == nil || !strings.Contains(err.Error(), failure) {
+					t.Fatalf("make %v: want launcher failure, got %q, %v", args, out, err)
+				}
+				return
+			}
+			if err != nil || out != tc.want {
+				t.Fatalf("make %v: want %q, got %q, %v", args, tc.want, out, err)
+			}
+		})
+	}
+}
+
 // Negative: a non-pin PRAETOR_REF fails closed with exit code 2 and refuses (MINOR 5). The
 // launcher's own refusal must reach the output: make exits 2 on any failure of engine.mk,
 // a missing sh included, so the exit status alone does not show the launcher refused the pin.
