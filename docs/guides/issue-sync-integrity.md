@@ -80,9 +80,16 @@ or has sub-issues. A child is a task item whose text opens with the reference: `
 the item, or inside a fenced code block, makes no child (`forge.ParseTaskItems`). A child in a
 repository outside `--repos` has no known state, so its parent is never closed.
 
-Before each write the sync reads the issue or milestone again, under its own 30-second
-timeout. A box someone ticked meanwhile, a parent that lost its label or gained an open child,
-and a milestone that gained an open issue are skipped with the reason, not written.
+Before each write the sync reads the issue or milestone again. For a parent it first reads each child that
+the write rests on and that the listing showed as closed, in the child's own repository: the children whose
+boxes it would tick, and for a close every child of the task list. Then it reads the parent once more,
+directly before the write, so a change that somebody makes meanwhile is kept
+(`TestPlanningSync_ParentChangesWhileChildrenAreRead`). A child that is reopened after its own
+reading, while the others are read, still counts as closed. One write has at most two minutes, and the whole
+command eight. A box someone ticked meanwhile, a child that was reopened, a parent that lost its label or
+gained an open child, and a milestone that gained an open issue are skipped with the reason, not written. A child
+that cannot be read fails the write, and a parent whose tick failed is not closed
+(`TestPlanningSync_RereadsTheChildren`).
 
 ### The write log and the findings
 

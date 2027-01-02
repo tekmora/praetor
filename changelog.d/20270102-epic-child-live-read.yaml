@@ -1,0 +1,3 @@
+type: fixed
+title: Read each child issue again before `issue reconcile --apply` ticks its box or closes its parent, so a child reopened since the listing is left alone and one that cannot be read fails the write
+issue: '#837'

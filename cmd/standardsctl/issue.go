@@ -33,7 +33,11 @@ func runIssue(args []string) error {
 
 	sub := args[0]
 	subArgs := args[1:]
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	timeout := 2 * time.Minute
+	if sub == "reconcile" { // it reads each child of a parent again before a write; planning-sync.yml gives the job ten minutes
+		timeout = 8 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	switch sub {
