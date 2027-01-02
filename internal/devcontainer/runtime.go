@@ -128,6 +128,44 @@ type RunOptions struct {
 	Workdir string
 	// UID and GID are the host identity the command runs as; negative on a host without one.
 	UID, GID int
+	Limits   Limits
+}
+
+// Limits hold a container to the resources of the run that starts it. Memory is in bytes and Cores in CPUs, zero for no limit. Swap is what the
+// container may swap out beside Memory, nil for no limit of its own.
+type Limits struct {
+	Memory uint64
+	Swap   *uint64
+	Cores  int
+}
+
+// String names the limits for a report.
+func (l Limits) String() string {
+	text := fmt.Sprintf("memory %d bytes", l.Memory)
+	if l.Swap != nil {
+		text += fmt.Sprintf(", swap %d bytes", *l.Swap)
+	}
+	if l.Cores > 0 {
+		text += fmt.Sprintf(", %d CPUs", l.Cores)
+	}
+	return text
+}
+
+// args are the limits as docker and podman take them. --memory-swap is memory and swap together, and -1 no limit for it: left out, docker allows
+// as much swap as memory.
+func (l Limits) args() []string {
+	var argv []string
+	if l.Memory > 0 {
+		swap := "-1"
+		if l.Swap != nil {
+			swap = strconv.FormatUint(l.Memory+*l.Swap, 10)
+		}
+		argv = append(argv, "--memory", strconv.FormatUint(l.Memory, 10), "--memory-swap", swap)
+	}
+	if l.Cores > 0 {
+		argv = append(argv, "--cpus", strconv.Itoa(l.Cores))
+	}
+	return argv
 }
 
 // unavailable wraps ErrImageUnavailable with the reason.
@@ -408,7 +446,7 @@ func normalizeImageID(raw string) (string, error) {
 // and code that waits for a process group to disappear, as util.RunCommand's own tests do, waits
 // in vain. /tmp is a tmpfs (scratchTmpfs).
 func (img Image) RunArgs(opts RunOptions, name string, args ...string) []string {
-	argv := []string{"run", "--rm", "--init", "--name", opts.Name}
+	argv := append([]string{"run", "--rm", "--init", "--name", opts.Name}, opts.Limits.args()...)
 	argv = append(argv, img.userArgs(opts)...)
 	argv = append(argv, scratchTmpfs(opts.Mounts)...)
 	for i := 0; i < len(opts.Mounts) && i < MaxLoopLimit; i++ {

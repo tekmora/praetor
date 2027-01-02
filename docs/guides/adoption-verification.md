@@ -2589,7 +2589,8 @@ image ID the runtime reported, so every command runs in exactly the image the re
 | Git common dir | bind-mounted at its own path when it lies outside the checkout, so a stage worktree's `gitdir` link resolves inside the container |
 | User | the host user, so files the stages write stay the host user's and the host user's files are writable inside: `--user <uid>:<gid>` on rootful docker; `--user 0:0` on rootless docker, whose container root is the host user while every other container UID is a subordinate one (`devcontainer.FindRuntime` reads `name=rootless` from `docker info`'s security options); `--userns=keep-id` on rootless podman |
 | `HOME` | `<user cache dir>/praetor/devcontainer-home` (`os.UserCacheDir`: `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS), created on the host and bind-mounted at its own path. It lies outside every checkout, so Go's build and module caches persist across runs, including the pre-push hook's runs in a temporary clone. One `HOME` serves every repository, as the host's own Go caches do, and the prefetch stage's `go mod verify` re-checks the module cache against `go.sum`. Its Go telemetry mode is off (`.config/go/telemetry/mode`, written when the home is prepared): with the default mode, local, the Go tools of concurrent gate runs map the same counter files there, and a `go build` crashed with SIGBUS when another run grew one (#1429; `TestDisableContainerTelemetry_Positive_GoReadsOff`) |
-| Go parallelism | The prefetch and test stages inherit an explicit positive `GOMAXPROCS` from the host. An unset, empty or invalid value leaves the image setting alone. This controls Go parallelism, not the container CPU quota. |
+| Go parallelism | The prefetch and test stages inherit an explicit positive `GOMAXPROCS` from the host, at most the cores of an admitted run. An unset, empty or invalid value leaves the image setting alone, unless the admitted run has a CPU limit: then `GOMAXPROCS` is its number of cores. |
+| Memory and CPU | the limits of the admitted run ([below](#the-limits-of-an-admitted-run)) |
 | Environment | the image's own, plus `GOPATH=$HOME/go` (not an image's shared `/go`), `PRAETOR_GATE_DEVCONTAINER=off` so a gate a test starts inside never looks for a runtime there, and `GOFLAGS` as the host's value followed by `-modcacherw`, so build tags carry over and the cache can be deleted without restoring write permission first. The host's module and network settings are forwarded when set, even empty: `GOPROXY`, `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GONOSUMCHECK`, `GOSUMDB`, `GOINSECURE`, `GOTOOLCHAIN`, and `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` in both spellings (`forwardedEnv` in [`internal/gating/devcontainer.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/devcontainer.go)). Nothing else crosses, credentials included |
 | Init | `--init`: the runtime's own init (`docker-init`, or podman's `catatonit`) is the container's PID 1 and reaps orphaned processes as a host's init does. Without it the command itself is PID 1, a killed command's children stay behind as zombies, and a test that waits for a process group to disappear, such as `util.RunCommand`'s own, times out |
 | `/tmp` | a tmpfs mounted `exec` (`--tmpfs /tmp:exec`), where go builds its work directory and tests make theirs. On the container's writable layer that traffic runs about ten times slower than on the host: a nested `go test` in the race stage took 218 s there and 19 s on the tmpfs. A checkout mounted at `/tmp` itself keeps it; one below `/tmp`, such as the pre-push hook's temporary clone, is mounted over the tmpfs |
@@ -2601,6 +2602,45 @@ container's `go env` and looks the compiler up on the container's `PATH`, so a s
 devcontainer: `the C compiler "gcc" named by go env is not on PATH in the devcontainer`. A probe
 the container does not answer at all fails the race stage instead of skipping it: the run planned
 the devcontainer, and a broken one must not reach a signed receipt as a skip.
+
+#### The limits of an admitted run
+
+A container belongs to the service of its runtime, not to the scope of the process that asked for it.
+The memory limit that `praetorctl admit` puts on a step therefore does not reach the containers of a
+gate in that step. The gate reads the limits of its own cgroup and passes them on
+([`internal/gating/devcontainer_limits.go`](https://github.com/cordanaLLM/praetor/blob/main/internal/gating/devcontainer_limits.go)):
+
+| Limit of the run | What the container gets |
+| :--- | :--- |
+| `memory.max`, or `memory.high` in a cgroup that sets that one alone | `--memory` |
+| `memory.swap.max` | `--memory-swap`, as the sum of both; `-1` without a swap limit |
+| `cpu.max` | `--cpus` and `GOMAXPROCS`, in whole cores, at least one and at most the CPUs the gate may use |
+
+Each limit is the least of the run's own cgroup and the ones above it, in cgroup v2. The container has
+its limits beside those of the gate process; the two are not counted together.
+
+- **A run that is not admitted** gives its containers no limits. The report says
+  `without limits: the run was not started by praetorctl admit`.
+- **An admitted run whose limits cannot be read, or that has no memory limit**, builds no image and
+  starts no container. The run is rejected with a failed `Devcontainer Image` stage that names the
+  reason. `admit` starts a step without limits where systemd offers no user scope.
+- **A runtime that gives a container more than the run has** is refused too. Behind the `go` probe the
+  gate reads the three files inside a container once, because rootless docker without cgroup
+  delegation drops a limit with a mere warning. A limit that the run does not have is not judged. A
+  container that shows no `memory.max` is refused as well: it runs on cgroup v1 or with
+  `--cgroupns host`.
+
+**CPU limits.** `praetorctl admit` sets memory limits and no CPU quota, so by default the container sees
+every core. A quota needs a scope inside the admitted step, and that scope a memory limit of its own,
+because it lies beside the one of `admit` and not in it. Give it all three memory limits of `admit`:
+
+```bash
+praetorctl admit --local -- systemd-run --user --scope -p MemoryHigh=16G -p MemoryMax=24G \
+  -p MemorySwapMax=4G -p CPUQuota=400% git push
+```
+
+**Not limited:** the build of the image. It runs in the service of the runtime, and BuildKit, which
+docker builds with, takes no memory limit per build. It is cached, so most pushes build nothing.
 
 **What the receipt records.** The signed gate output gains one header line after `dry_run`, its
 fields separated by tabs (shown as spaces below), inside `praetor-gate-output/v2`, so `gate verify`

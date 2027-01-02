@@ -83,6 +83,7 @@ type fakeRuntime struct {
 	failEnv   error            // what go env fails with inside the container
 	failWhich map[string]error // what the PATH probe for a command fails with inside the container
 	failRun   map[string]error
+	limits    string // what memory.max, memory.swap.max and cpu.max say inside a container
 	// startDelay is how long a container takes to start, or until the run's context ends.
 	startDelay time.Duration
 	// runDeadlines are the context deadlines the container runs were started under, zero when none.
@@ -168,6 +169,8 @@ func (f *fakeRuntime) inContainer(args []string) (string, error) {
 	call := containerCall{workdir: args[at+1], name: args[at+3], args: args[at+4:], runArgs: args[:at]}
 	f.calls = append(f.calls, call)
 	switch {
+	case call.name == "sh" && call.args[len(call.args)-1] == limitsCheck:
+		return f.limits, nil
 	case call.name == "sh":
 		if err := f.failWhich[call.args[len(call.args)-1]]; err != nil {
 			return "", err
@@ -593,7 +596,7 @@ func TestImageTagAndHomeOutliveTheCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dc, err := newDevcontainerExec(t.Context(), resolved, devcontainer.Image{})
+		dc, err := newDevcontainerExec(t.Context(), resolved, devcontainer.Image{}, devcontainer.Limits{})
 		if err != nil {
 			t.Fatalf("enter %s: %v", repo, err)
 		}
@@ -862,7 +865,7 @@ func TestContainerEnvForwardsModuleAndProxySettings(t *testing.T) {
 		value, ok := host[name]
 		return value, ok
 	}
-	env := containerEnv("/cache/praetor/devcontainer-home", lookup)
+	env := containerEnv("/cache/praetor/devcontainer-home", 0, lookup)
 	for _, want := range []string{
 		"HOME=/cache/praetor/devcontainer-home", "GOFLAGS=-tags=integration -modcacherw", "GOPROXY=https://proxy.corp.example",
 		"GOPRIVATE=git.corp.example/*", "GONOSUMDB=git.corp.example", "GOTOOLCHAIN=local", "HTTPS_PROXY=http://proxy:3128",
@@ -878,7 +881,7 @@ func TestContainerEnvForwardsModuleAndProxySettings(t *testing.T) {
 			t.Errorf("%q must not cross into the container", entry)
 		}
 	}
-	if bare := containerEnv("/h", func(string) (string, bool) { return "", false }); !slices.Contains(bare, "GOFLAGS=-modcacherw") ||
+	if bare := containerEnv("/h", 0, func(string) (string, bool) { return "", false }); !slices.Contains(bare, "GOFLAGS=-modcacherw") ||
 		len(bare) != 4 {
 		t.Errorf("a host setting nothing gets the gate's four variables alone, got %q", bare)
 	}
@@ -902,9 +905,9 @@ func TestContainerEnvForwardsModuleAndProxySettings(t *testing.T) {
 
 // TestContainerCPUBudget preserves only explicit limits accepted by the Go runtime.
 func TestContainerCPUBudget(t *testing.T) {
-	bare := containerEnv("/h", func(string) (string, bool) { return "", false })
+	bare := containerEnv("/h", 0, func(string) (string, bool) { return "", false })
 	for _, value := range []string{"1", "2", "2147483647", "", "0", "-1", "1.5", "2147483648"} {
-		env := containerEnv("/h", func(name string) (string, bool) {
+		env := containerEnv("/h", 0, func(name string) (string, bool) {
 			if name == "GOMAXPROCS" {
 				return value, true
 			}

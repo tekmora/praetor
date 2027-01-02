@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cordanaLLM/praetor/internal/admission"
 	"github.com/cordanaLLM/praetor/internal/baseline"
 	"github.com/cordanaLLM/praetor/internal/flavor"
 	"github.com/cordanaLLM/praetor/internal/govuln"
@@ -109,14 +110,16 @@ func newTestConfig(t *testing.T, repoDir string, dryRun bool) (*stageConfig, *[]
 	return &stageConfig{
 		// Most stage fixtures model a platform without namespaces; Linux isolation
 		// cases opt in explicitly and inspect -exec through the injected runner.
-		goos:        "darwin",
-		repoDir:     repoDir,
-		dryRun:      dryRun,
-		run:         fakeRunner(recorded, "", nil),
-		lookPath:    func(name string) (string, error) { return "/usr/bin/" + name, nil },
-		rep:         rep,
-		boundStage:  withStageBound,
-		inspectTree: cleanTree(rep),
+		goos:       "darwin",
+		repoDir:    repoDir,
+		dryRun:     dryRun,
+		run:        fakeRunner(recorded, "", nil),
+		lookPath:   func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		rep:        rep,
+		boundStage: withStageBound,
+		// A test run that praetorctl admit started is no admitted gate run.
+		admittedLimits: func(context.Context) (*admission.ScopeLimits, error) { return nil, nil },
+		inspectTree:    cleanTree(rep),
 		// Stage fixtures do not all need a Git checkout. Tests that exercise discovery
 		// explicitly replace this seam with apiassets.TrackedModuleFiles.
 		moduleDiscovery: func(context.Context, string) ([]string, error) {

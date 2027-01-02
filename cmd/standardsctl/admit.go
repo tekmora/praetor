@@ -32,7 +32,7 @@ const admitExecutorEnv = "PRAETOR_ADMIT_EXECUTOR"
 const admitExecutorsEnv = "PRAETOR_ADMIT_EXECUTORS"
 const admitBuilderLimitEnv = "PRAETOR_ADMIT_MAX_LOCAL_BUILDERS"
 const admitLightLimitEnv = "PRAETOR_ADMIT_MAX_LIGHT_COMMITS"
-const admitLocalLeaseEnv = "PRAETOR_ADMIT_LOCAL_LEASE_PID"
+const admitLocalLeaseEnv = admission.LocalLeaseEnv
 
 // maxAdmitGiB bounds the memory thresholds a call may ask for, far above any workstation.
 const maxAdmitGiB = 1 << 20
