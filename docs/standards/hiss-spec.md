@@ -166,7 +166,9 @@ Every dependency manifest must be cryptographically pinned:
   `.standards-baseline.json` (`rule_id: "HISS-11"`, via `praetorctl baseline --record-image-refs --reason "<why>"` or recorded
   once at adoption) or excused by a live `HISS-11` entry in `.standards.yaml`. References whose
   registry host is `invalid` or ends in `.invalid` (RFC 2606) are ignored, and so are source literals
-  of the form `localhost/<repo>:<tag>`, the name of an image built on the machine; unresolvable references
+  of the form `localhost/<repo>:<tag>`, the name of an image built on the machine, and the picture of
+  a link preview: `image: PICTURE` on a line of its own at `extra.link_preview` of a `mkdocs.yml` or `mkdocs.yaml`, where PICTURE is an
+  address or a path without a space or a colon and ends in `.avif`, `.gif`, `.jpg`, `.jpeg`, `.png`, `.svg` or `.webp`; unresolvable references
   (template expressions, build arguments, shell variables, `@NAME@` substitution tokens, or an
   unparseable workflow) and links that leave the repository, which are never followed, are reported
   via `[INFO]` with their count and sample locations and are not judged as blocking violations.

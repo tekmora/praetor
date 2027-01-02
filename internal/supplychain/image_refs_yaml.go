@@ -8,10 +8,12 @@ import (
 	"cmp"
 	"errors"
 	"io"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cordanaLLM/praetor/internal/ghworkflow"
 	"github.com/cordanaLLM/praetor/internal/util"
@@ -40,9 +42,14 @@ func collectYAMLFindings(file, content string) []ImageRefFinding {
 		return collectWorkflowFindings(file, content)
 	}
 	lines := strings.Split(content, "\n")
+	picture := linkPreviewPictureLine(file, content, lines)
 	coveredLines := make(map[int]bool, len(lines))
 	var findings []ImageRefFinding
 	for i := 0; i < len(lines) && i < maxFileLines; i++ {
+		if i+1 == picture {
+			coveredLines[picture] = true // no other value stands on it
+			continue
+		}
 		if ref := extractYAMLImageRef(lines[i]); ref != "" {
 			coveredLines[i+1] = true
 			findings = appendImageRefFinding(findings, file, i+1, ref)
@@ -65,6 +72,59 @@ func collectYAMLFindings(file, content string) []ImageRefFinding {
 		return cmp.Compare(a.Line, b.Line)
 	})
 	return findings
+}
+
+// linkPreviewPlace is where a MkDocs configuration names the picture that other sites show beside a link to the page. An image key at any other
+// place of the file names a container as before.
+var linkPreviewPlace = []string{"extra", "link_preview", "image"}
+
+// pictureName matches the path or the address of a picture file. A colon stands in an address alone: behind it a reference to a container has a tag.
+var pictureName = regexp.MustCompile(`(?i)^(?:https?://[^\s]+|[^:\s]+)\.(?:avif|gif|jpe?g|png|svg|webp)$`)
+
+// imageLine matches a line that holds an image key with one word as its value, and nothing else but a comment.
+var imageLine = regexp.MustCompile(`^[ \t]*image[ \t]*:[ \t]+(\S+)(?:[ \t]+#.*)?[ \t\r]*$`)
+
+// otherLineBreaks are the signs that end a line for YAML and not for a split at each newline. Where one stands the two count lines differently.
+const otherLineBreaks = "\r\u0085\u2028\u2029"
+
+// linkPreviewPictureLine is the number of the line that holds the picture at linkPreviewPlace and no other value, 0 for none. Only such a line is
+// left out, whole: with another value on it, as in braces, it is read like every other line, and the picture is reported. The word has to stand where
+// the parser found the picture, since a line can begin inside a quoted text that looks like one.
+func linkPreviewPictureLine(file, content string, lines []string) int {
+	node := linkPreviewPicture(file, content)
+	if node == nil || node.Line > len(lines) || strings.ContainsAny(strings.ReplaceAll(content, "\r\n", "\n"), otherLineBreaks) {
+		return 0
+	}
+	line := lines[node.Line-1]
+	match := imageLine.FindStringSubmatchIndex(line)
+	if match == nil || utf8.RuneCountInString(line[:match[2]])+1 != node.Column {
+		return 0
+	}
+	if !slices.Contains([]string{node.Value, `"` + node.Value + `"`, "'" + node.Value + "'"}, line[match[2]:match[3]]) {
+		return 0
+	}
+	return node.Line
+}
+
+// linkPreviewPicture returns the node of the picture at linkPreviewPlace of a MkDocs configuration, nil for none.
+func linkPreviewPicture(file, content string) *yaml.Node {
+	if base := path.Base(file); base != "mkdocs.yml" && base != "mkdocs.yaml" {
+		return nil
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &root); err != nil || len(root.Content) != 1 {
+		return nil // without its places the file is read as any other
+	}
+	node := root.Content[0]
+	for _, key := range linkPreviewPlace {
+		if node = util.YAMLMappingValue(node, key); node == nil {
+			return nil
+		}
+	}
+	if node.Kind != yaml.ScalarNode || !pictureName.MatchString(node.Value) {
+		return nil
+	}
+	return node
 }
 
 // collectWorkflowFindings parses a GitHub Actions workflow document and returns findings for container, service, and action image references.
