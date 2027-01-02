@@ -33,5 +33,5 @@ linters:
 # resolve, so every file selecting it carries the same options.
 devcontainer_features:
   - "ghcr.io/devcontainers/features/node:2":
-      version: "24"
+      version: "26"
   - "ghcr.io/devcontainers/features/common-utils:2"
