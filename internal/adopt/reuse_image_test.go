@@ -21,13 +21,17 @@ import (
 )
 
 // reuseDockerStub logs every docker call and answers it from the environment: the first
-// PULL_FAILS pulls fail, the git question exits GIT_STATUS and the lint LINT_STATUS.
+// PULL_FAILS pulls fail, the git question is answered with GIT_ANSWER and GIT_STATUS, or by the git of
+// this host in the working directory when REAL_GIT is set, and the lint exits LINT_STATUS.
 const reuseDockerStub = `echo "$*" >> "$DOCKER_LOG"
 case "$1" in
 pull) [ "$(grep -c '^pull ' "$DOCKER_LOG")" -gt "${PULL_FAILS:-0}" ] ;;
 run)
   case "$*" in
-  *"--entrypoint git"*) exit "${GIT_STATUS:-0}" ;;
+  *"--entrypoint git"*)
+    [ -z "${REAL_GIT:-}" ] || exec git rev-parse --is-inside-work-tree
+    echo "${GIT_ANSWER-true}"
+    exit "${GIT_STATUS:-0}" ;;
   *) exit "${LINT_STATUS:-0}" ;;
   esac ;;
 esac
@@ -113,6 +117,30 @@ func TestReuseGateScript_FailsOnTheLintAndOnARefusedCheckout(t *testing.T) {
 	status, _, calls := runGateScript(t, dir, reuseGateScript, stubImage, "GIT_STATUS=128")
 	if status != 128 || len(calls) != 2 {
 		t.Errorf("a checkout git refuses: status %d, calls %q", status, calls)
+	}
+}
+
+// Planted: the step read the exit status alone, and git ends with 0 and answers false in a bare repository, so the lint ran over its files.
+// Negative: that answer, an empty one and two lines stop the step before the lint and name the answer. Positive: a work tree of the same git is
+// linted.
+func TestReuseGateScript_NeedsAWorkTree(t *testing.T) {
+	bare, tree := t.TempDir(), t.TempDir()
+	fixtureGit(t, bare, "init", "-q", "--bare")
+	fixtureGit(t, tree, "init", "-q")
+	for name, tc := range map[string]struct {
+		dir, env, said string
+		status, calls  int
+	}{
+		"a work tree":       {tree, "REAL_GIT=1", "", 0, 3},
+		"a bare repository": {bare, "REAL_GIT=1", "git answered 'false' for the checkout", 1, 2},
+		"no repository":     {t.TempDir(), "REAL_GIT=1", "", 128, 2},
+		"no answer":         {tree, "GIT_ANSWER=", "git answered '' for the checkout", 1, 2},
+		"more than true":    {tree, "GIT_ANSWER=true false", "git answered 'true false' for the checkout", 1, 2},
+	} {
+		status, output, calls := runGateScript(t, tc.dir, reuseGateScript, stubImage, tc.env)
+		if status != tc.status || len(calls) != tc.calls || !strings.Contains(output, tc.said) {
+			t.Errorf("%s: status %d, calls %q\n%s", name, status, calls, output)
+		}
 	}
 }
 

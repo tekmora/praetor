@@ -1,0 +1,3 @@
+type: fixed
+title: Stop the hosted REUSE gate before the lint when git answers that the checkout is no work tree, which it read as a pass before; adoption refreshes an unedited workflow
+issue: '#1128'
