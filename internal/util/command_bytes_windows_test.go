@@ -23,8 +23,7 @@ const (
 )
 
 // TestCommandDescendantHelper is the command the tests below run. As "wait" or "return" it starts
-// itself again as "sleep", records that process and then waits for it or returns at once. As
-// "ending" it ends after a second.
+// itself again as "sleep", records that process and then waits for it or returns at once.
 func TestCommandDescendantHelper(t *testing.T) {
 	role := os.Getenv(descendantEnv)
 	if role == "" {
@@ -32,10 +31,6 @@ func TestCommandDescendantHelper(t *testing.T) {
 	}
 	if role == "sleep" {
 		time.Sleep(descendantPolls * descendantPoll)
-		os.Exit(0)
-	}
-	if role == "ending" {
-		time.Sleep(time.Second)
 		os.Exit(0)
 	}
 	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommandDescendantHelper$")
@@ -166,7 +161,7 @@ func TestAssignToJob_Boundary_EndedProcess(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Error(err)
 	}
-	if err := assignToJob(0, os.Getpid()); err == nil {
+	if err := assignToJobWithin(0, os.Getpid(), 50); err == nil {
 		t.Error("an invalid job accepted a live process")
 	}
 	if err := terminateJob(job); err != nil {
@@ -177,17 +172,32 @@ func TestAssignToJob_Boundary_EndedProcess(t *testing.T) {
 	}
 }
 
-// A refused process that is still there and ends a moment later, as one on its way out does, needs no job either.
+// Windows refuses a process that was told to end and has not ended yet, with "Access is denied", and such a process needs no job. A short
+// command is often there when its turn comes. Assigning right after the end was asked for meets that moment in every round.
 func TestAssignToJob_Boundary_EndingProcess(t *testing.T) {
-	ending := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommandDescendantHelper$")
-	ending.Env = append(os.Environ(), descendantEnv+"=ending", "GOCOVERDIR="+t.TempDir())
-	if err := ending.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if err := assignToJob(0, ending.Process.Pid); err != nil {
-		t.Errorf("ending process: %v", err)
-	}
-	if err := ending.Wait(); err != nil {
-		t.Error(err)
+	const rounds = 50
+	coverage := t.TempDir()
+	for round := range rounds {
+		job, err := createJob()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ending := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCommandDescendantHelper$")
+		ending.Env = append(os.Environ(), descendantEnv+"=sleep", "GOCOVERDIR="+coverage)
+		if err := ending.Start(); err != nil {
+			t.Fatal(errors.Join(err, syscall.CloseHandle(job)))
+		}
+		if err := ending.Process.Kill(); err != nil {
+			t.Error(err)
+		}
+		if err := assignToJob(job, ending.Process.Pid); err != nil {
+			t.Errorf("round %d, ending process: %v", round, err)
+		}
+		if err := ending.Wait(); err == nil {
+			t.Errorf("round %d: the helper ended by itself, so nothing was on its way out", round)
+		}
+		if err := syscall.CloseHandle(job); err != nil {
+			t.Error(err)
+		}
 	}
 }

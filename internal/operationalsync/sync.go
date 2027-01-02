@@ -272,7 +272,7 @@ func (op *operation) checkCheckoutRoots(ctx context.Context) error {
 		// deciding by inode identity. String equality answered it wrong on both non-Linux legs
 		// and could only ever be patched per symptom. git reports the top level with forward
 		// slashes on every platform, resolved through its own real_path(), so on Windows it
-		// prints "C:/Users/..." where the caller holds "C:\Users\..." and the drive letter's
+		// prints "C:/Users/<name>" where the caller holds "C:\Users\<name>" and the drive letter's
 		// case is not fixed either; on macOS the caller's TMPDIR reaches /var while git answers
 		// /private/var. Compared as strings the two never matched and every checkout root was
 		// refused as a subdirectory. FromSlash normalises git's separator before the stat and

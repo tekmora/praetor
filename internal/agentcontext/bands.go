@@ -225,7 +225,7 @@ func trimVolatileMatch(m string) string {
 // pass count, a directory named in a sentence, a static 40-hex pin) is not volatile.
 //   - timestamp: a date-time with seconds (optional zone, 'T' or space separator).
 //   - digest: sha256: followed by 12 or more hex digits (abbreviated or full digest).
-//   - absolute path: a depth-1 root (/home/name, /Users/name, /Volumes/disk, /root/file,
+//   - absolute path: a depth-1 root (/home/<name>, /Users/<name>, /Volumes/disk, /root/file,
 //     /tmp/file), a system root with two components (/etc/ssl/certs; /var/tmp alone is prose),
 //     a drive path (C:\x, C:/x) or a UNC path (\\host\share).
 //   - run counter: run_id with a value, run #N, build number or build #N.

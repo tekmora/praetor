@@ -166,6 +166,19 @@ passes a normal import path intact. A value starting with a dash becomes one emp
 so Go cannot read it as a test flag. The timeout audit checks these argument roles in
 `TestAuditTestTimeouts_ArgumentRoles` in `internal/forge/test_timeout_audit_test.go`.
 
+Each of these steps writes the `go test -json` output of its leg to one file. The next step,
+"Upload Per-Test Timing", hands it to the local action `.github/actions/per-test-timing`:
+
+- A missing file fails the leg, since the tests then left no record. An empty file passes: the
+  package selection can leave a shard without a package.
+- A failed upload does not fail the leg. The action names it in a warning, and the result of the
+  tests stands.
+- The artifact is kept for 14 days. Its name is `go-test-json-` and the leg: `Linux`, `macOS`,
+  `Windows-shard1` or `Windows-shard2`.
+
+`TestPortabilityTiming_UploadIsForgivenAndTheFileIsNot` and `TestPortabilityTiming_CheckReadsTheFile`
+in `internal/forge` check the action and both jobs.
+
 On a draft pull request no leg runs: the workflow follows the hosted gate shape
 ([workflows Praetor writes and runs](../guides/workflow-triggers.md#workflows-praetor-writes-and-runs)).
 Each leg, and the skip job below, begins with the draft step, which fails the draft with the

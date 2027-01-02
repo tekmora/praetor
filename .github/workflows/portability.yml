@@ -551,12 +551,9 @@ jobs:
 
       - name: Upload Per-Test Timing
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.go == 'true' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/per-test-timing
         with:
           name: go-test-json-${{ matrix.name }}
-          path: ${{ runner.temp }}/go-test-${{ runner.os }}.json
-          if-no-files-found: error
-          retention-days: 14
 
       # tools/schemacheck is a nested module, outside ./... above. It validates every rendered
       # client config against the vendored upstream schemas and builds and drives standards-mcp,
@@ -1011,12 +1008,9 @@ jobs:
 
       - name: Upload Per-Test Timing
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.go == 'true' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/per-test-timing
         with:
           name: go-test-json-Windows-shard${{ matrix.shard }}
-          path: ${{ runner.temp }}/go-test-${{ runner.os }}.json
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Test The Client Schema Oracle Module
         if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.review-check.outcome == 'success' && steps.scope.outputs.schemacheck == 'true' && matrix.shard == 2 }}
