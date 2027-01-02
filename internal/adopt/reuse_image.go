@@ -18,7 +18,8 @@ import (
 // no network, no capability, no variable of the job, no Docker socket and the checkout read-only,
 // so a pull request from a fork gets files read and nothing else. It runs as the owner of the
 // checkout: git refuses a checkout of another user, and reuse then reads every file, the ones git
-// ignores too, without saying so, which is why git is asked first.
+// ignores too, without saying so, which is why git is asked first. Its answer has to be true: in a
+// bare repository git ends with 0 and answers false.
 const reuseGateScript = `for attempt in 1 2 3; do
   docker pull --quiet "$REUSE_IMAGE" && break
   if [ "$attempt" -eq 3 ]; then
@@ -31,10 +32,15 @@ done
 sandbox=(--rm --pull never --network none --cap-drop all
   --security-opt no-new-privileges --user "$(id -u):$(id -g)"
   --volume "$GITHUB_WORKSPACE:/data:ro")
-# Where git refuses the checkout, reuse reads ignored files too and
-# says nothing, so git is asked first.
-docker run "${sandbox[@]}" --entrypoint git "$REUSE_IMAGE" \
-  rev-parse --is-inside-work-tree
+# Where git sees no work tree, reuse reads ignored files too and says
+# nothing, so git is asked first. A bare repository answers false.
+inside=$(docker run "${sandbox[@]}" --entrypoint git "$REUSE_IMAGE" \
+  rev-parse --is-inside-work-tree)
+if [ "$inside" != true ]; then
+  echo "::error title=No work tree to check::git answered '$inside'" \
+    "for the checkout, so the licence check did not run."
+  exit 1
+fi
 docker run "${sandbox[@]}" "$REUSE_IMAGE" lint
 `
 

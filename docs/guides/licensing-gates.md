@@ -110,7 +110,7 @@ The script of the step (`internal/adopt/reuse_image.go`) pulls the image and the
 | Registry does not answer | three pulls, then the job fails with an error saying the check did not run; no run skips it (`TestReuseGateScript_PullFailureIsRed`) |
 | Network, token, Docker socket | the container gets none (`--network none`, no capability, no variable of the job), so a pull request from a fork gets its files read and nothing else |
 | Files | the checkout is mounted read-only, and the tool runs as its owner |
-| Files Git ignores | Git's ignore rules apply. Where Git refuses the checkout the tool would read every file without saying so, so the job asks Git first and fails |
+| Files Git ignores | Git's ignore rules apply. Where Git refuses the checkout the tool would read every file without saying so, so the job asks Git first and fails, also where Git answers that there is no work tree, as in a bare repository (`TestReuseGateScript_NeedsAWorkTree`) |
 | Submodules | the checkout does not fetch them, and `reuse lint` leaves them out unless asked |
 | Git LFS | the checkout does not fetch LFS objects, so the tool reads the pointer file: license an LFS file in `REUSE.toml` or a `.license` sidecar, not in a header |
 | File modes, symbolic links | every file of the checkout is readable to its owner; `reuse lint` does not follow symbolic links |

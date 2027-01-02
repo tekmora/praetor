@@ -63,8 +63,13 @@ jobs:
           sandbox=(--rm --pull never --network none --cap-drop all
             --security-opt no-new-privileges --user "$(id -u):$(id -g)"
             --volume "$GITHUB_WORKSPACE:/data:ro")
-          # Where git refuses the checkout, reuse reads ignored files too and
-          # says nothing, so git is asked first.
-          docker run "${sandbox[@]}" --entrypoint git "$REUSE_IMAGE" \
-            rev-parse --is-inside-work-tree
+          # Where git sees no work tree, reuse reads ignored files too and says
+          # nothing, so git is asked first. A bare repository answers false.
+          inside=$(docker run "${sandbox[@]}" --entrypoint git "$REUSE_IMAGE" \
+            rev-parse --is-inside-work-tree)
+          if [ "$inside" != true ]; then
+            echo "::error title=No work tree to check::git answered '$inside'" \
+              "for the checkout, so the licence check did not run."
+            exit 1
+          fi
           docker run "${sandbox[@]}" "$REUSE_IMAGE" lint

@@ -65,7 +65,8 @@ var priorReuseWorkflowDigests = map[string]string{
 	"b5460afc9787f9149405b991d77d11664518d38baae5657e4cdb3b643630285e": "reuse-action v6 and checkout pinned by Renovate from tag pins, hosted gate shape with the draft step on bash, default branch main, 10-minute timeout",
 	"b094b6973f76e0b817ce24b2b9dd8e92f5e2fa03617309287a6ae840853b3f7b": "reuse-action v6 and checkout pinned by commit digest, hosted gate shape with merge_group before its concurrency group",
 	"ac2c554d38e0ba1a9eb01b983026779f191ccc69483b76d8f5d8529d660f2a9a": "reuse 6.x hash-pinned requirements.txt in venv, checkout v7, review runs share the pull request's concurrency group, default branch main",
-	"a59e66da62465d89af9374ccd13414ca9723b216753efcd1c758a72a97cc2f9a": "reuse 6.3.0 image pinned by digest, no network, checkout v7, review runs share the pull request's concurrency group, default branch main",
+	"a59e66da62465d89af9374ccd13414ca9723b216753efcd1c758a72a97cc2f9a": "reuse 6.3.0 image pinned by digest, the exit status of git read alone, default branch main",
+	"d1fa77c48835f514a1cbf1dd4f5cc1f5cf847a45be2860c80016e40c6cf707b1": "reuse 6.3.0 image pinned by digest, no network, checkout v7, review runs share the pull request's concurrency group, default branch main",
 }
 
 // scanCheckoutPinnedRef extracts the pinned actions/checkout reference from workflow.
