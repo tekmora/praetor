@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { join } from 'node:path';
@@ -475,24 +475,43 @@ test('extractPlayerArchive enforces the compressed archive byte boundary', () =>
   assert.throws(() => extractPlayerArchive(Buffer.concat([exactArchive, Buffer.alloc(1)])), /exceeds 4194304 bytes/);
 });
 
-test('extractPlayerArchive reclaims earlier directories with one cleanup listener across module reloads', async () => {
-  const validArchive = buildTarGz([
+test('extractPlayerArchive keeps the folder of every player until the process ends, with one cleanup listener across module reloads', async () => {
+  const archive = (player) => buildTarGz([
     { name: 'loader.js', body: '// loader\n' },
-    { name: 'player.js', body: '// player\n' },
+    { name: 'player.js', body: player },
     { name: 'THIRD-PARTY-LICENSES.txt', body: 'MIT\n' },
   ]);
-  const firstDir = extractPlayerArchive(validArchive);
-  const beforeListeners = process.listenerCount('exit');
-  let latestDir = firstDir;
-  for (let i = 0; i < 12; i++) {
-    latestDir = extractPlayerArchive(validArchive);
+  // Planted: the second site of a process took the folder away that the first one still served.
+  const [first, second] = [extractPlayerArchive(archive('// one\n')), extractPlayerArchive(archive('// two\n'))];
+  assert.notEqual(first, second);
+  assert.equal(readFileSync(join(first, 'player.js'), 'utf8'), '// one\n');
+  assert.equal(readFileSync(join(second, 'player.js'), 'utf8'), '// two\n');
+  const listeners = process.listenerCount('exit');
+  const { extractPlayerArchive: reloaded } = await import(`${pathToFileURL(join(ROOT, 'tools/figures/astro.mjs')).href}?v=listener-check`);
+  for (const extract of [extractPlayerArchive, reloaded]) {
+    for (let i = 0; i < 12; i++) assert.equal(extract(archive('// one\n')), first, 'the same archive is extracted once');
   }
-  const { extractPlayerArchive: reloadedExtract } = await import(`${pathToFileURL(join(ROOT, 'tools/figures/astro.mjs')).href}?v=listener-check`);
-  latestDir = reloadedExtract(validArchive);
-  assert.equal(statOrNull(firstDir), null, 'prior extraction directory is cleaned up when replaced');
-  assert.ok(statOrNull(latestDir)?.isDirectory(), 'latest extraction directory exists');
-  assert.ok(process.listenerCount('exit') - beforeListeners <= 1, 'at most one process exit listener is registered');
-  assert.ok(globalThis[Symbol.for('praetor.figures.extractedPlayerDirs')] instanceof Set);
+  assert.equal(process.listenerCount('exit'), listeners, 'a module loaded again adds no cleanup listener');
+  // Planted: a write that failed halfway left a part of player.js, and the next site of the process published it.
+  const damage = {
+    'a file is gone': (dir) => rmSync(join(dir, 'player.js')),
+    'a file is cut off': (dir) => writeFileSync(join(dir, 'player.js'), '// o'),
+    'a file holds something else': (dir) => writeFileSync(join(dir, 'player.js'), '// two\n'),
+    'the licence is gone': (dir) => rmSync(join(dir, 'THIRD-PARTY-LICENSES.txt')),
+    'the folder is gone': (dir) => rmSync(dir, { recursive: true }),
+  };
+  let served = first;
+  for (const [what, spoil] of Object.entries(damage)) {
+    spoil(served);
+    const again = extractPlayerArchive(archive('// one\n'));
+    assert.deepEqual(['player.js', 'THIRD-PARTY-LICENSES.txt'].map((name) => readFileSync(join(again, name), 'utf8')), ['// one\n', 'MIT\n'], what);
+    assert.equal(statOrNull(served), null, `${what}: the spoiled folder goes`);
+    served = again;
+  }
+  const gone = spawnSync(process.execPath, ['--input-type=module', '-e', `import { extractPlayerArchive } from ${JSON.stringify(pathToFileURL(join(ROOT, 'tools/figures/astro.mjs')).href)};
+    console.log(extractPlayerArchive(Buffer.from(${JSON.stringify(archive('// one\n').toString('base64'))}, 'base64')));`], { encoding: 'utf8' });
+  assert.equal(gone.status, 0, gone.stderr);
+  assert.equal(statOrNull(gone.stdout.trim()), null, 'the folder goes when the process ends');
 });
 
 test('downloadPlayerArchive aborts oversized streaming responses before buffering the rest of the stream', () => withTempDir(async (dir) => {
@@ -735,25 +754,21 @@ test('an adopted integration with a released player.lock.json injects the loader
   assert.equal(info.length, 1);
   assert.match(info[0], /unreleased/);
   // Negative: an untrusted repository host or SHA-256 mismatch is refused.
+  const refusesPlayer = (reason) => assert.rejects(
+    async () => adoptedFigures({ root: dir, download: async () => archive }).hooks['astro:config:setup']({
+      config: {}, updateConfig: () => {}, injectScript: () => {},
+    }),
+    reason,
+  );
   write(lockPath, JSON.stringify({
     asset: 'figures-player.tar.gz',
     sha256: sha256(archive),
     release: 'v1.4.0',
     repository: 'https://evil.example/adopter/praetor-fork',
   }));
-  await assert.rejects(
-    async () => adoptedFigures({ root: dir, download: async () => archive }).hooks['astro:config:setup']({
-      config: {}, updateConfig: () => {}, injectScript: () => {},
-    }),
-    /https:\/\/github\.com only/,
-  );
+  await refusesPlayer(/https:\/\/github\.com only/);
   write(lockPath, JSON.stringify({ asset: 'figures-player.tar.gz', sha256: '0'.repeat(64), release: 'v1.4.0' }));
-  await assert.rejects(
-    async () => adoptedFigures({ root: dir, download: async () => archive }).hooks['astro:config:setup']({
-      config: {}, updateConfig: () => {}, injectScript: () => {},
-    }),
-    /SHA-256 mismatch/,
-  );
+  await refusesPlayer(/SHA-256 mismatch/);
 }));
 
 // resolveLockedPlayer is async, so the hook hands Astro a promise for every lock, and only a resolved player

@@ -39,7 +39,7 @@
 //
 // Option `root`: the repository root that holds docs/assets/figures/, as a path or a file: URL. By
 // default it is the directory two levels above this file, where build.mjs writes the figures.
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,7 +59,7 @@ const TRUSTED_RELEASE_ORIGIN = 'https://github.com';
 /** Same release-host policy as mkdocs_hook.py's TRUSTED_REDIRECT_HOSTS (ADR-0021). */
 const TRUSTED_RELEASE_HOSTS = Object.freeze(['github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com']);
 const MAX_RELEASE_REDIRECTS = 3;
-const EXTRACTED_DIRS_SYMBOL = Symbol.for('praetor.figures.extractedPlayerDirs');
+const EXTRACTED_PLAYERS_SYMBOL = Symbol.for('praetor.figures.extractedPlayers');
 const REPOSITORY_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RELEASE_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 const EXPECTED_PLAYER_FILES = Object.freeze(['THIRD-PARTY-LICENSES.txt', 'loader.js', 'player.js']);
@@ -423,33 +423,34 @@ function readTarMembers(tar) {
   return extracted;
 }
 
-/** Returns the set of temporary player extraction directories with cleanup hook. */
-function extractedPlayerDirs() {
-  let dirs = globalThis[EXTRACTED_DIRS_SYMBOL];
-  if (!(dirs instanceof Set)) {
-    dirs = new Set();
-    globalThis[EXTRACTED_DIRS_SYMBOL] = dirs;
+/**
+ * The folders the players of this process lie in, by the digest of their archive. They go when the process exits, and not before: two sites
+ * built in one process each serve theirs, and a module that was loaded again finds them too. A signal that ends the process leaves them.
+ */
+function extractedPlayers() {
+  let players = globalThis[EXTRACTED_PLAYERS_SYMBOL];
+  if (!(players instanceof Map)) {
+    players = new Map();
+    globalThis[EXTRACTED_PLAYERS_SYMBOL] = players;
     process.once('exit', () => {
-      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-      dirs.clear();
+      for (const dir of players.values()) rmSync(dir, { recursive: true, force: true });
+      players.clear();
     });
   }
-  return dirs;
+  return players;
 }
 
-/** Cleans up prior extraction directories and registers the new path. */
-function recordExtractedPlayerDir(outDir) {
-  const dirs = extractedPlayerDirs();
-  for (const prior of dirs) {
-    rmSync(prior, { recursive: true, force: true });
-    dirs.delete(prior);
-  }
-  dirs.add(outDir);
-}
+/** Reports whether dir holds each file of an extracted player, byte for byte: a write that failed halfway leaves a part of one. */
+const holdsPlayer = (dir, extracted) => [...extracted].every(([name, data]) => {
+  const file = join(dir, name);
+  return statOrNull(file)?.size === data.length && readFileSync(file).equals(data);
+});
 
-/** Decompresses and extracts the player tarball into a temporary directory. */
+/** Decompresses and extracts the player tarball into a temporary directory, which the next call for the same archive returns while it is whole. */
 export function extractPlayerArchive(raw) {
   if (raw.byteLength > MAX_ARCHIVE_BYTES) throw new CheckError(`archive exceeds ${MAX_ARCHIVE_BYTES} bytes`);
+  const players = extractedPlayers();
+  const digest = sha256(raw);
   let tar;
   try {
     tar = gunzipSync(raw, { maxOutputLength: MAX_ARCHIVE_BYTES * MAX_PLAYER_FILES });
@@ -461,8 +462,11 @@ export function extractPlayerArchive(raw) {
   if (names.length !== EXPECTED_PLAYER_FILES.length || names.some((name, index) => name !== EXPECTED_PLAYER_FILES[index])) {
     throw new CheckError(`archive members ${JSON.stringify(names)} do not match ${JSON.stringify(EXPECTED_PLAYER_FILES)}`);
   }
+  const served = players.get(digest);
+  if (served && holdsPlayer(served, extracted)) return served;
+  if (served) rmSync(served, { recursive: true, force: true });
   const outDir = mkdtempSync(join(tmpdir(), 'praetor-figures-player-'));
-  recordExtractedPlayerDir(outDir);
+  players.set(digest, outDir); // before the files, so that a folder a failed write leaves goes as well
   for (const [name, data] of extracted) writeFileSync(join(outDir, name), data);
   return outDir;
 }

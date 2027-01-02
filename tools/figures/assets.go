@@ -231,6 +231,10 @@ var priorDigests = map[string]string{
 	// mkdocs_hook.py while _build_assets used global assignment and redirect_request took six
 	// positional arguments (ruff PLW0603, PLR0917).
 	"9b0dd3b173f21786a2bb929ec3a62160392685d10f388d6164ca916484625547": Directory + "/mkdocs_hook.py",
+	// Before the player of each archive had a folder of its own and a nested site found its lock; fixtures: figures-*-one-player-folder*.
+	"304f9a36d23eb2b72675181b0a94ad3259eb4216476373e848d6e2c7e4b9108c": Directory + "/astro.mjs",
+	"59acd5716bc87bde4ecacab62fb35a6db31815799f40081530e6744bcd9e8997": Directory + "/checks.mjs",
+	"cba6375814232d5f829f08998db1c13363f3f1ea8acd2966d8c72616caba4ca2": Directory + "/third_party/interfig/VENDOR.md",
 }
 
 //go:embed core.mjs checks.mjs build.mjs types.ts third_party/interfig/vendor.json third_party/interfig/VENDOR.md third_party/interfig/upstream/LICENSE third_party/interfig/upstream/src/svg.ts third_party/interfig/upstream/src/geometry.ts third_party/interfig/upstream/src/model.ts figures.css mkdocs_hook.py astro.mjs serve.mjs eslint.figures.mjs README.md

@@ -985,11 +985,30 @@ function specErrors(page, output, built, figures) {
   return errors;
 }
 
+// Folders walked up from a site configuration to the figure tooling (HISS-02).
+const MAX_PARENTS = 64;
+
+/**
+ * The tools/figures folder a site configuration belongs to: the nearest one at or above it that holds a player or its lock, not past the
+ * root of the repository, and otherwise the folder of this file. A configuration can lie below the root, as in docs/mkdocs.yml, and the
+ * publishers find the player beside the tooling all the same.
+ */
+function figureTooling(config) {
+  let at = resolve(dirname(config));
+  for (let step = 0; step < MAX_PARENTS; step += 1) {
+    const tooling = join(at, 'tools/figures');
+    if (isDirectory(join(tooling, 'player')) || isFile(join(tooling, 'player.lock.json'))) return tooling;
+    if (statOrNull(join(at, '.git')) || dirname(at) === at) break;
+    at = dirname(at);
+  }
+  return join(ROOT, 'tools/figures');
+}
+
 // An unreleased player.lock.json without a local player directory renders static SVGs by design (ADR-0021).
 function svgOnlySite(config) {
-  const root = dirname(config);
-  if (isDirectory(join(root, 'tools/figures/player'))) return false;
-  const lock = join(root, 'tools/figures/player.lock.json');
+  const tooling = figureTooling(config);
+  if (isDirectory(join(tooling, 'player'))) return false;
+  const lock = join(tooling, 'player.lock.json');
   if (!isFile(lock)) return false;
   let data;
   try {
@@ -1000,10 +1019,15 @@ function svgOnlySite(config) {
   return isObject(data) && String(data.release ?? '').trim() === '';
 }
 
-/** Why the page cannot mount its figures: no loader script that resolves, or no player.js beside it. */
+/**
+ * Why the page cannot mount its figures: no loader script that resolves, or no player.js beside it. A site that shows static images alone
+ * needs no loader, but one that it names has to be there.
+ */
 function loaderErrors(page, output, built, scripts) {
-  const loader = scripts.find((src) => src.endsWith(LOADER) && resolves(output, built, src));
-  if (!loader && built.svgOnly) return [];
+  const named = scripts.filter((src) => src.endsWith(LOADER));
+  const loader = named.find((src) => resolves(output, built, src));
+  if (built.svgOnly && named.length === 0) return [];
+  if (!loader && built.svgOnly) return [`${page}: names ${named[0]}, which does not resolve to a file under ${built.dir}`];
   if (!loader) return [`${page}: holds figures but loads no ${LOADER} (${built.flavor.publisher} publishes it from tools/figures/player/)`];
   if (isFile(join(dirname(urlTarget(output, built, loader)), PLAYER))) return [];
   return [`${page}: loads ${loader}, but no ${PLAYER} sits beside it for the loader to import`];

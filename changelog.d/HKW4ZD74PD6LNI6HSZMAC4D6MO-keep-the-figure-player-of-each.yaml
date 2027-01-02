@@ -1,0 +1,3 @@
+type: fixed
+title: Keep the figure player of each site when one process builds several, find `player.lock.json` from a site configuration below the repository root, and name a figure loader that a static site loads and that is not there
+issue: '#2362'
