@@ -3,7 +3,7 @@
 	"version": "0.0.0",
 	"private": true,
 	"type": "module",
-	"packageManager": "pnpm@12.30.1",
+	"packageManager": "pnpm@12.31.0",
 	"engines": {
 		"node": ">=24"
 	},
@@ -24,8 +24,8 @@
 		"test:a11y:planted": "node scripts/expect-planted-failure.mjs"
 	},
 	"dependencies": {
-		"@sveltesentio/realtime": "0.8.0",
-		"@sveltesentio/ui": "0.9.0"
+		"@sveltesentio/realtime": "0.8.3",
+		"@sveltesentio/ui": "0.10.2"
 	},
 	"devDependencies": {
 		"@axe-core/playwright": "catalog:sveltesentio",
@@ -34,22 +34,22 @@
 		"@sveltejs/adapter-static": "catalog:sveltesentio",
 		"@sveltejs/kit": "catalog:sveltesentio",
 		"@sveltejs/vite-plugin-svelte": "catalog:sveltesentio",
-		"@tailwindcss/vite": "4.3.3",
+		"@tailwindcss/vite": "4.3.5",
 		"@testing-library/svelte": "catalog:sveltesentio",
 		"@types/node": "catalog:sveltesentio",
-		"ajv": "8.20.0",
+		"ajv": "8.21.0",
 		"axe-core": "catalog:sveltesentio",
 		"eslint": "catalog:sveltesentio",
 		"eslint-plugin-svelte": "catalog:sveltesentio",
-		"globals": "17.13.0",
+		"globals": "17.15.1",
 		"jsdom": "catalog:sveltesentio",
 		"prettier": "catalog:sveltesentio",
 		"prettier-plugin-svelte": "catalog:sveltesentio",
 		"svelte": "catalog:sveltesentio",
 		"svelte-check": "catalog:sveltesentio",
-		"tailwindcss": "4.3.3",
+		"tailwindcss": "4.3.5",
 		"typescript": "catalog:sveltesentio",
-		"typescript-eslint": "8.72.1",
+		"typescript-eslint": "8.79.0",
 		"vite": "catalog:sveltesentio",
 		"vitest": "catalog:sveltesentio"
 	}
