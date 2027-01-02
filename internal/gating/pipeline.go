@@ -264,7 +264,10 @@ type stageConfig struct {
 	// containerStart bounds the toolchain probe that starts an entered devcontainer. Production
 	// leaves it zero, so devcontainerStartBound derives it from the run's budget; tests shorten it
 	// to reach the bound without waiting for it.
-	containerStart  time.Duration
+	containerStart time.Duration
+	// admittedLimits reads the limits of an admitted run, nil for any other, which the run hands on to its containers
+	// (containerLimits). Production uses admission.AdmittedLimits.
+	admittedLimits  func(context.Context) (*admission.ScopeLimits, error)
 	gosecExceptions *gosecExceptionRun
 	// scanners holds the program of each Go scanner by its name (resolveGoScanners).
 	scanners          map[string]string
@@ -331,6 +334,7 @@ func newStageConfig(repoDir string, dryRun bool, rep *PipelineReport) *stageConf
 		goos:            runtime.GOOS,
 		goarch:          runtime.GOARCH,
 		fetch:           devcontainer.HTTPFetch,
+		admittedLimits:  admission.AdmittedLimits,
 		moduleDiscovery: apiassets.TrackedModuleFiles,
 		scopesAvailable: admission.ScopesAvailable,
 		hostReader:      admission.HostReader(repoDir),

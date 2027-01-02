@@ -293,6 +293,15 @@ func TestRunArgsMapTheHostUserPerRuntime(t *testing.T) {
 	if !slices.Equal(docker, want) {
 		t.Errorf("docker run = %q, want %q", docker, want)
 	}
+	swap, limited := uint64(0), opts
+	limited.Limits = Limits{Memory: 4096, Swap: &swap, Cores: 3}
+	if got := strings.Join(Image{Runtime: Runtime{Name: "docker"}, ID: id}.RunArgs(limited, "go"), " "); !strings.Contains(got, "--memory 4096 --memory-swap 4096 --cpus 3 ") {
+		t.Errorf("the limits, no swap among them, are missing: %s", got)
+	}
+	limited.Limits = Limits{Memory: 4096}
+	if got := strings.Join(Image{Runtime: Runtime{Name: "podman"}, ID: id}.RunArgs(limited, "go"), " "); !strings.Contains(got, "--memory 4096 --memory-swap -1 ") || strings.Contains(got, "--cpus") {
+		t.Errorf("a limit for memory alone: %s", got)
+	}
 	podman := Image{Runtime: Runtime{Name: "podman"}, ID: id}.RunArgs(opts, "go")
 	if !slices.Contains(podman, "--userns=keep-id") || slices.Contains(podman, "--user") || !slices.Contains(podman, "--init") {
 		t.Errorf("podman must map the user with keep-id and start its init, got %q", podman)

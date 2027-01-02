@@ -85,7 +85,7 @@ var containerSeq atomic.Uint64
 // runtime, the image ID, what built it and the stages that ran in it, or "host", with the reason.
 // The receipt certifies it as the execution header line (lockdown.ExecutionLine). Cleanup is
 // outside that line: it says what the run could not remove after its stages, such as its per-run
-// image tag, and is reported, not signed.
+// image tag, and is reported, not signed. So is Limits, the limits of the containers or why they have none.
 type Execution struct {
 	Environment string   `json:"environment"`
 	Runtime     string   `json:"runtime,omitempty"`
@@ -95,6 +95,7 @@ type Execution struct {
 	Stages      []string `json:"stages,omitempty"`
 	Reason      string   `json:"reason,omitempty"`
 	Cleanup     string   `json:"cleanup,omitempty"`
+	Limits      string   `json:"limits,omitempty"`
 }
 
 // Line renders the execution header line of the signed gate output.
@@ -111,8 +112,8 @@ func (e *Execution) Line() string {
 func (e *Execution) String() string {
 	where := "host: " + e.Reason
 	if e.Environment == executionDevcontainer {
-		where = fmt.Sprintf("devcontainer %s (%s, %s) for the Go part of %s", e.ImageID, e.Runtime, e.Builder,
-			strings.Join(e.Stages, ", "))
+		where = fmt.Sprintf("devcontainer %s (%s, %s) for the Go part of %s, %s", e.ImageID, e.Runtime, e.Builder,
+			strings.Join(e.Stages, ", "), e.Limits)
 	}
 	if e.Cleanup != "" {
 		return where + "; cleanup: " + e.Cleanup
@@ -193,7 +194,8 @@ func resolveExecution(ctx context.Context, cfg *stageConfig) error {
 	}
 	cfg.container = entered
 	cfg.rep.Execution = &Execution{Environment: executionDevcontainer, Runtime: entered.image.Runtime.Name,
-		Image: entered.image.Ref, ImageID: entered.image.ID, Builder: entered.image.Builder, Stages: devcontainerStages}
+		Image: entered.image.Ref, ImageID: entered.image.ID, Builder: entered.image.Builder, Stages: devcontainerStages,
+		Limits: entered.bounds}
 	return nil
 }
 
@@ -221,6 +223,10 @@ func executionPlan(ctx context.Context, cfg *stageConfig) (*devcontainer.ImagePl
 // per-run tag released here: a failure to do so joins the error, or, with no error, is returned
 // as the cleanup note.
 func enterDevcontainer(ctx context.Context, cfg *stageConfig, plan *devcontainer.ImagePlan) (entered *devcontainerExec, cleanup string, err error) {
+	limits, bounds, err := containerLimits(ctx, cfg.admittedLimits) // before the build, which starts containers of its own
+	if err != nil {
+		return nil, "", err
+	}
 	img, err := plan.Build(ctx, devcontainer.CommandRunner(cfg.run), imageRefs(ctx, plan.RepoDir))
 	if err != nil {
 		return nil, "", err
@@ -235,11 +241,12 @@ func enterDevcontainer(ctx context.Context, cfg *stageConfig, plan *devcontainer
 			cleanup = relErr.Error()
 		}
 	}()
-	dc, err := newDevcontainerExec(ctx, plan.RepoDir, img)
+	dc, err := newDevcontainerExec(ctx, plan.RepoDir, img, limits)
 	if err != nil {
 		return nil, "", err
 	}
-	err = probeGo(ctx, cfg, dc, plan.RepoDir, img.ID)
+	dc.bounds = bounds
+	err = checkDevcontainer(ctx, cfg, dc, plan.RepoDir)
 	if errors.Is(err, errNotOnPath) {
 		return nil, "", nil
 	}
@@ -247,6 +254,17 @@ func enterDevcontainer(ctx context.Context, cfg *stageConfig, plan *devcontainer
 		return nil, "", err
 	}
 	return dc, "", nil
+}
+
+// checkDevcontainer starts a container for each thing the gate has to know of an entered image: that it has go (probeGo), and that the runtime holds it
+// to the limits of an admitted run.
+func checkDevcontainer(ctx context.Context, cfg *stageConfig, dc *devcontainerExec, dir string) error {
+	if err := probeGo(ctx, cfg, dc, dir, dc.image.ID); err != nil || dc.limits.Memory == 0 {
+		return err
+	}
+	return startBounded(ctx, cfg, dc.image.ID, "checking the limits in a container of image "+dc.image.ID, func(startCtx context.Context) error {
+		return dc.limitsHold(startCtx, cfg.run, dir)
+	})
 }
 
 // devcontainerStartBound bounds the first command the gate runs in an image it entered: the
@@ -262,11 +280,18 @@ func devcontainerStartBound(budget RunBudget) time.Duration {
 // errContainerStartBound is the cause a probe context carries when devcontainerStartBound fired.
 var errContainerStartBound = errors.New("devcontainer start bound fired")
 
-// probeGo asks the entered image dc for go under devcontainerStartBound, or under
-// cfg.containerStart when a test set it. It returns errNotOnPath when the image has no go. A
-// probe cut off by its own bound is reported as a container that did not start in time, not as a
-// missing go: the command it runs answers at once once the container is up.
+// probeGo asks the entered image dc for go. It returns errNotOnPath when the image has no go.
 func probeGo(ctx context.Context, cfg *stageConfig, dc *devcontainerExec, dir, image string) error {
+	return startBounded(ctx, cfg, image, "probing image "+image+" for go", func(startCtx context.Context) error {
+		return dc.toolchain(cfg.run).have(startCtx, dir, "go")
+	})
+}
+
+// startBounded runs start, which starts one container of image, under devcontainerStartBound, or
+// under cfg.containerStart when a test set it. One cut off by its own bound is reported as a
+// container that did not start in time, not as a missing go: the command it runs answers at once
+// once the container is up. Any other failure is one of what the container was started for.
+func startBounded(ctx context.Context, cfg *stageConfig, image, what string, start func(context.Context) error) error {
 	bound := cfg.containerStart
 	if bound <= 0 {
 		budget, err := stageBudget(ctx, cfg.repoDir)
@@ -277,7 +302,7 @@ func probeGo(ctx context.Context, cfg *stageConfig, dc *devcontainerExec, dir, i
 	}
 	probeCtx, cancel := context.WithTimeoutCause(ctx, bound, errContainerStartBound)
 	defer cancel()
-	err := dc.toolchain(cfg.run).have(probeCtx, dir, "go")
+	err := start(probeCtx)
 	switch {
 	case err == nil, errors.Is(err, errNotOnPath):
 		return err
@@ -286,7 +311,7 @@ func probeGo(ctx context.Context, cfg *stageConfig, dc *devcontainerExec, dir, i
 			"the stages other than the tests; a busy host starts containers slowly, and this does not "+
 			"mean go is missing: %w", image, bound, err)
 	default:
-		return fmt.Errorf("probing image %s for go failed: %w", image, err)
+		return fmt.Errorf("%s failed: %w", what, err)
 	}
 }
 
@@ -343,13 +368,16 @@ type devcontainerExec struct {
 	mounts   []string
 	env      []string
 	uid, gid int
+	// limits are those of the admitted run, and bounds says what they are or why there are none (containerLimits).
+	limits devcontainer.Limits
+	bounds string
 }
 
 // newDevcontainerExec mounts the checkout and, when it lies elsewhere, its git common dir, each at
 // its own path, so the stage worktrees' gitdir links resolve inside the container as they do on
 // the host. HOME is the persistent devcontainerHome, mounted at its own path too; the environment
 // is containerEnv's.
-func newDevcontainerExec(ctx context.Context, repoDir string, img devcontainer.Image) (*devcontainerExec, error) {
+func newDevcontainerExec(ctx context.Context, repoDir string, img devcontainer.Image, limits devcontainer.Limits) (*devcontainerExec, error) {
 	gitCtx, cancel := context.WithTimeout(ctx, GitQueryTimeout)
 	defer cancel()
 	common, err := topology.GitCommonDir(gitCtx, repoDir)
@@ -375,22 +403,27 @@ func newDevcontainerExec(ctx context.Context, repoDir string, img devcontainer.I
 			return nil, fmt.Errorf("%q cannot be bind-mounted: a comma or line break splits the mount option", mounts[i])
 		}
 	}
-	return &devcontainerExec{image: img, mounts: mounts, uid: os.Getuid(), gid: os.Getgid(), env: containerEnv(home, os.LookupEnv)}, nil
+	return &devcontainerExec{image: img, mounts: mounts, uid: os.Getuid(), gid: os.Getgid(), env: containerEnv(home, limits.Cores, os.LookupEnv),
+		limits: limits}, nil
 }
 
 // containerEnv is the environment the container's commands get beyond the image's own: HOME, with
 // GOPATH below it, overriding an image's shared /go; GOFLAGS (containerGoFlags); the gate off, so a
 // gate a test starts inside never looks for a runtime there; and each forwardedEnv variable the
 // host sets, read through lookup, even when set empty, since an empty GOPROXY or NO_PROXY is a
-// setting too. Only an explicit positive GOMAXPROCS overrides the image's CPU budget.
-func containerEnv(home string, lookup func(string) (string, bool)) []string {
+// setting too. Only an explicit positive GOMAXPROCS overrides the image's CPU budget, and the cores of
+// an admitted run, where it has any, are the most it gets.
+func containerEnv(home string, cores int, lookup func(string) (string, bool)) []string {
 	env := make([]string, 0, 5+len(forwardedEnv))
 	env = append(env, "HOME="+home, "GOPATH="+filepath.Join(home, "go"), "GOFLAGS="+containerGoFlags(lookup), DevcontainerEnv+"=off")
 	// Match the Go runtime's signed 32-bit startup parser, including its positive-only check.
 	if value, ok := lookup("GOMAXPROCS"); ok {
-		if n, err := strconv.ParseInt(value, 10, 32); err == nil && n > 0 {
-			env = append(env, "GOMAXPROCS="+value)
+		if n, err := strconv.ParseInt(value, 10, 32); err == nil && n > 0 && (cores == 0 || int(n) < cores) {
+			cores = int(n)
 		}
+	}
+	if cores > 0 {
+		env = append(env, "GOMAXPROCS="+strconv.Itoa(cores))
 	}
 	for i := 0; i < len(forwardedEnv); i++ {
 		if value, ok := lookup(forwardedEnv[i]); ok {
@@ -495,7 +528,7 @@ func (d *devcontainerExec) runner(base commandRunner) commandRunner {
 		}
 		container := fmt.Sprintf("praetor-gate-%d-%d-%d", os.Getpid(), time.Now().UnixNano(), containerSeq.Add(1))
 		argv := d.image.RunArgs(devcontainer.RunOptions{Name: container, Mounts: d.mounts, Env: d.env,
-			Workdir: workdir, UID: d.uid, GID: d.gid}, name, args...)
+			Workdir: workdir, UID: d.uid, GID: d.gid, Limits: d.limits}, name, args...)
 		out, err := base(ctx, workdir, d.image.Runtime.Path, argv...)
 		if err == nil {
 			return out, nil

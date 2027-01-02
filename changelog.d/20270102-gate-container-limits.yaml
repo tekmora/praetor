@@ -1,0 +1,2 @@
+type: fixed
+title: 'A gate that `praetorctl admit` started holds its devcontainer to the memory, swap and CPU limits of the admitted run. The container ran without any limit before. When the limits cannot be read, or the container runtime gives a container more, the gate refuses with the reason'

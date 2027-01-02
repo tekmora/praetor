@@ -612,6 +612,21 @@ func TestRunAdmit_RemoteMarkerInspectionTimeout(t *testing.T) {
 	})
 }
 
+// TestAdmittedLimits_LiveAdmission: behind a live admission of an ancestor the limits of the own cgroup are read, or the reason why not is told. Without
+// the marker the run has none.
+func TestAdmittedLimits_LiveAdmission(t *testing.T) {
+	newAdmitFixture(t)
+	ctx, cancel := context.WithTimeout(rootContext(), 5*time.Second)
+	defer cancel()
+	if limits, err := admission.AdmittedLimits(ctx); limits != nil || err != nil {
+		t.Errorf("without a marker: %+v, %v", limits, err)
+	}
+	markLocalFixtureParent(t)
+	if limits, err := admission.AdmittedLimits(ctx); limits == nil && err == nil {
+		t.Error("a live admission reads as none")
+	}
+}
+
 // TestRunAdmit_RemoteSignalClosesLeaseWithInheritedMarker plants a live ancestor marker at both fixture boundaries.
 func TestRunAdmit_RemoteSignalClosesLeaseWithInheritedMarker(t *testing.T) {
 	t.Setenv(admitLocalLeaseEnv, strconv.Itoa(os.Getppid()))
